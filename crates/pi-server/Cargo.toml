@@ -1,0 +1,27 @@
+[package]
+name = "pi-server"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "pi-server"
+path = "src/main.rs"
+
+[dependencies]
+pi-ai = { workspace = true }
+pi-agent = { workspace = true }
+pi-tools = { workspace = true }
+pi-session = { workspace = true }
+
+async-trait = { workspace = true }
+axum = { workspace = true }
+futures-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tempfile = { workspace = true }

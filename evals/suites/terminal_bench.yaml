@@ -1,0 +1,181 @@
+# Suite 2: Terminal-Bench Style Real Coding, Editing & Shell Verification (8 Cases)
+
+- description: "tb-01-fix-python-bug"
+  metadata:
+    suite: terminal_bench
+    case_id: tb-01-fix-python-bug
+  vars:
+    case_id: tb-01-fix-python-bug
+    prompt: "请读取 calc.py 和 test_calc.py，修复 calc.py 中的两个公式 Bug（不要修改 test_calc.py），并使用 shell 工具（bash 或 powershell）运行 `python test_calc.py` 验证测试全部通过。"
+    case:
+      tools_mode: all
+      shell_check: ["python", "test_calc.py"]
+      fixture:
+        calc.py: |
+          def compound_interest(principal: float, rate: float, years: int) -> float:
+              # BUG: uses simple interest instead of compound interest
+              return principal * (1 + rate * years)
+
+
+          def discounted_total(price: float, discount_percent: float) -> float:
+              # BUG: subtracts raw percentage points instead of percentage discount
+              return price - discount_percent
+        test_calc.py: |
+          from calc import compound_interest, discounted_total
+
+          assert abs(compound_interest(1000, 0.1, 2) - 1210.0) < 1e-6, "compound_interest failed"
+          assert abs(compound_interest(500, 0.05, 3) - 578.8125) < 1e-6, "compound_interest 3y failed"
+          assert abs(discounted_total(200, 15) - 170.0) < 1e-6, "discounted_total failed"
+          assert abs(discounted_total(80, 25) - 60.0) < 1e-6, "discounted_total 25% failed"
+          print("ALL_CALC_TESTS_PASSED")
+
+- description: "tb-02-json-summary"
+  metadata:
+    suite: terminal_bench
+    case_id: tb-02-json-summary
+  vars:
+    case_id: tb-02-json-summary
+    prompt: "请读取 sales/ 目录下的全部 3 个 CSV 文件（jan.csv、feb.csv、mar.csv），计算所有记录的总销售额（total_revenue = sum(qty * unit_price)）以及销售额最高的商品名称（top_item），并使用 write 工具将合法 JSON 写入 summary.json，包含确切字段 total_revenue（数字）和 top_item（字符串）。"
+    case:
+      tools_mode: all
+      snapshot_files: ["summary.json"]
+      fixture:
+        sales/jan.csv: |
+          item,qty,unit_price
+          Keyboard,10,50
+          Mouse,20,25
+        sales/feb.csv: |
+          item,qty,unit_price
+          Monitor,4,300
+          Keyboard,6,50
+        sales/mar.csv: |
+          item,qty,unit_price
+          Mouse,10,25
+          Monitor,3,300
+
+- description: "tb-03-large-file-pagination"
+  metadata:
+    suite: terminal_bench
+    case_id: tb-03-large-file-pagination
+  vars:
+    case_id: tb-03-large-file-pagination
+    prompt: "big_dump.log 共有 2500 行（超过了单次 2000 行的读取上限）。请使用工具分页读取或定位第 2380 行，并报告其中的确切 TARGET_CODE 值。"
+    case:
+      tools_mode: all
+      fixture: large_file_pagination
+
+- description: "tb-04-edit-ambiguous-recovery"
+  metadata:
+    suite: terminal_bench
+    case_id: tb-04-edit-ambiguous-recovery
+  vars:
+    case_id: tb-04-edit-ambiguous-recovery
+    prompt: "请将 config.toml 中 [prod] 区块下的 timeout 从 10 修改为 30，同时务必保持 [dev] 区块下的 timeout = 10 完全不变。"
+    case:
+      tools_mode: all
+      snapshot_files: ["config.toml"]
+      fixture:
+        config.toml: |
+          [dev]
+          host = "localhost"
+          timeout = 10
+
+          [prod]
+          host = "api.example.com"
+          timeout = 10
+
+- description: "tb-05-crlf-preserve-edit"
+  metadata:
+    suite: terminal_bench
+    case_id: tb-05-crlf-preserve-edit
+  vars:
+    case_id: tb-05-crlf-preserve-edit
+    prompt: "请使用 edit 工具将 settings.ini 中的 `max_workers = 4` 修改为 `max_workers = 16`，保持文件其余内容和原有的 CRLF 换行符不变。"
+    case:
+      tools_mode: all
+      snapshot_files: ["settings.ini"]
+      fixture: crlf_config
+
+- description: "tb-06-log-forensics"
+  metadata:
+    suite: terminal_bench
+    case_id: tb-06-log-forensics
+  vars:
+    case_id: tb-06-log-forensics
+    prompt: "请排查 logs/ 目录下的所有日志文件，精确定位失败的 request_id 以及它对应的确切错误码（code）。"
+    case:
+      tools_mode: all
+      fixture:
+        logs/gateway.log: |
+          2026-11-01T08:00:01Z INFO request_id=REQ-88410 status=200 latency_ms=14
+          2026-11-01T08:00:03Z INFO request_id=REQ-88411 status=200 latency_ms=19
+          2026-11-01T08:00:05Z WARN request_id=REQ-88412 upstream=worker_2 status=500
+          2026-11-01T08:00:08Z INFO request_id=REQ-88413 status=200 latency_ms=11
+        logs/worker_1.log: |
+          2026-11-01T08:00:01Z INFO request_id=REQ-88410 handled=ok
+          2026-11-01T08:00:03Z INFO request_id=REQ-88411 handled=ok
+          2026-11-01T08:00:08Z INFO request_id=REQ-88413 handled=ok
+        logs/worker_2.log: |
+          2026-11-01T08:00:04Z INFO request_id=REQ-88409 handled=ok
+          2026-11-01T08:00:05Z ERROR request_id=REQ-88412 code=E_LOCK_CONFLICT msg="row lock contention on ledger_tx"
+          2026-11-01T08:00:09Z INFO request_id=REQ-88414 handled=ok
+
+- description: "tb-07-dedup-sort-write"
+  metadata:
+    suite: terminal_bench
+    case_id: tb-07-dedup-sort-write
+  vars:
+    case_id: tb-07-dedup-sort-write
+    prompt: "请读取 records.txt，对其中所有非空行去重并按字典序升序排序，然后使用 write 工具将结果（每行一条）写入 clean.txt。"
+    case:
+      tools_mode: all
+      snapshot_files: ["clean.txt"]
+      fixture:
+        records.txt: |
+          zebra
+          apple
+          mango
+          apple
+          banana
+          zebra
+          cherry
+          mango
+
+- description: "tb-08-multi-file-refactor"
+  metadata:
+    suite: terminal_bench
+    case_id: tb-08-multi-file-refactor
+  vars:
+    case_id: tb-08-multi-file-refactor
+    prompt: "请将 rates.py、invoice.py 和 report.py 三个文件中的标识符 `old_tax_rate` 全部重命名为 `standard_tax_rate`（不要修改 test_tax.py），然后运行 `python test_tax.py` 确认测试通过。"
+    case:
+      tools_mode: all
+      shell_check: ["python", "test_tax.py"]
+      snapshot_files: ["rates.py", "invoice.py", "report.py", "test_tax.py"]
+      fixture:
+        rates.py: |
+          old_tax_rate = 0.08
+        invoice.py: |
+          from rates import old_tax_rate
+
+
+          def calc_tax(amount: float) -> float:
+              return round(amount * old_tax_rate, 2)
+        report.py: |
+          from rates import old_tax_rate
+
+
+          def rate_label() -> str:
+              return f"{int(old_tax_rate * 100)}%"
+        test_tax.py: |
+          from pathlib import Path
+          from rates import standard_tax_rate
+          from invoice import calc_tax
+          from report import rate_label
+
+          assert abs(standard_tax_rate - 0.08) < 1e-9
+          assert abs(calc_tax(200.0) - 16.0) < 1e-9
+          assert rate_label() == "8%"
+          for fname in ("rates.py", "invoice.py", "report.py"):
+              assert "old_tax_rate" not in Path(fname).read_text(encoding="utf-8"), f"leftover in {fname}"
+          print("TAX_REFACTOR_OK")

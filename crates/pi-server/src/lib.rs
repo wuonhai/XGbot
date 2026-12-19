@@ -1,0 +1,22 @@
+//! Headless Axum HTTP/SSE server for Pi (`pi-ai` + `pi-agent` + `pi-tools` + `pi-session`).
+
+pub mod approval;
+pub mod config;
+pub mod error;
+pub mod router;
+pub mod state;
+
+pub use approval::{
+    wrap_tools_with_approval, ApprovalDecision, ApprovalGate, ApprovalGatedTool,
+    PendingApprovalInfo, ServerEvent,
+};
+pub use config::{
+    apply_model_overrides, default_deepseek_anthropic_model, default_deepseek_responses_model,
+    parse_cli_args, parse_cli_args_with_env, print_cli_usage, CliArgs, ServerConfig, ToolsMode,
+};
+pub use error::ServerError;
+pub use router::{
+    build_router, BranchRequest, CompactRequest, CompleteRequest, ConfirmRequest,
+    CreateSessionRequest, PromptRequest, ToolInfo,
+};
+pub use state::{AppState, ManagedSession, SubagentTotals};

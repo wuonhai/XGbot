@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+*.pdb
+*.sqlite
+*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal
+*.db
+.env
+.env.local
+.DS_Store
+Thumbs.db
+evals/.results/
+evals/.cache/
+.promptfoo/
+**/__pycache__/
+*.pyc

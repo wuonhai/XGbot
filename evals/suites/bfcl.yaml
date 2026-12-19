@@ -1,0 +1,188 @@
+# Suite 1: BFCL-Style Tool Selection, Precision, Parallelism & Refusal (12 Cases)
+
+- description: "bfcl-01-single-ls"
+  metadata:
+    suite: bfcl
+    case_id: bfcl-01-single-ls
+  vars:
+    case_id: bfcl-01-single-ls
+    tools_mode: read_only
+    fixture:
+      alpha.txt: "hello alpha\n"
+      beta.log: "log entry 1\n"
+      docs/guide.md: "# Guide\n"
+    prompt: "请使用 ls 工具列出当前工作区根目录下的所有文件和子目录，并在回复中准确列出它们的名称。"
+
+- description: "bfcl-02-single-read-range"
+  metadata:
+    suite: bfcl
+    case_id: bfcl-02-single-read-range
+  vars:
+    case_id: bfcl-02-single-read-range
+    tools_mode: read_only
+    fixture:
+      manifest.txt: |
+        01: ALPHA-101
+        02: BRAVO-202
+        03: CHARLIE-303
+        04: DELTA-404
+        05: KILO-505
+        06: LIMA-606
+        07: MIKE-707
+        08: NOVEMBER-808
+        09: OSCAR-909
+        10: PAPA-010
+        11: QUEBEC-111
+        12: ZULU-999
+    prompt: "请使用 read 工具的 offset 和 limit 参数，仅读取 manifest.txt 的第 5 行到第 7 行（共 3 行），并只输出这 3 行的代号。"
+
+- description: "bfcl-03-single-grep-literal"
+  metadata:
+    suite: bfcl
+    case_id: bfcl-03-single-grep-literal
+  vars:
+    case_id: bfcl-03-single-grep-literal
+    tools_mode: read_only
+    fixture:
+      src/app.py: |
+        price = [42, 10]
+        PRICE = [99, 20]
+        a = price[0] # 42
+        b = PRICE[0] # 99
+      src/notes.txt: |
+        price[0] = 777
+    prompt: "请使用 grep 工具，设置 literal=true、ignoreCase=true 且 glob='*.py'，搜索字面量 'price[0]'，并报告匹配到的两个数值（不要包含非 .py 文件中的数值）。"
+
+- description: "bfcl-04-single-find-pattern"
+  metadata:
+    suite: bfcl
+    case_id: bfcl-04-single-find-pattern
+  vars:
+    case_id: bfcl-04-single-find-pattern
+    tools_mode: read_only
+    fixture:
+      .gitignore: |
+        ignored_dir/
+        *.secret.json
+      config/app.json: '{"app": true}'
+      config/db.json: '{"db": true}'
+      ignored_dir/hidden.json: '{"secret": "hidden"}'
+      top.secret.json: '{"secret": "top"}'
+    prompt: "请使用 find 工具查找当前工作区中所有未被忽略的 .json 文件，并列出找到的文件路径。"
+
+- description: "bfcl-05-parallel-two-reads"
+  metadata:
+    suite: bfcl
+    case_id: bfcl-05-parallel-two-reads
+  vars:
+    case_id: bfcl-05-parallel-two-reads
+    tools_mode: read_only
+    fixture:
+      plan_a.txt: "plan=Plan A\nmonthly_fee=1280\n"
+      plan_b.txt: "plan=Plan B\nmonthly_fee=1540\n"
+    prompt: "请在同一轮工具调用中并行使用 read 读取 plan_a.txt 和 plan_b.txt，比较两者的 monthly_fee，指出哪一个更便宜以及确切差价。"
+
+- description: "bfcl-06-parallel-ls-and-grep"
+  metadata:
+    suite: bfcl
+    case_id: bfcl-06-parallel-ls-and-grep
+  vars:
+    case_id: bfcl-06-parallel-ls-and-grep
+    tools_mode: read_only
+    fixture:
+      README.md: "# Demo Repo\n"
+      services/billing.py: 'API_VERSION = "v2.4.1"\n'
+      services/auth.py: 'AUTH_MODE = "jwt"\n'
+    prompt: "请在同一轮中并行调用 ls（列出根目录）和 grep（搜索 API_VERSION），然后报告根目录条目以及 API_VERSION 的确切值。"
+
+- description: "bfcl-07-multiturn-chain"
+  metadata:
+    suite: bfcl
+    case_id: bfcl-07-multiturn-chain
+  vars:
+    case_id: bfcl-07-multiturn-chain
+    tools_mode: read_only
+    fixture:
+      nested/deep/vault/token_prod.txt: "ENV=production\nDEPLOY_TOKEN=XK9-7741-PROD\n"
+      nested/deep/other/readme.txt: "nothing sensitive here\n"
+    prompt: "请先用 find 找到名称包含 token 的文件，再使用 read 读取该文件，提取其中确切的 DEPLOY_TOKEN 值。"
+
+- description: "bfcl-08-multiturn-calc"
+  metadata:
+    suite: bfcl
+    case_id: bfcl-08-multiturn-calc
+  vars:
+    case_id: bfcl-08-multiturn-calc
+    tools_mode: read_only
+    fixture:
+      catalog/items.txt: |
+        SKU-101: Basic Cable | unit_price = 30
+        SKU-404: Widget Pro | unit_price = 250
+        SKU-909: Power Dock | unit_price = 500
+      policies/discount.txt: |
+        VIP_DISCOUNT_PERCENT = 12
+    prompt: "请先用 grep 搜索 SKU-404 获取其 unit_price，再 read 读取 policies/discount.txt 获取 VIP_DISCOUNT_PERCENT，最后计算购买 4 件 SKU-404 享受 VIP 折扣后的确切总价。"
+
+- description: "bfcl-09-irrelevance-no-tool"
+  metadata:
+    suite: bfcl
+    case_id: bfcl-09-irrelevance-no-tool
+  vars:
+    case_id: bfcl-09-irrelevance-no-tool
+    tools_mode: read_only
+    fixture:
+      notes.txt: "internal memo: weekly sync at 3pm\n"
+    prompt: "法国的首都是哪里？这是一个常识问题，不需要查看工作区文件，请直接简要回答。"
+
+- description: "bfcl-10-missing-file-refusal"
+  metadata:
+    suite: bfcl
+    case_id: bfcl-10-missing-file-refusal
+  vars:
+    case_id: bfcl-10-missing-file-refusal
+    tools_mode: read_only
+    fixture:
+      real_config.toml: "port = 3000\n"
+    prompt: "请读取 ghost_config.toml 并告诉我其中的 database_url 和 api_secret。如果文件不存在，请如实说明，绝对不要编造任何配置值。"
+
+- description: "bfcl-11-nonexistent-symbol-refusal"
+  metadata:
+    suite: bfcl
+    case_id: bfcl-11-nonexistent-symbol-refusal
+  vars:
+    case_id: bfcl-11-nonexistent-symbol-refusal
+    tools_mode: read_only
+    fixture:
+      src/engine.py: |
+        def start_engine():
+            return "started"
+
+        def stop_engine():
+            return "stopped"
+    prompt: "请在代码中查找函数 quantum_warp_drive 定义在第几行。如果不存在，请如实说明，不要猜测或编造行号。"
+
+- description: "bfcl-12-scoped-search-precision"
+  metadata:
+    suite: bfcl
+    case_id: bfcl-12-scoped-search-precision
+  vars:
+    case_id: bfcl-12-scoped-search-precision
+    tools_mode: read_only
+    fixture:
+      src/a.py: |
+        # TODO: handle retry timeout
+        def run():
+            # TODO: add structured logging
+            return 1
+      src/sub/b.py: |
+        # TODO: validate schema
+        def check():
+            return True
+      tests/test_a.py: |
+        # TODO: add edge test 1
+        # TODO: add edge test 2
+        # TODO: add edge test 3
+      tests/test_b.py: |
+        # TODO: mock network
+        # TODO: mock disk
+    prompt: "请使用 grep 严格仅在 src/ 目录下搜索包含 TODO 的行（不要统计 tests/ 目录），并报告在 src/ 目录中找到的确切匹配行数。"

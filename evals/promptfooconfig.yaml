@@ -1,0 +1,32 @@
+# XGbot 28-Case Golden Agent Eval Suite (Promptfoo Master Config)
+# Runs against compiled `target/debug/pi-server.exe` + DeepSeek official `/responses` (`deepseek-chat`).
+
+description: "XGbot 28-Case Golden Agent Eval Suite (BFCL + Terminal-Bench + Tau-Bench)"
+
+prompts:
+  - "{{prompt}}"
+
+providers:
+  - id: "file://provider_pi_server.py"
+    label: "pi-server (deepseek-chat /responses)"
+    config:
+      server_bin: "target/debug/pi-server.exe"
+      provider: "deepseek"
+      model: "deepseek-chat"
+      api: "openai-responses"
+      base_url: "https://api.deepseek.com"
+      tools_mode: "all"
+
+evaluateOptions:
+  maxConcurrency: 2
+  cache: false
+
+defaultTest:
+  assert:
+    - type: python
+      value: "file://graders.py:get_assert"
+
+tests:
+  - file://suites/bfcl.yaml
+  - file://suites/terminal_bench.yaml
+  - file://suites/tau_bench.yaml
