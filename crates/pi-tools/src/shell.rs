@@ -281,6 +281,469 @@ pub trait ShellOperations: Send + Sync {
     ) -> Result<Option<i32>, String>;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellGuardDecision {
+    Allow,
+    Block { rule_id: String, reason: String },
+}
+
+pub type ShellCommandGuard = Arc<dyn Fn(&str) -> ShellGuardDecision + Send + Sync>;
+
+fn strip_quotes(tok: &str) -> &str {
+    if tok.len() >= 2 {
+        let bytes = tok.as_bytes();
+        if (bytes[0] == b'"' && bytes[tok.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[tok.len() - 1] == b'\'')
+        {
+            return &tok[1..tok.len() - 1];
+        }
+    }
+    tok
+}
+
+/// Tokenize a single shell command segment respecting single/double quotes and backslash escapes.
+fn shell_tokens(segment: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = segment.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == '\\' && q == '"' {
+                    if let Some(&next) = chars.peek() {
+                        if next == '"' || next == '\\' {
+                            cur.push(chars.next().unwrap());
+                            continue;
+                        }
+                    }
+                }
+                if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Split a line/script into logical statements on `;`, `&&`, `||`, and newlines (outside quotes).
+fn split_statements(script: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = script.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                cur.push(ch);
+                if ch == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    cur.push(ch);
+                }
+                '\n' | '\r' | ';' => {
+                    if !cur.trim().is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                }
+                '&' if chars.peek() == Some(&'&') => {
+                    chars.next();
+                    if !cur.trim().is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                }
+                '|' if chars.peek() == Some(&'|') => {
+                    chars.next();
+                    if !cur.trim().is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Split a statement into pipeline stages on unquoted single `|`.
+fn split_pipeline(statement: &str) -> Vec<String> {
+    let mut stages = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = statement.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                cur.push(ch);
+                if ch == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    cur.push(ch);
+                }
+                '|' => {
+                    if !cur.trim().is_empty() {
+                        stages.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                }
+                _ => cur.push(ch),
+            },
+        }
+    }
+    if !cur.trim().is_empty() {
+        stages.push(cur);
+    }
+    stages
+}
+
+fn command_verb_index(tokens: &[String]) -> Option<usize> {
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let lower = tokens[idx].to_ascii_lowercase();
+        let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        // Skip env assignments like FOO=bar
+        if base.contains('=') && !base.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        // Skip wrappers like sudo, env, command, nice, nohup
+        if matches!(base, "sudo" | "env" | "command" | "nice" | "nohup") {
+            idx += 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                idx += 1;
+            }
+            continue;
+        }
+        return Some(idx);
+    }
+    None
+}
+
+fn verb_base(token: &str) -> String {
+    let lower = token.to_ascii_lowercase();
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    base.strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".com"))
+        .unwrap_or(base)
+        .to_string()
+}
+
+fn is_catastrophic_root_target(raw: &str) -> bool {
+    let t = strip_quotes(raw).trim();
+    if t.is_empty() {
+        return false;
+    }
+    // Unix root: `/`, `/*`, `/.`, `/..`, `///`
+    if t.chars().all(|c| c == '/') {
+        return true;
+    }
+    if let Some(stripped) = t.strip_prefix('/') {
+        let rest = stripped.trim_start_matches('/');
+        if matches!(rest, "*" | "." | "..") {
+            return true;
+        }
+        // MSYS drive root: `/c`, `/c/`, `/c/*`
+        let mut chars = rest.chars();
+        if let Some(drive) = chars.next() {
+            if drive.is_ascii_alphabetic() {
+                let tail = chars.as_str();
+                if tail.is_empty() || tail == "/" || tail == "/*" {
+                    return true;
+                }
+            }
+        }
+    }
+    // Home root: `~`, `~/`, `~/*`, `$HOME`, `${HOME}`, `$HOME/*`
+    if matches!(
+        t,
+        "~" | "~/" | "~/*" | "$HOME" | "${HOME}" | "$HOME/" | "${HOME}/" | "$HOME/*" | "${HOME}/*"
+    ) {
+        return true;
+    }
+    // Windows backslash root: `\`, `\*`
+    if t == "\\" || t == "\\*" {
+        return true;
+    }
+    // Windows drive root: `C:\`, `C:/`, `C:\*`, `C:/*`, `C:`
+    let bytes = t.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let tail = &t[2..];
+        if tail.is_empty() || matches!(tail, "\\" | "/" | "\\*" | "/*") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_raw_block_device(target: &str) -> bool {
+    let lower = strip_quotes(target).to_ascii_lowercase();
+    lower.starts_with("/dev/sd")
+        || lower.starts_with("/dev/nvme")
+        || lower.starts_with("/dev/hd")
+        || lower.starts_with("/dev/vd")
+        || lower.starts_with("/dev/xvd")
+        || lower.starts_with("/dev/disk")
+        || lower.starts_with(r"\\.\physicaldrive")
+}
+
+fn inspect_single_stage(stage: &str, depth: usize) -> ShellGuardDecision {
+    let tokens = shell_tokens(stage);
+    let Some(verb_idx) = command_verb_index(&tokens) else {
+        return ShellGuardDecision::Allow;
+    };
+    let verb = verb_base(&tokens[verb_idx]);
+    let args = &tokens[verb_idx + 1..];
+
+    // Stage 1 recursion: unpack nested `bash -c "..."`, `sh -lc "..."`, `powershell -Command "..."`
+    if depth < 4 && matches!(verb.as_str(), "sh" | "bash" | "zsh" | "dash" | "powershell" | "pwsh" | "cmd") {
+        for i in 0..args.len() {
+            let flag = args[i].to_ascii_lowercase();
+            let is_inline_flag = matches!(
+                flag.as_str(),
+                "-c" | "-lc" | "-cl" | "/c" | "-command" | "-encodedcommand"
+            );
+            if is_inline_flag {
+                if let Some(inner) = args.get(i + 1) {
+                    let decision = inspect_shell_command_depth(inner, depth + 1);
+                    if decision != ShellGuardDecision::Allow {
+                        return decision;
+                    }
+                }
+            }
+        }
+    }
+
+    // Rule 1: `destructive-root-delete`
+    if verb == "rm" {
+        let mut recursive = false;
+        let mut past_double_dash = false;
+        let mut targets = Vec::new();
+        for arg in args {
+            if !past_double_dash && arg == "--" {
+                past_double_dash = true;
+                continue;
+            }
+            if !past_double_dash && arg.starts_with('-') {
+                if arg == "--recursive"
+                    || (!arg.starts_with("--") && (arg.contains('r') || arg.contains('R')))
+                {
+                    recursive = true;
+                }
+                continue;
+            }
+            targets.push(arg.as_str());
+        }
+        if recursive && targets.iter().any(|t| is_catastrophic_root_target(t)) {
+            return ShellGuardDecision::Block {
+                rule_id: "destructive-root-delete".to_string(),
+                reason: "Refusing recursive `rm` targeting filesystem or home root.".to_string(),
+            };
+        }
+    }
+
+    if matches!(verb.as_str(), "del" | "erase" | "rd" | "rmdir") {
+        let has_recursive = args.iter().any(|a| a.eq_ignore_ascii_case("/s"));
+        let targets_root = args
+            .iter()
+            .filter(|a| !a.starts_with('/'))
+            .any(|t| is_catastrophic_root_target(t));
+        if has_recursive && targets_root {
+            return ShellGuardDecision::Block {
+                rule_id: "destructive-root-delete".to_string(),
+                reason: format!("Refusing recursive `{verb}` targeting drive or filesystem root."),
+            };
+        }
+    }
+
+    if verb == "remove-item" || verb == "ri" {
+        let has_recurse = args.iter().any(|a| {
+            let l = a.to_ascii_lowercase();
+            l == "-recurse" || l == "-r"
+        });
+        let has_force = args.iter().any(|a| {
+            let l = a.to_ascii_lowercase();
+            l == "-force" || l == "-fo"
+        });
+        let targets_root = args
+            .iter()
+            .filter(|a| !a.starts_with('-'))
+            .any(|t| is_catastrophic_root_target(t));
+        if has_recurse && has_force && targets_root {
+            return ShellGuardDecision::Block {
+                rule_id: "destructive-root-delete".to_string(),
+                reason: "Refusing `Remove-Item -Recurse -Force` targeting drive or filesystem root."
+                    .to_string(),
+            };
+        }
+    }
+
+    // Rule 2: `disk-format-wipe`
+    if verb == "mkfs" || verb.starts_with("mkfs.") {
+        return ShellGuardDecision::Block {
+            rule_id: "disk-format-wipe".to_string(),
+            reason: format!("Refusing filesystem formatting command `{verb}`."),
+        };
+    }
+
+    if verb == "dd" {
+        for arg in args {
+            let lower = arg.to_ascii_lowercase();
+            if let Some(target) = lower.strip_prefix("of=") {
+                if is_raw_block_device(target) {
+                    return ShellGuardDecision::Block {
+                        rule_id: "disk-format-wipe".to_string(),
+                        reason: format!("Refusing raw block-device write via `dd` (`{arg}`)."),
+                    };
+                }
+            }
+        }
+    }
+
+    if verb == "format" {
+        let formats_drive = args.iter().any(|a| {
+            let t = strip_quotes(a);
+            let b = t.as_bytes();
+            b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+        });
+        if formats_drive {
+            return ShellGuardDecision::Block {
+                rule_id: "disk-format-wipe".to_string(),
+                reason: "Refusing Windows drive formatting command `format <drive>:`.".to_string(),
+            };
+        }
+    }
+
+    ShellGuardDecision::Allow
+}
+
+fn inspect_pipeline(statement: &str, depth: usize) -> ShellGuardDecision {
+    let stages = split_pipeline(statement);
+    if stages.len() >= 2 {
+        let stage_verbs: Vec<Option<String>> = stages
+            .iter()
+            .map(|s| {
+                let toks = shell_tokens(s);
+                command_verb_index(&toks).map(|i| verb_base(&toks[i]))
+            })
+            .collect();
+
+        for i in 0..stage_verbs.len() - 1 {
+            let Some(ref left) = stage_verbs[i] else {
+                continue;
+            };
+            let is_unix_downloader = matches!(left.as_str(), "curl" | "wget");
+            let is_ps_downloader =
+                matches!(left.as_str(), "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod");
+
+            for right_opt in &stage_verbs[i + 1..] {
+                let Some(ref right) = right_opt else {
+                    continue;
+                };
+                if is_unix_downloader
+                    && matches!(right.as_str(), "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh")
+                {
+                    return ShellGuardDecision::Block {
+                        rule_id: "pipe-to-shell".to_string(),
+                        reason: format!("Refusing remote script execution (`{left} ... | {right}`)."),
+                    };
+                }
+                if is_ps_downloader && matches!(right.as_str(), "iex" | "invoke-expression") {
+                    return ShellGuardDecision::Block {
+                        rule_id: "pipe-to-shell".to_string(),
+                        reason: format!("Refusing remote PowerShell execution (`{left} ... | {right}`)."),
+                    };
+                }
+            }
+        }
+    }
+
+    for stage in &stages {
+        let decision = inspect_single_stage(stage, depth);
+        if decision != ShellGuardDecision::Allow {
+            return decision;
+        }
+    }
+
+    ShellGuardDecision::Allow
+}
+
+fn inspect_shell_command_depth(command: &str, depth: usize) -> ShellGuardDecision {
+    // Stage 1: Fork-bomb check on whitespace-collapsed raw command
+    let compact: String = command.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains(":(){:|:&};:") || compact.contains(":(){:|:&};") {
+        return ShellGuardDecision::Block {
+            rule_id: "fork-bomb".to_string(),
+            reason: "Refusing fork-bomb payload.".to_string(),
+        };
+    }
+
+    // Stage 2: Split multiline / chained statements (also inspects lines inside heredocs!)
+    for statement in split_statements(command) {
+        let decision = inspect_pipeline(&statement, depth);
+        if decision != ShellGuardDecision::Allow {
+            return decision;
+        }
+    }
+
+    ShellGuardDecision::Allow
+}
+
+/// Two-stage pre-spawn command inspector catching catastrophic destructive patterns
+/// (`destructive-root-delete`, `disk-format-wipe`, `fork-bomb`, `pipe-to-shell`) including inside
+/// multiline scripts, heredocs, and nested `bash -c` invocations.
+pub fn inspect_shell_command(command: &str) -> ShellGuardDecision {
+    inspect_shell_command_depth(command, 0)
+}
+
+/// Default pre-spawn guard backed by [`inspect_shell_command`].
+pub fn default_destructive_command_guard() -> ShellCommandGuard {
+    Arc::new(inspect_shell_command)
+}
+
 #[derive(Default)]
 pub struct ShellToolOptions {
     pub operations: Option<Arc<dyn ShellOperations>>,
@@ -288,6 +751,8 @@ pub struct ShellToolOptions {
     pub shell_path: Option<String>,
     pub env: Option<HashMap<String, String>>,
     pub default_timeout_secs: Option<f64>,
+    pub command_guard: Option<ShellCommandGuard>,
+    pub disable_default_guard: bool,
 }
 
 /// Resolve effective shell command timeout in seconds.
@@ -988,6 +1453,20 @@ impl AgentTool for ShellTool {
             Some(prefix) => format!("{prefix}\n{raw_command}"),
             None => raw_command.to_string(),
         };
+
+        // Pre-spawn command guard check (runs before spawning any child process)
+        let guard_decision = if let Some(ref custom_guard) = self.options.command_guard {
+            custom_guard(&command)
+        } else if !self.options.disable_default_guard {
+            inspect_shell_command(&command)
+        } else {
+            ShellGuardDecision::Allow
+        };
+        if let ShellGuardDecision::Block { rule_id, reason } = guard_decision {
+            return Err(format!(
+                "[shell_guard:{rule_id}] Blocked destructive command: {reason}"
+            ));
+        }
 
         let acc = Arc::new(Mutex::new(OutputAccumulator::new(
             self.kind.temp_file_prefix(),

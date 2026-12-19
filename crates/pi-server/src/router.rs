@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 use std::time::Duration;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -98,6 +98,15 @@ pub struct CompleteRequest {
     pub max_tokens: Option<u32>,
 }
 
+/// Query parameters for `GET /audit`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AuditQuery {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
 /// Request body for `POST /sessions/{id}/confirm`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfirmRequest {
@@ -142,6 +151,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(get_health))
         .route("/tools", get(get_tools))
         .route("/skills", get(get_skills))
+        .route("/audit", get(get_audit))
+        .route("/audit/verify", get(verify_audit))
         .route("/complete", post(complete_turn))
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
@@ -199,6 +210,25 @@ async fn get_skills(State(state): State<AppState>) -> Json<Value> {
         "skills": res.skills,
         "diagnostics": res.diagnostics,
     }))
+}
+
+async fn get_audit(
+    State(state): State<AppState>,
+    Query(query): Query<AuditQuery>,
+) -> Json<Value> {
+    let entries = state
+        .audit_ledger()
+        .list(query.session_id.as_deref(), query.limit);
+    let count = entries.len();
+    Json(json!({
+        "entries": entries,
+        "count": count,
+    }))
+}
+
+async fn verify_audit(State(state): State<AppState>) -> Json<Value> {
+    let report = state.audit_ledger().verify_chain();
+    Json(serde_json::to_value(report).unwrap_or(Value::Null))
 }
 
 async fn complete_turn(

@@ -3,20 +3,23 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use pi_agent::{AgentTool, ThinkingLevel, UnsubscribeFn};
+use pi_agent::{AgentEvent, AgentTool, ThinkingLevel, UnsubscribeFn};
 use pi_ai::{
     deepseek_anthropic_model, get_model, known_api, known_provider, Model, SimpleStreamOptions,
+    UserContentBlock,
 };
 use pi_session::{
-    append_subagent_delegation_guidance, filter_parent_skills, load_skills, AgentSession,
-    AgentSessionConfig, LoadSkillsOptions, LoadSkillsResult, SessionManager, SessionSummary,
-    SubagentRunReport, SubagentTool, SubagentToolConfig, DEFAULT_SUBAGENT_MAX_DEPTH,
+    append_subagent_delegation_guidance, filter_parent_skills, format_static_date_context,
+    load_skills, AgentSession, AgentSessionConfig, LoadSkillsOptions, LoadSkillsResult,
+    SessionManager, SessionSummary, SubagentRunReport, SubagentTool, SubagentToolConfig,
+    DEFAULT_SUBAGENT_MAX_DEPTH,
 };
-use pi_tools::SpillPolicy;
+use pi_tools::{current_date_utc, SpillPolicy};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, RwLock};
 
 use crate::approval::{wrap_tools_with_approval, ApprovalGate, ServerEvent};
+use crate::audit::AuditLedger;
 use crate::config::{apply_model_overrides, ServerConfig, ToolsMode};
 use crate::error::ServerError;
 use crate::router::CreateSessionRequest;
@@ -98,6 +101,7 @@ pub struct AppState {
     config: Arc<ServerConfig>,
     skills_result: Arc<LoadSkillsResult>,
     sessions: Arc<RwLock<HashMap<String, Arc<ManagedSession>>>>,
+    audit_ledger: AuditLedger,
 }
 
 impl AppState {
@@ -108,10 +112,12 @@ impl AppState {
             skill_paths: config.skill_dirs.clone(),
             include_defaults: true,
         });
+        let audit_ledger = AuditLedger::new(config.sessions_dir.join("audit_ledger.jsonl"));
         Self {
             config: Arc::new(config),
             skills_result: Arc::new(skills_result),
             sessions: Arc::new(RwLock::new(HashMap::new())),
+            audit_ledger,
         }
     }
 
@@ -121,6 +127,10 @@ impl AppState {
 
     pub fn skills_result(&self) -> &LoadSkillsResult {
         &self.skills_result
+    }
+
+    pub fn audit_ledger(&self) -> &AuditLedger {
+        &self.audit_ledger
     }
 
     fn build_managed_session(
@@ -133,7 +143,7 @@ impl AppState {
     ) -> Result<Arc<ManagedSession>, ServerError> {
         let session_id = sm.session_id().to_string();
         let (event_tx, _) = broadcast::channel(SESSION_EVENT_CHANNEL_CAPACITY);
-        let approval_gate = ApprovalGate::new(event_tx.clone());
+        let approval_gate = ApprovalGate::with_audit(event_tx.clone(), self.audit_ledger.clone());
 
         // Session-scoped L1 disk spill directory strictly inside OS temp dir (never in user cwd).
         let spill_dir = std::env::temp_dir()
@@ -177,13 +187,22 @@ impl AppState {
         let tools =
             wrap_tools_with_approval(parent_tools, &session_id, &confirm_tools, &approval_gate);
 
-        let effective_system_prompt = if !self.config.subagent_registry.names().is_empty()
+        let mut effective_system_prompt = if !self.config.subagent_registry.names().is_empty()
             && self.config.tools_mode != ToolsMode::None
         {
             append_subagent_delegation_guidance(&system_prompt, &self.config.subagent_registry)
         } else {
             system_prompt
         };
+        if !effective_system_prompt.contains("Current date:") {
+            let date_note = format_static_date_context(&current_date_utc());
+            if effective_system_prompt.trim().is_empty() {
+                effective_system_prompt = date_note;
+            } else {
+                effective_system_prompt.push_str("\n\n");
+                effective_system_prompt.push_str(&date_note);
+            }
+        }
 
         let session = AgentSession::new(AgentSessionConfig {
             model,
@@ -200,7 +219,36 @@ impl AppState {
         })?;
 
         let tx_for_sub = event_tx.clone();
+        let ledger_for_sub = self.audit_ledger.clone();
+        let sid_for_sub = session_id.clone();
         let event_sub = session.subscribe_sync(move |event, _signal| {
+            if let AgentEvent::ToolExecutionEnd {
+                tool_name,
+                result,
+                is_error: true,
+                ..
+            } = &event
+            {
+                let text = result
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        UserContentBlock::Text(t) => Some(t.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.contains("[shell_guard:") {
+                    let _ = ledger_for_sub.record(
+                        Some(sid_for_sub.clone()),
+                        "shell_guard_blocked",
+                        Some(tool_name.clone()),
+                        "blocked",
+                        Some(text),
+                        Some("shell_guard".to_string()),
+                    );
+                }
+            }
             let _ = tx_for_sub.send(ServerEvent::Agent(Box::new(event)));
         });
 
@@ -264,7 +312,15 @@ impl AppState {
         self.sessions
             .write()
             .await
-            .insert(id, Arc::clone(&managed));
+            .insert(id.clone(), Arc::clone(&managed));
+        let _ = self.audit_ledger.record(
+            Some(id),
+            "session_created",
+            None,
+            "created",
+            managed.name(),
+            Some("api".to_string()),
+        );
         Ok(managed)
     }
 
@@ -334,6 +390,14 @@ impl AppState {
             if managed.spill_dir.exists() {
                 let _ = fs::remove_dir_all(&managed.spill_dir);
             }
+            let _ = self.audit_ledger.record(
+                Some(id.to_string()),
+                "session_deleted",
+                None,
+                "deleted",
+                None,
+                Some("api".to_string()),
+            );
             return Ok(());
         }
 
@@ -347,6 +411,14 @@ impl AppState {
         if spill_dir.exists() {
             let _ = fs::remove_dir_all(spill_dir);
         }
+        let _ = self.audit_ledger.record(
+            Some(id.to_string()),
+            "session_deleted",
+            None,
+            "deleted",
+            None,
+            Some("api".to_string()),
+        );
         Ok(())
     }
 

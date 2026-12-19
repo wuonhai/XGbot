@@ -1,5 +1,6 @@
 //! Pure-Rust native Pi coding-agent tools implementing `pi_agent::AgentTool`.
 
+pub mod discover;
 pub mod edit;
 pub mod file_mutation_queue;
 pub mod find;
@@ -9,6 +10,7 @@ pub mod path_utils;
 pub mod read;
 pub mod shell;
 pub mod spill;
+pub mod time;
 pub mod truncate;
 pub mod web;
 pub mod write;
@@ -18,6 +20,10 @@ use std::sync::Arc;
 
 use pi_agent::AgentTool;
 
+pub use discover::{
+    create_tool_hub_tool, DiscoverableToolEntry, DiscoverableToolRegistry, ToolHubTool,
+    TOOL_HUB_NAME,
+};
 pub use edit::{
     apply_edits_to_normalized_content, apply_replacements_to_original, create_edit_tool,
     fuzzy_find_text, generate_diff_string, generate_edit_diff, generate_unified_patch,
@@ -40,14 +46,16 @@ pub use path_utils::{
 };
 pub use read::{create_read_tool, ReadOperations, ReadTool, ReadToolDetails, ReadToolOptions};
 pub use shell::{
-    create_bash_tool, create_powershell_tool, create_shell_tool, default_shell_tool_name,
-    resolve_effective_timeout, resolve_platform_shell, resolve_shell_from_candidates,
-    ResolvedShell, ShellExecOptions, ShellKind, ShellOperations, ShellTool, ShellToolDetails,
+    create_bash_tool, create_powershell_tool, create_shell_tool, default_destructive_command_guard,
+    default_shell_tool_name, inspect_shell_command, resolve_effective_timeout,
+    resolve_platform_shell, resolve_shell_from_candidates, ResolvedShell, ShellCommandGuard,
+    ShellExecOptions, ShellGuardDecision, ShellKind, ShellOperations, ShellTool, ShellToolDetails,
     ShellToolOptions, ShellToolOutput, DEFAULT_SHELL_TIMEOUT_SECS,
 };
 pub use spill::{
     estimate_text_tokens, SpillOutcome, SpillPolicy, DEFAULT_MAX_INLINE_TOKENS, SPILL_GAP,
 };
+pub use time::{create_current_time_tool, current_date_utc, CurrentTimeTool, CURRENT_TIME_TOOL_NAME};
 pub use truncate::{
     format_size, slice_head, slice_tail, truncate_head, truncate_line, truncate_tail,
     TruncatedBy, TruncatedLine, TruncationOptions, TruncationResult, DEFAULT_MAX_BYTES,
@@ -72,7 +80,7 @@ pub fn create_coding_tools(cwd: impl Into<PathBuf>) -> Vec<Arc<dyn AgentTool>> {
     ]
 }
 
-/// Create the Pi read-only exploration toolset: `read`, `grep`, `find`, `ls`.
+/// Create the Pi read-only exploration toolset: `read`, `grep`, `find`, `ls`, `current_time`.
 pub fn create_read_only_tools(cwd: impl Into<PathBuf>) -> Vec<Arc<dyn AgentTool>> {
     let cwd = cwd.into();
     vec![
@@ -80,10 +88,11 @@ pub fn create_read_only_tools(cwd: impl Into<PathBuf>) -> Vec<Arc<dyn AgentTool>
         create_grep_tool(cwd.clone()),
         create_find_tool(cwd.clone()),
         create_ls_tool(cwd),
+        create_current_time_tool(),
     ]
 }
 
-/// Create all 7 Pi coding-agent tools: `read`, `write`, `edit`, `shell`, `grep`, `find`, `ls`.
+/// Create all 8 Pi coding-agent tools: `read`, `write`, `edit`, `shell`, `grep`, `find`, `ls`, `current_time`.
 pub fn create_all_tools(cwd: impl Into<PathBuf>) -> Vec<Arc<dyn AgentTool>> {
     let cwd = cwd.into();
     vec![
@@ -94,5 +103,6 @@ pub fn create_all_tools(cwd: impl Into<PathBuf>) -> Vec<Arc<dyn AgentTool>> {
         create_grep_tool(cwd.clone()),
         create_find_tool(cwd.clone()),
         create_ls_tool(cwd),
+        create_current_time_tool(),
     ]
 }

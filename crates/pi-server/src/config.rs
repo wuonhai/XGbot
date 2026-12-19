@@ -13,8 +13,8 @@ use pi_session::{
     DEFAULT_SUBAGENT_MAX_DEPTH,
 };
 use pi_tools::{
-    create_all_tools, create_coding_tools, create_read_only_tools, create_web_tools,
-    WebToolsConfig,
+    create_all_tools, create_coding_tools, create_read_only_tools, create_tool_hub_tool,
+    create_web_tools, DiscoverableToolRegistry, WebToolsConfig,
 };
 use serde::{Deserialize, Serialize};
 
@@ -153,6 +153,7 @@ pub struct ServerConfig {
     pub subagent_model_resolver: Option<SubagentModelResolver>,
     pub enable_web_tools: bool,
     pub web_tools_config: Option<WebToolsConfig>,
+    pub discoverable_tools: DiscoverableToolRegistry,
 }
 
 /// Parsed CLI configuration for the `pi-server` binary.
@@ -185,6 +186,7 @@ impl Default for ServerConfig {
             subagent_model_resolver: None,
             enable_web_tools: false,
             web_tools_config: None,
+            discoverable_tools: DiscoverableToolRegistry::new(),
         }
     }
 }
@@ -230,6 +232,9 @@ impl ServerConfig {
         };
         if self.web_tools_active(enable_web_override) {
             tools.extend(create_web_tools(self.resolve_web_tools_config()));
+        }
+        if !self.discoverable_tools.is_empty() && self.tools_mode != ToolsMode::None {
+            tools.push(create_tool_hub_tool(self.discoverable_tools.clone()));
         }
         tools.extend(self.extra_tools.iter().cloned());
         tools.sort_by(|a, b| a.name().cmp(b.name()));

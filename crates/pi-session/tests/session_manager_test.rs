@@ -7,8 +7,10 @@ use pi_ai::{
     UserContent, UserMessage,
 };
 use pi_session::{
-    build_context_entries, build_session_context, session_convert_to_llm, SessionEntry,
-    SessionManager, BRANCH_SUMMARY_PREFIX, COMPACTION_SUMMARY_PREFIX, CURRENT_SESSION_VERSION,
+    build_context_entries, build_session_context, format_static_date_context,
+    session_convert_to_llm, session_sidecar_path, SessionEntry, SessionManager,
+    SessionSidecarIndex, BRANCH_SUMMARY_PREFIX, COMPACTION_SUMMARY_PREFIX, CURRENT_SESSION_VERSION,
+    SESSION_SIDECAR_VERSION,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -462,4 +464,173 @@ fn open_rejects_non_session_file_and_session_info_clears_name_and_fork_rewires_l
     // ModelChange originally had the label entry as parent; after label removal it must rewire to u1!
     assert_eq!(forked.get_entry(&mc).unwrap().parent_id(), Some(u1.as_str()));
     assert_eq!(forked.get_label(&u1), Some("checkpoint"));
+}
+
+// =========================================================================
+// Wave 1B RED -> GREEN TDD Tests (O(1) Sidecar Index & Static Date Helper)
+// =========================================================================
+
+#[test]
+fn sidecar_index_auto_written_on_create_and_append_with_accurate_metadata_and_offset() {
+    let dir = tempdir().unwrap();
+    let mut sm = SessionManager::create("/proj/sidecar", dir.path()).unwrap();
+    let jsonl_path = sm.session_file().unwrap().to_path_buf();
+    let idx_path = session_sidecar_path(&jsonl_path);
+    assert!(
+        idx_path.to_string_lossy().ends_with(".jsonl.idx.json"),
+        "expected .jsonl.idx.json suffix, got {}",
+        idx_path.display()
+    );
+    assert!(idx_path.exists(), "sidecar must be created immediately on create()");
+
+    let (idx0, hit0) = SessionManager::read_session_index(&jsonl_path).unwrap();
+    assert!(hit0, "freshly created session should hit sidecar");
+    assert_eq!(idx0.version, SESSION_SIDECAR_VERSION);
+    assert_eq!(idx0.entry_count, 0);
+    assert_eq!(idx0.leaf_id, None);
+    assert_eq!(idx0.header.id, sm.session_id());
+
+    let u1 = sm.append_message(user_msg("hello sidecar")).unwrap();
+    let offset_before_second = fs::metadata(&jsonl_path).unwrap().len();
+    let a1 = sm.append_message(assistant_msg("sidecar reply")).unwrap();
+    let offset_before_info = fs::metadata(&jsonl_path).unwrap().len();
+    let info_id = sm
+        .append_session_info(Some("Sidecar Session".to_string()))
+        .unwrap();
+
+    let (idx, hit) = SessionManager::read_session_index(&jsonl_path).unwrap();
+    assert!(hit, "sidecar must be up-to-date after appends");
+    assert_eq!(idx.version, SESSION_SIDECAR_VERSION);
+    assert_eq!(idx.file_size, fs::metadata(&jsonl_path).unwrap().len());
+    assert_eq!(idx.entry_count, 3);
+    assert_eq!(idx.leaf_id.as_deref(), Some(info_id.as_str()));
+    assert_eq!(idx.name.as_deref(), Some("Sidecar Session"));
+    assert_eq!(idx.last_entry_offset, offset_before_info);
+    assert!(idx.last_entry_offset > offset_before_second);
+    assert!(idx.last_timestamp_ms.is_some());
+    assert_eq!(idx.message_count, 2);
+    assert_eq!(idx.first_message, "hello sidecar");
+    let _ = (u1, a1);
+}
+
+#[test]
+fn list_sessions_indexed_hits_sidecars_ignores_idx_files_and_sorts_newest_first() {
+    let dir = tempdir().unwrap();
+
+    let mut s1 = SessionManager::create("/proj", dir.path()).unwrap();
+    let s1_id = s1.session_id().to_string();
+    s1.append_message(user_msg("older session")).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let mut s2 = SessionManager::create("/proj", dir.path()).unwrap();
+    let s2_id = s2.session_id().to_string();
+    let s2_path = s2.session_file().unwrap().to_path_buf();
+    s2.append_message(user_msg("newer session")).unwrap();
+    s2.append_session_info(Some("Newest".to_string())).unwrap();
+
+    let items = SessionManager::list_sessions_indexed(dir.path()).unwrap();
+    assert_eq!(items.len(), 2, "must list only .jsonl sessions and ignore .idx.json");
+    assert_eq!(items[0].index.header.id, s2_id);
+    assert_eq!(items[0].index.name.as_deref(), Some("Newest"));
+    assert!(items[0].loaded_from_sidecar);
+    assert_eq!(items[1].index.header.id, s1_id);
+    assert!(items[1].loaded_from_sidecar);
+
+    // Deleting a session also cleans up its sidecar file
+    let s2_idx = session_sidecar_path(&s2_path);
+    assert!(s2_idx.exists());
+    SessionManager::delete_session(&s2_path).unwrap();
+    assert!(!s2_path.exists());
+    assert!(!s2_idx.exists(), "delete_session should also remove .idx.json");
+}
+
+#[test]
+fn external_append_invalidates_stale_sidecar_and_rebuilds_transparently() {
+    let dir = tempdir().unwrap();
+    let mut sm = SessionManager::create("/proj", dir.path()).unwrap();
+    let jsonl_path = sm.session_file().unwrap().to_path_buf();
+    let u1 = sm.append_message(user_msg("first")).unwrap();
+
+    // Confirm initial hit
+    let (idx1, hit1) = SessionManager::read_session_index(&jsonl_path).unwrap();
+    assert!(hit1);
+    assert_eq!(idx1.entry_count, 1);
+
+    // Externally append a new valid JSONL entry without touching the sidecar
+    let external_entry = SessionEntry::Message {
+        id: "ext-9999".to_string(),
+        parent_id: Some(u1),
+        timestamp: "2026-12-19T21:10:00.000Z".to_string(),
+        message: assistant_msg("externally appended"),
+    };
+    let expected_offset = fs::metadata(&jsonl_path).unwrap().len();
+    {
+        let mut f = OpenOptions::new().append(true).open(&jsonl_path).unwrap();
+        writeln!(f, "{}", serde_json::to_string(&external_entry).unwrap()).unwrap();
+        f.flush().unwrap();
+    }
+
+    // First read detects stale sidecar -> rebuilds (loaded_from_sidecar == false)
+    let (rebuilt, hit2) = SessionManager::read_session_index(&jsonl_path).unwrap();
+    assert!(!hit2, "stale sidecar must trigger rebuild");
+    assert_eq!(rebuilt.entry_count, 2);
+    assert_eq!(rebuilt.leaf_id.as_deref(), Some("ext-9999"));
+    assert_eq!(rebuilt.last_entry_offset, expected_offset);
+
+    // Second read immediately hits the freshly rebuilt sidecar (loaded_from_sidecar == true)
+    let (cached, hit3) = SessionManager::read_session_index(&jsonl_path).unwrap();
+    assert!(hit3, "second read after rebuild must hit sidecar");
+    assert_eq!(cached, rebuilt);
+}
+
+#[test]
+fn corrupt_or_deleted_or_version_mismatched_sidecar_self_heals_without_losing_history() {
+    let dir = tempdir().unwrap();
+    let mut sm = SessionManager::create("/proj", dir.path()).unwrap();
+    let jsonl_path = sm.session_file().unwrap().to_path_buf();
+    let idx_path = session_sidecar_path(&jsonl_path);
+    let _u1 = sm.append_message(user_msg("precious history")).unwrap();
+    let a1 = sm.append_message(assistant_msg("must survive")).unwrap();
+
+    // 1. Corrupt sidecar JSON
+    fs::write(&idx_path, "{not valid json!!!").unwrap();
+    let (healed1, hit1) = SessionManager::read_session_index(&jsonl_path).unwrap();
+    assert!(!hit1);
+    assert_eq!(healed1.entry_count, 2);
+    assert_eq!(healed1.leaf_id.as_deref(), Some(a1.as_str()));
+
+    let (_, hit1_again) = SessionManager::read_session_index(&jsonl_path).unwrap();
+    assert!(hit1_again);
+
+    // 2. Delete sidecar completely
+    fs::remove_file(&idx_path).unwrap();
+    let (healed2, hit2) = SessionManager::read_session_index(&jsonl_path).unwrap();
+    assert!(!hit2);
+    assert_eq!(healed2.entry_count, 2);
+    assert!(idx_path.exists());
+
+    // 3. Version mismatch in sidecar
+    let mut bad_ver: SessionSidecarIndex =
+        serde_json::from_str(&fs::read_to_string(&idx_path).unwrap()).unwrap();
+    bad_ver.version = 999;
+    fs::write(&idx_path, serde_json::to_string(&bad_ver).unwrap()).unwrap();
+    let (healed3, hit3) = SessionManager::read_session_index(&jsonl_path).unwrap();
+    assert!(!hit3);
+    assert_eq!(healed3.version, SESSION_SIDECAR_VERSION);
+
+    // Original .jsonl transcript remains 100% intact
+    let reopened = SessionManager::open(&jsonl_path).unwrap();
+    assert_eq!(reopened.get_entries().len(), 2);
+    assert_eq!(reopened.get_leaf_id(), Some(a1.as_str()));
+}
+
+#[test]
+fn format_static_date_context_is_clean_and_deterministic() {
+    let note = format_static_date_context("2026-12-19");
+    assert_eq!(
+        note,
+        "Current date: 2026-12-19. Call the `current_time` tool whenever you need exact time-of-day or timezone."
+    );
+    assert_eq!(format_static_date_context("2026-12-19"), note);
 }

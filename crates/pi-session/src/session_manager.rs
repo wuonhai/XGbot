@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::SessionError;
 
 pub const CURRENT_SESSION_VERSION: u32 = 3;
+pub const SESSION_SIDECAR_VERSION: u32 = 1;
 
 pub const COMPACTION_SUMMARY_PREFIX: &str =
     "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
@@ -252,6 +253,199 @@ pub struct SessionSummary {
     pub modified: String,
     pub message_count: usize,
     pub first_message: String,
+}
+
+/// O(1) sidecar metadata & tail-offset index stored at `<session>.jsonl.idx.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSidecarIndex {
+    pub version: u32,
+    pub file_size: u64,
+    pub modified_ms: u64,
+    pub entry_count: usize,
+    pub header: SessionHeader,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub last_entry_offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_timestamp_ms: Option<i64>,
+    #[serde(default)]
+    pub message_count: usize,
+    #[serde(default)]
+    pub first_message: String,
+}
+
+/// Session listing entry returned by [`SessionManager::list_sessions_indexed`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionListItem {
+    pub path: PathBuf,
+    pub index: SessionSidecarIndex,
+    pub loaded_from_sidecar: bool,
+}
+
+/// Compute the sidecar index path (`<stem>.jsonl.idx.json`) for a `.jsonl` session file.
+pub fn session_sidecar_path(jsonl_path: &Path) -> PathBuf {
+    let mut os = jsonl_path.as_os_str().to_os_string();
+    os.push(".idx.json");
+    PathBuf::from(os)
+}
+
+fn iso_to_i64_millis(ts: &str) -> Option<i64> {
+    DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+fn millis_to_iso(ms: i64) -> Option<String> {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+fn file_size_and_modified_ms(path: &Path) -> Result<(u64, u64), SessionError> {
+    let meta = fs::metadata(path)?;
+    let size = meta.len();
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    Ok((size, modified_ms))
+}
+
+fn write_sidecar_atomic(jsonl_path: &Path, index: &SessionSidecarIndex) -> Result<(), SessionError> {
+    let sidecar_path = session_sidecar_path(jsonl_path);
+    let mut tmp_os = jsonl_path.as_os_str().to_os_string();
+    tmp_os.push(format!(".idx.{}.tmp", Uuid::new_v4().simple()));
+    let tmp_path = PathBuf::from(tmp_os);
+
+    let payload = serde_json::to_vec(index)?;
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp_path)?;
+        f.write_all(&payload)?;
+        f.flush()?;
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, &sidecar_path) {
+        // Fallback if target replacement had a transient conflict on Windows
+        let _ = fs::remove_file(&sidecar_path);
+        if let Err(retry_err) = fs::rename(&tmp_path, &sidecar_path) {
+            let _ = fs::remove_file(&tmp_path);
+            tracing::warn!(
+                path = %sidecar_path.display(),
+                first_error = %err,
+                retry_error = %retry_err,
+                "failed to atomically replace session sidecar index"
+            );
+            return Err(SessionError::Io(retry_err));
+        }
+    }
+    Ok(())
+}
+
+fn rebuild_sidecar_from_jsonl(jsonl_path: &Path) -> Result<SessionSidecarIndex, SessionError> {
+    let (file_size, modified_ms) = file_size_and_modified_ms(jsonl_path)?;
+    let file = File::open(jsonl_path)?;
+    let mut reader = BufReader::new(file);
+
+    let mut header: Option<SessionHeader> = None;
+    let mut entry_count = 0usize;
+    let mut leaf_id: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut last_entry_offset = 0u64;
+    let mut last_timestamp_ms: Option<i64> = None;
+    let mut message_count = 0usize;
+    let mut first_message = String::new();
+
+    let mut offset = 0u64;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes_read = match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        let line_start = offset;
+        offset = offset.saturating_add(bytes_read as u64);
+
+        if line.trim().is_empty() {
+            continue;
+        }
+        match parse_jsonl_line(&line) {
+            Some(Ok(h)) => {
+                if header.is_none() {
+                    if last_timestamp_ms.is_none() {
+                        last_timestamp_ms = iso_to_i64_millis(&h.timestamp);
+                    }
+                    header = Some(h);
+                }
+            }
+            Some(Err(entry)) => {
+                entry_count += 1;
+                last_entry_offset = line_start;
+                leaf_id = Some(entry.id().to_string());
+                if let Some(ts_ms) = iso_to_i64_millis(entry.timestamp()) {
+                    last_timestamp_ms = Some(match last_timestamp_ms {
+                        Some(prev) => prev.max(ts_ms),
+                        None => ts_ms,
+                    });
+                }
+                match &entry {
+                    SessionEntry::SessionInfo { name: n, .. } => {
+                        name = n
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                    }
+                    SessionEntry::Message { message, .. } => {
+                        message_count += 1;
+                        if first_message.is_empty() && message.role() == "user" {
+                            let txt = extract_message_text(message);
+                            if !txt.is_empty() {
+                                first_message = txt;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    let Some(header) = header else {
+        return Err(SessionError::InvalidSessionFile(format!(
+            "missing valid session header in {}",
+            jsonl_path.display()
+        )));
+    };
+
+    if first_message.is_empty() {
+        first_message = "(no messages)".to_string();
+    }
+
+    Ok(SessionSidecarIndex {
+        version: SESSION_SIDECAR_VERSION,
+        file_size,
+        modified_ms,
+        entry_count,
+        header,
+        leaf_id,
+        name,
+        last_entry_offset,
+        last_timestamp_ms,
+        message_count,
+        first_message,
+    })
 }
 
 /// Create a Pi `compactionSummary` custom [`AgentMessage`].
@@ -589,6 +783,9 @@ pub struct SessionManager {
     by_id: HashMap<String, usize>,
     labels_by_id: HashMap<String, String>,
     leaf_id: Option<String>,
+    last_entry_offset: u64,
+    message_count: usize,
+    first_message: String,
 }
 
 impl SessionManager {
@@ -608,6 +805,9 @@ impl SessionManager {
             by_id: HashMap::new(),
             labels_by_id: HashMap::new(),
             leaf_id: None,
+            last_entry_offset: 0,
+            message_count: 0,
+            first_message: String::new(),
         }
     }
 
@@ -632,41 +832,56 @@ impl SessionManager {
             parent_session: None,
         };
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&file_path)?;
-        writeln!(file, "{}", serde_json::to_string(&header)?)?;
-        file.flush()?;
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&file_path)?;
+            writeln!(file, "{}", serde_json::to_string(&header)?)?;
+            file.flush()?;
+        }
 
-        Ok(Self {
+        let manager = Self {
             header,
             session_file: Some(file_path),
             entries: Vec::new(),
             by_id: HashMap::new(),
             labels_by_id: HashMap::new(),
             leaf_id: None,
-        })
+            last_entry_offset: 0,
+            message_count: 0,
+            first_message: String::new(),
+        };
+        manager.sync_sidecar_best_effort();
+        Ok(manager)
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, SessionError> {
         let path_ref = path.as_ref();
         let file = File::open(path_ref)?;
-        let reader = BufReader::new(file);
+        let mut reader = BufReader::new(file);
 
         let mut header: Option<SessionHeader> = None;
         let mut entries = Vec::new();
         let mut had_trailing_incomplete = false;
+        let mut last_entry_offset = 0u64;
+        let mut offset = 0u64;
+        let mut line = String::new();
 
-        for line_res in reader.lines() {
-            let line = match line_res {
-                Ok(l) => l,
+        loop {
+            line.clear();
+            let bytes_read = match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(n) => n,
                 Err(_) => {
                     had_trailing_incomplete = true;
                     break;
                 }
             };
+            let line_start = offset;
+            offset = offset.saturating_add(bytes_read as u64);
+
             if line.trim().is_empty() {
                 continue;
             }
@@ -677,6 +892,7 @@ impl SessionManager {
                     }
                 }
                 Some(Err(e)) => {
+                    last_entry_offset = line_start;
                     entries.push(e);
                 }
                 None => {
@@ -711,6 +927,9 @@ impl SessionManager {
             by_id: HashMap::new(),
             labels_by_id: HashMap::new(),
             leaf_id: None,
+            last_entry_offset,
+            message_count: 0,
+            first_message: String::new(),
         };
         manager.rebuild_index();
         Ok(manager)
@@ -737,37 +956,108 @@ impl SessionManager {
         self.by_id.clear();
         self.labels_by_id.clear();
         self.leaf_id = None;
+        self.message_count = 0;
+        self.first_message.clear();
         for (idx, entry) in self.entries.iter().enumerate() {
             self.by_id.insert(entry.id().to_string(), idx);
             self.leaf_id = Some(entry.id().to_string());
-            if let SessionEntry::Label {
-                target_id, label, ..
-            } = entry
-            {
-                match label {
+            match entry {
+                SessionEntry::Label {
+                    target_id, label, ..
+                } => match label {
                     Some(text) if !text.is_empty() => {
                         self.labels_by_id.insert(target_id.clone(), text.clone());
                     }
                     _ => {
                         self.labels_by_id.remove(target_id);
                     }
+                },
+                SessionEntry::Message { message, .. } => {
+                    self.message_count += 1;
+                    if self.first_message.is_empty() && message.role() == "user" {
+                        let txt = extract_message_text(message);
+                        if !txt.is_empty() {
+                            self.first_message = txt;
+                        }
+                    }
                 }
+                _ => {}
             }
+        }
+    }
+
+    fn sync_sidecar_best_effort(&self) {
+        let Some(path) = &self.session_file else {
+            return;
+        };
+        let Ok((file_size, modified_ms)) = file_size_and_modified_ms(path) else {
+            return;
+        };
+        let mut last_timestamp_ms = iso_to_i64_millis(&self.header.timestamp);
+        for entry in &self.entries {
+            if let Some(ts) = iso_to_i64_millis(entry.timestamp()) {
+                last_timestamp_ms = Some(match last_timestamp_ms {
+                    Some(prev) => prev.max(ts),
+                    None => ts,
+                });
+            }
+        }
+        let first_message = if self.first_message.is_empty() {
+            "(no messages)".to_string()
+        } else {
+            self.first_message.clone()
+        };
+        let index = SessionSidecarIndex {
+            version: SESSION_SIDECAR_VERSION,
+            file_size,
+            modified_ms,
+            entry_count: self.entries.len(),
+            header: self.header.clone(),
+            leaf_id: self.leaf_id.clone(),
+            name: self.session_name().map(ToString::to_string),
+            last_entry_offset: self.last_entry_offset,
+            last_timestamp_ms,
+            message_count: self.message_count,
+            first_message,
+        };
+        if let Err(err) = write_sidecar_atomic(path, &index) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to sync session sidecar index (jsonl write preserved)"
+            );
         }
     }
 
     fn append_entry(&mut self, entry: SessionEntry) -> Result<String, SessionError> {
         let id = entry.id().to_string();
-        if let Some(path) = &self.session_file {
+        let entry_offset = if let Some(path) = &self.session_file {
+            let prev_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
             let line = serde_json::to_string(&entry)?;
-            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-            writeln!(file, "{line}")?;
-            file.flush()?;
+            {
+                let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+                writeln!(file, "{line}")?;
+                file.flush()?;
+            }
+            prev_size
+        } else {
+            0
+        };
+        if let SessionEntry::Message { message, .. } = &entry {
+            self.message_count += 1;
+            if self.first_message.is_empty() && message.role() == "user" {
+                let txt = extract_message_text(message);
+                if !txt.is_empty() {
+                    self.first_message = txt;
+                }
+            }
         }
         let idx = self.entries.len();
         self.entries.push(entry);
         self.by_id.insert(id.clone(), idx);
         self.leaf_id = Some(id.clone());
+        self.last_entry_offset = entry_offset;
+        self.sync_sidecar_best_effort();
         Ok(id)
     }
 
@@ -1106,19 +1396,24 @@ impl SessionManager {
                 .map(|p| p.to_string_lossy().into_owned()),
         };
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&new_path)?;
-        writeln!(file, "{}", serde_json::to_string(&header)?)?;
-        for entry in &path_without_labels {
-            writeln!(file, "{}", serde_json::to_string(entry)?)?;
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&new_path)?;
+            writeln!(file, "{}", serde_json::to_string(&header)?)?;
+            for entry in &path_without_labels {
+                writeln!(file, "{}", serde_json::to_string(entry)?)?;
+            }
+            for entry in &label_entries {
+                writeln!(file, "{}", serde_json::to_string(entry)?)?;
+            }
+            file.flush()?;
         }
-        for entry in &label_entries {
-            writeln!(file, "{}", serde_json::to_string(entry)?)?;
-        }
-        file.flush()?;
+
+        // Best-effort sidecar build for the newly forked session
+        let _ = Self::read_session_index(&new_path);
 
         Ok(new_path)
     }
@@ -1131,82 +1426,131 @@ impl SessionManager {
         build_session_context(&self.entries, self.leaf_id.as_deref())
     }
 
-    pub fn list_sessions(
+    /// Read session metadata in O(1) from `<jsonl>.idx.json` when valid and fresh,
+    /// or self-heal by rebuilding and atomically writing the sidecar if missing, corrupt,
+    /// version-mismatched, or stale (`file_size` / `modified_ms` mismatch).
+    ///
+    /// Returns `(index, loaded_from_sidecar)`.
+    pub fn read_session_index(
+        jsonl_path: impl AsRef<Path>,
+    ) -> Result<(SessionSidecarIndex, bool), SessionError> {
+        let path = jsonl_path.as_ref();
+        let (file_size, modified_ms) = file_size_and_modified_ms(path)?;
+        let sidecar_path = session_sidecar_path(path);
+
+        if let Ok(raw) = fs::read_to_string(&sidecar_path) {
+            if let Ok(index) = serde_json::from_str::<SessionSidecarIndex>(&raw) {
+                if index.version == SESSION_SIDECAR_VERSION
+                    && index.file_size == file_size
+                    && index.modified_ms == modified_ms
+                {
+                    return Ok((index, true));
+                }
+            }
+        }
+
+        let rebuilt = rebuild_sidecar_from_jsonl(path)?;
+        if let Err(err) = write_sidecar_atomic(path, &rebuilt) {
+            tracing::warn!(
+                path = %sidecar_path.display(),
+                error = %err,
+                "failed to persist rebuilt sidecar index"
+            );
+        }
+        Ok((rebuilt, false))
+    }
+
+    /// List all valid `*.jsonl` sessions in `sessions_dir` using O(1) sidecar indexes,
+    /// ignoring `*.idx.json` files and sorting newest-first (`last_timestamp_ms` / `modified_ms` desc).
+    pub fn list_sessions_indexed(
         sessions_dir: impl AsRef<Path>,
-    ) -> Result<Vec<SessionSummary>, SessionError> {
+    ) -> Result<Vec<SessionListItem>, SessionError> {
         let dir = sessions_dir.as_ref();
         if !dir.exists() {
             return Ok(Vec::new());
         }
 
-        let mut summaries = Vec::new();
+        let mut items = Vec::new();
         for dir_entry in fs::read_dir(dir)? {
             let dir_entry = dir_entry?;
             let path = dir_entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
             }
-            let Ok(content) = fs::read_to_string(&path) else {
+            let Ok((index, loaded_from_sidecar)) = Self::read_session_index(&path) else {
                 continue;
             };
-            let (Some(header), entries) = parse_session_entries(&content) else {
-                continue;
-            };
-
-            let mut name: Option<String> = None;
-            let mut message_count = 0usize;
-            let mut first_message = String::new();
-            let mut modified = header.timestamp.clone();
-
-            for entry in &entries {
-                if entry.timestamp() > modified.as_str() {
-                    modified = entry.timestamp().to_string();
-                }
-                match entry {
-                    SessionEntry::SessionInfo { name: n, .. } => {
-                        name = n
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
-                    }
-                    SessionEntry::Message { message, .. } => {
-                        message_count += 1;
-                        if first_message.is_empty() && message.role() == "user" {
-                            let txt = extract_message_text(message);
-                            if !txt.is_empty() {
-                                first_message = txt;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if first_message.is_empty() {
-                first_message = "(no messages)".to_string();
-            }
-
-            summaries.push(SessionSummary {
-                id: header.id,
+            items.push(SessionListItem {
                 path,
-                cwd: header.cwd,
-                name,
-                parent_session: header.parent_session,
-                created: header.timestamp,
-                modified,
-                message_count,
-                first_message,
+                index,
+                loaded_from_sidecar,
             });
         }
 
-        // Most recently modified first
-        summaries.sort_by(|a, b| b.modified.cmp(&a.modified));
+        items.sort_by(|a, b| {
+            let a_key = (
+                a.index
+                    .last_timestamp_ms
+                    .unwrap_or(a.index.modified_ms as i64),
+                a.index.modified_ms,
+            );
+            let b_key = (
+                b.index
+                    .last_timestamp_ms
+                    .unwrap_or(b.index.modified_ms as i64),
+                b.index.modified_ms,
+            );
+            b_key.cmp(&a_key)
+        });
+        Ok(items)
+    }
+
+    pub fn list_sessions(
+        sessions_dir: impl AsRef<Path>,
+    ) -> Result<Vec<SessionSummary>, SessionError> {
+        let items = Self::list_sessions_indexed(sessions_dir)?;
+        let summaries = items
+            .into_iter()
+            .map(|item| {
+                let idx = item.index;
+                let modified = idx
+                    .last_timestamp_ms
+                    .and_then(millis_to_iso)
+                    .unwrap_or_else(|| idx.header.timestamp.clone());
+                let first_message = if idx.first_message.is_empty() {
+                    "(no messages)".to_string()
+                } else {
+                    idx.first_message
+                };
+                SessionSummary {
+                    id: idx.header.id,
+                    path: item.path,
+                    cwd: idx.header.cwd,
+                    name: idx.name,
+                    parent_session: idx.header.parent_session,
+                    created: idx.header.timestamp,
+                    modified,
+                    message_count: idx.message_count,
+                    first_message,
+                }
+            })
+            .collect();
         Ok(summaries)
     }
 
     pub fn delete_session(path: impl AsRef<Path>) -> Result<(), SessionError> {
-        fs::remove_file(path)?;
+        let path_ref = path.as_ref();
+        fs::remove_file(path_ref)?;
+        let sidecar = session_sidecar_path(path_ref);
+        if let Err(err) = fs::remove_file(&sidecar) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    path = %sidecar.display(),
+                    error = %err,
+                    "failed to remove session sidecar index during delete_session"
+                );
+            }
+        }
         Ok(())
     }
 }

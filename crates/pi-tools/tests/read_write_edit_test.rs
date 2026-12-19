@@ -621,7 +621,7 @@ fn toolset_constructors_expose_expected_tools() {
         .iter()
         .map(|t| t.name().to_string())
         .collect();
-    assert_eq!(ro, vec!["read", "grep", "find", "ls"]);
+    assert_eq!(ro, vec!["read", "grep", "find", "ls", "current_time"]);
 
     let all: Vec<String> = pi_tools::create_all_tools(tmp.path())
         .iter()
@@ -629,6 +629,15 @@ fn toolset_constructors_expose_expected_tools() {
         .collect();
     assert_eq!(
         all,
-        vec!["read", "write", "edit", expected_shell, "grep", "find", "ls"]
+        vec![
+            "read",
+            "write",
+            "edit",
+            expected_shell,
+            "grep",
+            "find",
+            "ls",
+            "current_time"
+        ]
     );
 }

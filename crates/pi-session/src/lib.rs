@@ -51,10 +51,19 @@ pub use compaction::{
 pub use session_manager::{
     build_context_entries, build_session_context, create_branch_summary_message,
     create_compaction_summary_message, parse_session_entries, session_convert_to_llm,
-    SessionContext, SessionEntry, SessionHeader, SessionManager, SessionSummary, SessionTreeNode,
-    BRANCH_SUMMARY_PREFIX, BRANCH_SUMMARY_SUFFIX, COMPACTION_SUMMARY_PREFIX,
-    COMPACTION_SUMMARY_SUFFIX, CURRENT_SESSION_VERSION,
+    session_sidecar_path, SessionContext, SessionEntry, SessionHeader, SessionListItem,
+    SessionManager, SessionSidecarIndex, SessionSummary, SessionTreeNode, BRANCH_SUMMARY_PREFIX,
+    BRANCH_SUMMARY_SUFFIX, COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX,
+    CURRENT_SESSION_VERSION, SESSION_SIDECAR_VERSION,
 };
+
+/// Format a byte-static daily date note for system prompts so volatile second-level timestamps
+/// never invalidate provider prefix KV caches.
+pub fn format_static_date_context(date_yyyy_mm_dd: &str) -> String {
+    format!(
+        "Current date: {date_yyyy_mm_dd}. Call the `current_time` tool whenever you need exact time-of-day or timezone."
+    )
+}
 pub use skills::{
     find_skill, format_skills_for_prompt, load_skills, load_skills_from_dir, parse_frontmatter,
     read_skill_body, DiagnosticKind, LoadSkillsOptions, LoadSkillsResult, Skill, SkillDiagnostic,

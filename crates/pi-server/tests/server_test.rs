@@ -113,6 +113,7 @@ fn base_config(cwd: PathBuf, sessions_dir: PathBuf, model: Model) -> ServerConfi
         subagent_model_resolver: None,
         enable_web_tools: false,
         web_tools_config: None,
+        discoverable_tools: pi_tools::DiscoverableToolRegistry::new(),
     }
 }
 
@@ -266,7 +267,7 @@ async fn test_1_health_tools_skills_and_cors() {
     assert_eq!(health["provider"], model.provider);
     assert_eq!(health["model"], model.id);
     assert_eq!(health["api"], model.api);
-    assert_eq!(health["tools_count"], 5); // find, grep, ls, read, subagent
+    assert_eq!(health["tools_count"], 6); // current_time, find, grep, ls, read, subagent
     assert_eq!(health["skills_count"], 1);
 
     // GET /tools
@@ -280,7 +281,7 @@ async fn test_1_health_tools_skills_and_cors() {
         .await
         .unwrap();
     let arr = tools.as_array().expect("tools array");
-    assert_eq!(arr.len(), 5);
+    assert_eq!(arr.len(), 6);
     let read_tool = arr.iter().find(|t| t["name"] == "read").expect("read tool");
     assert_eq!(read_tool["requires_confirmation"], true);
     let ls_tool = arr.iter().find(|t| t["name"] == "ls").expect("ls tool");
@@ -1807,7 +1808,7 @@ async fn test_16_get_tools_includes_subagent_in_lexicographic_order() {
         .into_iter()
         .map(|t| t.name().to_string())
         .collect();
-    assert_eq!(names.len(), 8, "ToolsMode::All + subagent should expose 8 tools: {names:?}");
+    assert_eq!(names.len(), 9, "ToolsMode::All + subagent should expose 9 tools: {names:?}");
     let mut expected = names.clone();
     expected.sort();
     assert_eq!(names, expected, "build_base_tools() must be lexicographically sorted");
@@ -1834,7 +1835,7 @@ async fn test_16_get_tools_includes_subagent_in_lexicographic_order() {
         .json()
         .await
         .unwrap();
-    assert_eq!(health["tools_count"], 8);
+    assert_eq!(health["tools_count"], 9);
 
     let tools_json: Value = server
         .client
@@ -2338,7 +2339,7 @@ async fn test_20_parent_system_prompt_appends_delegation_guidance_idempotently()
         "must not duplicate <subagent_delegation>: {}",
         prompts[2]
     );
-    assert_eq!(prompts[2], already);
+    assert!(prompts[2].starts_with(already));
 
     faux.unregister();
 }
@@ -2473,7 +2474,7 @@ async fn test_22_default_config_omits_web_tools_and_health_reports_disabled() {
         .await
         .unwrap();
     assert_eq!(health["web_tools_enabled"], false);
-    assert_eq!(health["tools_count"], 8);
+    assert_eq!(health["tools_count"], 9);
 
     let tools_json: Value = server
         .client
@@ -2539,7 +2540,7 @@ async fn test_23_enable_web_tools_cli_flag_and_readiness_gate() {
         .await
         .unwrap();
     assert_eq!(health_ready["web_tools_enabled"], true);
-    assert_eq!(health_ready["tools_count"], 10);
+    assert_eq!(health_ready["tools_count"], 11);
 
     let tools_ready: Value = server_ready
         .client
@@ -2602,7 +2603,7 @@ async fn test_23_enable_web_tools_cli_flag_and_readiness_gate() {
         .await
         .unwrap();
     assert_eq!(health_no_key["web_tools_enabled"], false);
-    assert_eq!(health_no_key["tools_count"], 8);
+    assert_eq!(health_no_key["tools_count"], 9);
 
     let tools_no_key: Value = server_no_key
         .client
@@ -2776,5 +2777,492 @@ async fn test_24_per_session_enable_web_tools_executes_web_search_end_to_end() {
     assert!(tr.contains("Revenue rose 25% YoY to $4.2B."));
 
     mock_handle.abort();
+    faux.unregister();
+}
+
+// =========================================================================
+// Test 25: current_time tool in lexicographic order + idempotent static date context
+// =========================================================================
+#[tokio::test]
+async fn test_25_current_time_tool_and_idempotent_static_date_context() {
+    let dir = tempdir().unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    let faux = register_faux_provider(RegisterFauxProviderOptions::default());
+    let model = faux.get_model();
+
+    let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+    let c1 = Arc::clone(&captured);
+    let c2 = Arc::clone(&captured);
+
+    faux.set_responses(vec![
+        FauxResponseStep::from_sync(move |ctx, _, _, _| {
+            c1.lock()
+                .unwrap()
+                .push(pi_ai::get_current_system_prompt(&ctx.messages));
+            Ok(faux_assistant_text("ok default date"))
+        }),
+        FauxResponseStep::from_sync(move |ctx, _, _, _| {
+            c2.lock()
+                .unwrap()
+                .push(pi_ai::get_current_system_prompt(&ctx.messages));
+            Ok(faux_assistant_text("ok preset date"))
+        }),
+    ]);
+
+    let mut cfg = base_config(dir.path().to_path_buf(), sessions_dir, model);
+    cfg.tools_mode = ToolsMode::All;
+    let server = spawn_test_server(cfg).await;
+
+    // GET /tools contains current_time between shell/bash and edit in strict lexicographic order
+    let tools_json: Value = server
+        .client
+        .get(format!("{}/tools", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<String> = tools_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+    let ct_pos = names
+        .iter()
+        .position(|n| n == "current_time")
+        .expect("current_time in GET /tools");
+    let edit_pos = names.iter().position(|n| n == "edit").expect("edit tool");
+    assert!(ct_pos < edit_pos);
+
+    // Session 1: default prompt gets static Current date: YYYY-MM-DD
+    let s1: Value = server
+        .client
+        .post(format!("{}/sessions", server.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r1 = server
+        .client
+        .post(format!(
+            "{}/sessions/{}/prompt",
+            server.base_url,
+            s1["id"].as_str().unwrap()
+        ))
+        .json(&json!({ "message": "hi" }))
+        .send()
+        .await
+        .unwrap();
+    let _ = collect_sse_events(r1).await;
+
+    // Session 2: custom prompt already containing "Current date: 2026-01-01" is idempotent
+    let s2: Value = server
+        .client
+        .post(format!("{}/sessions", server.base_url))
+        .json(&json!({ "system_prompt": "Custom prompt.\n\nCurrent date: 2026-01-01." }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r2 = server
+        .client
+        .post(format!(
+            "{}/sessions/{}/prompt",
+            server.base_url,
+            s2["id"].as_str().unwrap()
+        ))
+        .json(&json!({ "message": "hi again" }))
+        .send()
+        .await
+        .unwrap();
+    let _ = collect_sse_events(r2).await;
+
+    let prompts = captured.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    let expected_date = format!("Current date: {}", pi_tools::current_date_utc());
+    assert!(
+        prompts[0].contains(&expected_date),
+        "parent prompt must include static date '{expected_date}', got: {}",
+        prompts[0]
+    );
+    assert!(prompts[0].contains("current_time"));
+    assert_eq!(
+        prompts[1].matches("Current date:").count(),
+        1,
+        "static date injection must be idempotent: {}",
+        prompts[1]
+    );
+    assert!(prompts[1].contains("Current date: 2026-01-01."));
+
+    faux.unregister();
+}
+
+// =========================================================================
+// Test 26: discoverable_tools mounts single tool_hub, hides tools from GET /tools,
+//          and supports list / describe / run end-to-end
+// =========================================================================
+#[tokio::test]
+async fn test_26_discoverable_tools_mounts_tool_hub_and_runs_hidden_tool() {
+    let dir = tempdir().unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    let faux = register_faux_provider(RegisterFauxProviderOptions::default());
+    let model = faux.get_model();
+
+    let (fx_tool, fx_calls, fx_count) = RecordingTool::new("fx_quote");
+    let mut discoverable = pi_tools::DiscoverableToolRegistry::new();
+    discoverable.register_with_category(
+        "finance",
+        "Fetch FX spot quote",
+        Arc::new(fx_tool),
+    );
+
+    let tr_outputs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let tr_outputs_clone = Arc::clone(&tr_outputs);
+
+    faux.set_responses(vec![
+        // Turn 1: list
+        FauxResponseStep::from(faux_assistant_message(
+            vec![faux_tool_call(
+                "tool_hub",
+                make_args(&[("action", json!("list")), ("category", json!("finance"))]),
+                Some("call_hub_list".to_string()),
+            )],
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            },
+        )),
+        // Turn 2: describe
+        FauxResponseStep::from(faux_assistant_message(
+            vec![faux_tool_call(
+                "tool_hub",
+                make_args(&[("action", json!("describe")), ("name", json!("fx_quote"))]),
+                Some("call_hub_desc".to_string()),
+            )],
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            },
+        )),
+        // Turn 3: run
+        FauxResponseStep::from(faux_assistant_message(
+            vec![faux_tool_call(
+                "tool_hub",
+                make_args(&[
+                    ("action", json!("run")),
+                    ("name", json!("fx_quote")),
+                    ("arguments", json!({ "target": "USD/CNY" })),
+                ]),
+                Some("call_hub_run".to_string()),
+            )],
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            },
+        )),
+        // Turn 4: inspect all 3 tool_hub results and respond
+        FauxResponseStep::from_sync(move |ctx, _, _, _| {
+            let mut outputs = Vec::new();
+            for m in &ctx.messages {
+                if let Message::ToolResult(tr) = m {
+                    if tr.tool_name == "tool_hub" {
+                        assert!(!tr.is_error, "tool_hub call failed: {:?}", tr.content);
+                        let txt = tr
+                            .content
+                            .iter()
+                            .filter_map(|b| match b {
+                                UserContentBlock::Text(t) => Some(t.text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        outputs.push(txt);
+                    }
+                }
+            }
+            *tr_outputs_clone.lock().unwrap() = outputs;
+            Ok(faux_assistant_text("FX quote executed via tool_hub."))
+        }),
+    ]);
+
+    let mut cfg = base_config(dir.path().to_path_buf(), sessions_dir, model);
+    cfg.tools_mode = ToolsMode::ReadOnly;
+    cfg.discoverable_tools = discoverable;
+
+    let server = spawn_test_server(cfg).await;
+
+    // GET /tools exposes tool_hub (lexicographically sorted) and hides fx_quote
+    let tools_json: Value = server
+        .client
+        .get(format!("{}/tools", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<String> = tools_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+    assert!(names.iter().any(|n| n == "tool_hub"));
+    assert!(
+        !names.iter().any(|n| n == "fx_quote"),
+        "hidden discoverable tool must NOT appear in GET /tools"
+    );
+
+    let created: Value = server
+        .client
+        .post(format!("{}/sessions", server.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["id"].as_str().unwrap();
+
+    let sse = server
+        .client
+        .post(format!("{}/sessions/{}/prompt", server.base_url, sid))
+        .json(&json!({ "message": "Discover and run fx_quote" }))
+        .send()
+        .await
+        .unwrap();
+    let events = collect_sse_events(sse).await;
+    assert!(events.iter().any(|e| e.event == "agent_end"));
+
+    assert_eq!(fx_count.load(Ordering::SeqCst), 1);
+    assert_eq!(fx_calls.lock().unwrap()[0], json!({ "target": "USD/CNY" }));
+    let outs = tr_outputs.lock().unwrap();
+    assert_eq!(outs.len(), 3);
+    assert!(outs[0].contains("fx_quote"));
+    assert!(outs[1].contains("Recording test tool"));
+    assert!(outs[2].contains("executed:USD/CNY"));
+
+    faux.unregister();
+}
+
+// =========================================================================
+// Test 27: Audit ledger records governance events & detects 1-byte tampering
+// =========================================================================
+#[tokio::test]
+async fn test_27_audit_ledger_records_governance_events_and_detects_tampering() {
+    let dir = tempdir().unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    let faux = register_faux_provider(RegisterFauxProviderOptions::default());
+    let model = faux.get_model();
+
+    let (wire_tool, _, _) = RecordingTool::new("wire_transfer");
+    let shell_name = pi_tools::default_shell_tool_name().to_string();
+
+    let mut cfg = base_config(dir.path().to_path_buf(), sessions_dir.clone(), model);
+    cfg.tools_mode = ToolsMode::All;
+    cfg.confirm_tools = vec!["wire_transfer".to_string()];
+    cfg.extra_tools = vec![Arc::new(wire_tool)];
+
+    let server = spawn_test_server(cfg).await;
+
+    // 1) Create session -> records `session_created`
+    let created: Value = server
+        .client
+        .post(format!("{}/sessions", server.base_url))
+        .json(&json!({ "name": "Audit Session" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["id"].as_str().unwrap().to_string();
+
+    // 2) Approve wire_transfer -> `tool_approval_requested` + `tool_approved`
+    faux.set_responses(vec![
+        FauxResponseStep::from(faux_assistant_message(
+            vec![faux_tool_call(
+                "wire_transfer",
+                make_args(&[("target", json!("acct-ok"))]),
+                Some("call_audit_ok".to_string()),
+            )],
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            },
+        )),
+        FauxResponseStep::from(faux_assistant_text("Approved transfer done.")),
+    ]);
+    let mut resp1 = server
+        .client
+        .post(format!("{}/sessions/{}/prompt", server.base_url, sid))
+        .json(&json!({ "message": "Transfer ok" }))
+        .send()
+        .await
+        .unwrap();
+    let mut dec1 = SseDecoder::new();
+    while let Some(chunk) = resp1.chunk().await.unwrap() {
+        for ev in dec1.push(&chunk) {
+            if ev.event.as_deref() == Some("approval_required") {
+                let data: Value = serde_json::from_str(&ev.data).unwrap();
+                let tc_id = data["tool_call_id"].as_str().unwrap();
+                let c = server
+                    .client
+                    .post(format!("{}/sessions/{}/confirm", server.base_url, sid))
+                    .json(&json!({ "tool_call_id": tc_id, "decision": "approve" }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(c.status().as_u16(), 200);
+            }
+        }
+    }
+
+    // 3) Reject wire_transfer -> `tool_approval_requested` + `tool_rejected`
+    faux.set_responses(vec![
+        FauxResponseStep::from(faux_assistant_message(
+            vec![faux_tool_call(
+                "wire_transfer",
+                make_args(&[("target", json!("acct-bad"))]),
+                Some("call_audit_rej".to_string()),
+            )],
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            },
+        )),
+        FauxResponseStep::from(faux_assistant_text("Rejected transfer.")),
+    ]);
+    let mut resp2 = server
+        .client
+        .post(format!("{}/sessions/{}/prompt", server.base_url, sid))
+        .json(&json!({ "message": "Transfer bad" }))
+        .send()
+        .await
+        .unwrap();
+    let mut dec2 = SseDecoder::new();
+    while let Some(chunk) = resp2.chunk().await.unwrap() {
+        for ev in dec2.push(&chunk) {
+            if ev.event.as_deref() == Some("approval_required") {
+                let data: Value = serde_json::from_str(&ev.data).unwrap();
+                let tc_id = data["tool_call_id"].as_str().unwrap();
+                let c = server
+                    .client
+                    .post(format!("{}/sessions/{}/confirm", server.base_url, sid))
+                    .json(&json!({
+                        "tool_call_id": tc_id,
+                        "decision": "reject",
+                        "reason": "Policy violation"
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(c.status().as_u16(), 200);
+            }
+        }
+    }
+
+    // 4) Trigger shell guard block -> `shell_guard_blocked`
+    faux.set_responses(vec![
+        FauxResponseStep::from(faux_assistant_message(
+            vec![faux_tool_call(
+                &shell_name,
+                make_args(&[("command", json!("rm -rf /"))]),
+                Some("call_audit_guard".to_string()),
+            )],
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::ToolUse),
+                ..Default::default()
+            },
+        )),
+        FauxResponseStep::from(faux_assistant_text("Command was blocked.")),
+    ]);
+    let resp3 = server
+        .client
+        .post(format!("{}/sessions/{}/prompt", server.base_url, sid))
+        .json(&json!({ "message": "Wipe root" }))
+        .send()
+        .await
+        .unwrap();
+    let _ = collect_sse_events(resp3).await;
+
+    // Inspect GET /audit?session_id=...
+    let audit_resp: Value = server
+        .client
+        .get(format!("{}/audit?session_id={}", server.base_url, sid))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = audit_resp["entries"].as_array().expect("audit entries array");
+    assert_eq!(audit_resp["count"].as_u64().unwrap() as usize, entries.len());
+    let types: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e["eventType"].as_str())
+        .collect();
+    assert!(types.contains(&"session_created"), "missing session_created in {types:?}");
+    assert!(
+        types.contains(&"tool_approval_requested"),
+        "missing tool_approval_requested in {types:?}"
+    );
+    assert!(types.contains(&"tool_approved"), "missing tool_approved in {types:?}");
+    assert!(types.contains(&"tool_rejected"), "missing tool_rejected in {types:?}");
+    assert!(
+        types.contains(&"shell_guard_blocked"),
+        "missing shell_guard_blocked in {types:?}"
+    );
+
+    // Verify intact chain
+    let verify_ok: Value = server
+        .client
+        .get(format!("{}/audit/verify", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(verify_ok["valid"], true);
+    assert_eq!(verify_ok["entriesChecked"].as_u64().unwrap() as usize, entries.len());
+    assert!(verify_ok["firstCorruptedSeq"].is_null());
+
+    // Tamper with 1 byte on entry #3 in audit_ledger.jsonl
+    let ledger_path = sessions_dir.join("audit_ledger.jsonl");
+    assert!(ledger_path.exists());
+    let raw = fs::read_to_string(&ledger_path).unwrap();
+    let mut lines: Vec<String> = raw.lines().map(ToString::to_string).collect();
+    assert!(lines.len() >= 4);
+    lines[2] = lines[2].replacen("approve", "approvX", 1);
+    fs::write(&ledger_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let verify_bad: Value = server
+        .client
+        .get(format!("{}/audit/verify", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(verify_bad["valid"], false);
+    assert_eq!(verify_bad["firstCorruptedSeq"], 3);
+    assert!(verify_bad["error"].is_string());
+
     faux.unregister();
 }

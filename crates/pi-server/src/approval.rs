@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot};
 
+use crate::audit::AuditLedger;
+
 /// Decision submitted via `POST /sessions/{id}/confirm`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
@@ -93,6 +95,7 @@ struct PendingEntry {
 pub struct ApprovalGate {
     pending: Arc<Mutex<HashMap<String, PendingEntry>>>,
     event_tx: broadcast::Sender<ServerEvent>,
+    audit_ledger: Option<AuditLedger>,
 }
 
 impl ApprovalGate {
@@ -100,6 +103,15 @@ impl ApprovalGate {
         Self {
             pending: Arc::new(Mutex::new(HashMap::new())),
             event_tx,
+            audit_ledger: None,
+        }
+    }
+
+    pub fn with_audit(event_tx: broadcast::Sender<ServerEvent>, audit_ledger: AuditLedger) -> Self {
+        Self {
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            event_tx,
+            audit_ledger: Some(audit_ledger),
         }
     }
 
@@ -137,6 +149,17 @@ impl ApprovalGate {
                     info: info.clone(),
                     tx,
                 },
+            );
+        }
+
+        if let Some(ledger) = &self.audit_ledger {
+            let _ = ledger.record(
+                Some(session_id.to_string()),
+                "tool_approval_requested",
+                Some(tool_name.to_string()),
+                "pending",
+                Some(format!("tool_call_id={tool_call_id}")),
+                Some("agent".to_string()),
             );
         }
 
@@ -199,10 +222,24 @@ impl ApprovalGate {
         let Some(entry) = entry else {
             return false;
         };
-        let label = match &decision {
-            ApprovalDecision::Approve { .. } => "approve",
-            ApprovalDecision::Reject { .. } => "reject",
+        let (label, audit_event, audit_reason) = match &decision {
+            ApprovalDecision::Approve { .. } => ("approve", "tool_approved", None),
+            ApprovalDecision::Reject { reason } => (
+                "reject",
+                "tool_rejected",
+                (!reason.trim().is_empty()).then(|| reason.clone()),
+            ),
         };
+        if let Some(ledger) = &self.audit_ledger {
+            let _ = ledger.record(
+                Some(entry.info.session_id.clone()),
+                audit_event,
+                Some(entry.info.tool_name.clone()),
+                label,
+                audit_reason,
+                Some("human".to_string()),
+            );
+        }
         let _ = self.event_tx.send(ServerEvent::ApprovalResolved {
             session_id: entry.info.session_id,
             tool_call_id: entry.info.tool_call_id,
