@@ -18,11 +18,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let skills_count = state.skills_result().skills.len();
 
     println!(
-        "pi-server listening on http://{addr} (provider={}, model={}, api={}, base_url={}, context_window={}, max_tokens={}, tools={}, skills={}, sessions_dir={})",
+        "pi-server listening on http://{addr} (provider={}, model={}, api={}, base_url={}, thinking={:?}, context_window={}, max_tokens={}, tools={}, skills={}, sessions_dir={})",
         cfg.default_model.provider,
         cfg.default_model.id,
         cfg.default_model.api,
         cfg.default_model.base_url,
+        cfg.default_thinking_level,
         cfg.default_model.context_window,
         cfg.default_model.max_tokens,
         tools_count,

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use pi_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback};
+use pi_agent::{AgentTool, AgentToolResult, AgentToolUpdateCallback, ThinkingLevel};
 use pi_ai::{
     faux_assistant_message, faux_assistant_text, faux_tool_call, register_faux_provider,
     AbortController, AbortSignal, CacheRetention, ContentBlock, FauxAssistantMessageOptions,
@@ -104,6 +104,7 @@ fn base_config(cwd: PathBuf, sessions_dir: PathBuf, model: Model) -> ServerConfi
         confirm_tools: Vec::new(),
         api_key: Some("test-key".to_string()),
         cache_retention: Some(CacheRetention::Short),
+        default_thinking_level: ThinkingLevel::Off,
         compaction: CompactionSettings {
             enabled: false,
             ..Default::default()
@@ -1368,7 +1369,7 @@ async fn test_10_complete_multi_turn_tool_result_follow_up() {
 fn test_11_default_deepseek_config_uses_anthropic_400k_128k() {
     let cfg = ServerConfig::default();
     assert_eq!(cfg.default_model.provider, "deepseek");
-    assert_eq!(cfg.default_model.id, "deepseek-chat");
+    assert_eq!(cfg.default_model.id, "deepseek-flash");
     assert_eq!(cfg.default_model.api, "anthropic-messages");
     assert_eq!(
         cfg.default_model.base_url,
@@ -1377,6 +1378,7 @@ fn test_11_default_deepseek_config_uses_anthropic_400k_128k() {
     assert_eq!(cfg.default_model.context_window, 400_000);
     assert_eq!(cfg.default_model.max_tokens, 128_000);
     assert_eq!(cfg.cache_retention, Some(CacheRetention::Short));
+    assert_eq!(cfg.default_thinking_level, ThinkingLevel::High);
 }
 
 // =========================================================================
@@ -3263,6 +3265,262 @@ async fn test_27_audit_ledger_records_governance_events_and_detects_tampering() 
     assert_eq!(verify_bad["valid"], false);
     assert_eq!(verify_bad["firstCorruptedSeq"], 3);
     assert!(verify_bad["error"].is_string());
+
+    faux.unregister();
+}
+
+// =========================================================================
+// Test 28: Unified deepseek-flash default, --thinking / PI_THINKING_LEVEL, GET /health
+// =========================================================================
+#[tokio::test]
+async fn test_28_default_deepseek_flash_and_thinking_cli_overrides() {
+    let empty_env = HashMap::new();
+
+    // Default config: deepseek-flash + High thinking
+    let default_cfg = ServerConfig::default();
+    assert_eq!(default_cfg.default_model.id, "deepseek-flash");
+    assert!(default_cfg.default_model.reasoning);
+    assert_eq!(default_cfg.default_model.api, "anthropic-messages");
+    assert_eq!(default_cfg.default_model.context_window, 400_000);
+    assert_eq!(default_cfg.default_model.max_tokens, 128_000);
+    assert_eq!(default_cfg.default_thinking_level, ThinkingLevel::High);
+
+    // Explicit --thinking low
+    let dir = tempdir().unwrap();
+    let cli_low = parse_cli_args_with_env(
+        [
+            "--cwd",
+            dir.path().to_str().unwrap(),
+            "--sessions-dir",
+            dir.path().join("sessions").to_str().unwrap(),
+            "--thinking",
+            "low",
+        ],
+        &empty_env,
+    )
+    .expect("parse --thinking low")
+    .expect("cli args");
+    assert_eq!(cli_low.config.default_thinking_level, ThinkingLevel::Low);
+
+    // Env PI_THINKING_LEVEL=max
+    let mut env_max = HashMap::new();
+    env_max.insert("PI_THINKING_LEVEL".to_string(), "max".to_string());
+    let cli_env = parse_cli_args_with_env(Vec::<String>::new(), &env_max)
+        .expect("parse PI_THINKING_LEVEL")
+        .expect("cli args");
+    assert_eq!(cli_env.config.default_thinking_level, ThinkingLevel::Max);
+
+    // Non-reasoning model (--model deepseek-chat) with no explicit --thinking -> Off
+    let cli_chat = parse_cli_args_with_env(["--model", "deepseek-chat"], &empty_env)
+        .expect("parse --model deepseek-chat")
+        .expect("cli args");
+    assert_eq!(cli_chat.config.default_model.id, "deepseek-chat");
+    assert!(!cli_chat.config.default_model.reasoning);
+    assert_eq!(cli_chat.config.default_thinking_level, ThinkingLevel::Off);
+
+    // GET /health reports thinking_level
+    let server = spawn_test_server(cli_low.config).await;
+    let health: Value = server
+        .client
+        .get(format!("{}/health", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["model"], "deepseek-flash");
+    assert_eq!(health["thinking_level"], "low");
+}
+
+// =========================================================================
+// Test 29: DSH diff-gated cwd runtime context (never in static system_prompt)
+// =========================================================================
+#[tokio::test]
+async fn test_29_dsh_diff_gated_cwd_reminder_not_in_static_system_prompt() {
+    let dir = tempdir().unwrap();
+    let cwd = dir.path().join("unique_proj_dir_9876");
+    fs::create_dir_all(&cwd).unwrap();
+    let sessions_dir = dir.path().join("sessions");
+
+    let faux = register_faux_provider(RegisterFauxProviderOptions::default());
+    let model = faux.get_model();
+
+    let captured_sys = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured_last_user = Arc::new(Mutex::new(Vec::<String>::new()));
+    let s1 = Arc::clone(&captured_sys);
+    let u1 = Arc::clone(&captured_last_user);
+    let s2 = Arc::clone(&captured_sys);
+    let u2 = Arc::clone(&captured_last_user);
+
+    fn extract_last_user_text(msgs: &[Message]) -> String {
+        msgs.iter()
+            .rev()
+            .find_map(|m| match m {
+                Message::User(u) => Some(match &u.content {
+                    UserContent::Text(s) => s.clone(),
+                    UserContent::Blocks(bs) => bs
+                        .iter()
+                        .filter_map(|b| match b {
+                            UserContentBlock::Text(t) => Some(t.text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(""),
+                }),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    faux.set_responses(vec![
+        FauxResponseStep::from_sync(move |ctx, _, _, _| {
+            s1.lock()
+                .unwrap()
+                .push(pi_ai::get_current_system_prompt(&ctx.messages));
+            u1.lock()
+                .unwrap()
+                .push(extract_last_user_text(&ctx.messages));
+            Ok(faux_assistant_text("Turn 1 ack"))
+        }),
+        FauxResponseStep::from_sync(move |ctx, _, _, _| {
+            s2.lock()
+                .unwrap()
+                .push(pi_ai::get_current_system_prompt(&ctx.messages));
+            u2.lock()
+                .unwrap()
+                .push(extract_last_user_text(&ctx.messages));
+            Ok(faux_assistant_text("Turn 2 ack"))
+        }),
+    ]);
+
+    let cfg = base_config(cwd.clone(), sessions_dir, model);
+    let server = spawn_test_server(cfg).await;
+
+    let created: Value = server
+        .client
+        .post(format!("{}/sessions", server.base_url))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["id"].as_str().unwrap();
+
+    for msg in ["First turn question", "Second turn follow-up"] {
+        let r = server
+            .client
+            .post(format!("{}/sessions/{}/prompt", server.base_url, sid))
+            .json(&json!({ "message": msg }))
+            .send()
+            .await
+            .unwrap();
+        let _ = collect_sse_events(r).await;
+    }
+
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let expected_cwd_line = pi_session::format_cwd_reminder(&cwd_str);
+
+    let sys_prompts = captured_sys.lock().unwrap();
+    assert_eq!(sys_prompts.len(), 2);
+    assert!(
+        !sys_prompts[0].contains("unique_proj_dir_9876"),
+        "static system_prompt must NEVER contain cwd: {}",
+        sys_prompts[0]
+    );
+    assert_eq!(
+        sys_prompts[0], sys_prompts[1],
+        "static system_prompt must be byte-identical across turns"
+    );
+
+    let user_turns = captured_last_user.lock().unwrap();
+    assert_eq!(user_turns.len(), 2);
+    assert!(
+        user_turns[0].contains("<system-reminder>") && user_turns[0].contains(&expected_cwd_line),
+        "Turn 1 user message must carry diff-gated cwd reminder '{expected_cwd_line}', got: {}",
+        user_turns[0]
+    );
+    assert!(
+        !user_turns[1].contains("Current working directory:"),
+        "Turn 2 user message must NOT repeat unchanged cwd, got: {}",
+        user_turns[1]
+    );
+
+    faux.unregister();
+}
+
+// =========================================================================
+// Test 30: Parent thinkingLevel (high & low) propagates to document subagent
+// =========================================================================
+#[tokio::test]
+async fn test_30_parent_thinking_level_propagates_to_document_subagent() {
+    let dir = tempdir().unwrap();
+    let sessions_dir = dir.path().join("sessions");
+
+    let faux = register_faux_provider(RegisterFauxProviderOptions::default());
+    let model = faux.get_model();
+
+    let cfg = base_config(dir.path().to_path_buf(), sessions_dir, model);
+    let server = spawn_test_server(cfg).await;
+
+    for (requested_level, expected_str) in [("high", "high"), ("low", "low")] {
+        faux.set_responses(vec![
+            FauxResponseStep::from(faux_assistant_message(
+                vec![faux_tool_call(
+                    "subagent",
+                    make_args(&[
+                        ("preset", json!("document")),
+                        ("task", json!("Audit workbook")),
+                    ]),
+                    Some(format!("call_think_{requested_level}")),
+                )],
+                FauxAssistantMessageOptions {
+                    stop_reason: Some(StopReason::ToolUse),
+                    ..Default::default()
+                },
+            )),
+            FauxResponseStep::from(faux_assistant_text("Child done.")),
+            FauxResponseStep::from(faux_assistant_text("Parent done.")),
+        ]);
+
+        let created: Value = server
+            .client
+            .post(format!("{}/sessions", server.base_url))
+            .json(&json!({ "thinkingLevel": requested_level }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sid = created["id"].as_str().unwrap();
+
+        let sse = server
+            .client
+            .post(format!("{}/sessions/{}/prompt", server.base_url, sid))
+            .json(&json!({ "message": "Delegate audit" }))
+            .send()
+            .await
+            .unwrap();
+        let events = collect_sse_events(sse).await;
+        assert!(events.iter().any(|e| e.event == "agent_end"));
+
+        let sess: Value = server
+            .client
+            .get(format!("{}/sessions/{}", server.base_url, sid))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sess["thinkingLevel"], expected_str);
+        let runs = sess["subagentRuns"].as_array().expect("subagentRuns");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["thinkingLevel"], expected_str);
+    }
 
     faux.unregister();
 }

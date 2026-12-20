@@ -14,9 +14,9 @@ use pi_ai::{
     TextContent, UserContent, UserContentBlock,
 };
 use pi_session::{
-    canonical_json_string, format_skills_reminder, load_skills_from_dir, AgentSession,
-    AgentSessionConfig, CompactionSettings, RepeatToolReminder, SessionEntry, SessionManager,
-    TOOL_RESULT_PRUNE_MARKER,
+    canonical_json_string, format_cwd_reminder, format_skills_reminder, load_skills_from_dir,
+    AgentSession, AgentSessionConfig, CompactionSettings, RepeatToolReminder, SessionEntry,
+    SessionManager, TOOL_RESULT_PRUNE_MARKER,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -952,6 +952,158 @@ async fn repeat_tool_reminder_thresholds_canonical_args_and_composes_after_exter
     let ext_pos = tool_results[2].find("[external-hook]").expect("external hook present");
     let rem_pos = tool_results[2].find("<system-reminder>").expect("repeat reminder present");
     assert!(rem_pos > ext_pos, "RepeatToolReminder must run after external hook");
+
+    faux.unregister();
+}
+
+#[tokio::test]
+async fn agent_session_delivers_diff_gated_cwd_reminder_and_keeps_system_prompt_static() {
+    // 1. Unit check of JSON-escaped cwd formatting
+    assert_eq!(
+        format_cwd_reminder(r"C:\Users\demo\work"),
+        r#"Current working directory: "C:\\Users\\demo\\work"."#
+    );
+    assert_eq!(
+        format_cwd_reminder(r#"/workspace/my "dir""#),
+        r#"Current working directory: "/workspace/my \"dir\""."#
+    );
+
+    let dir = tempdir().unwrap();
+    let faux = register_faux_provider(RegisterFauxProviderOptions::default());
+    let model = faux.get_model();
+
+    let captured_turns = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+    let cap1 = Arc::clone(&captured_turns);
+    let cap2 = Arc::clone(&captured_turns);
+    let cap3 = Arc::clone(&captured_turns);
+
+    let extract_user_texts = |msgs: &[Message]| -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                Message::User(u) => Some(match &u.content {
+                    UserContent::Text(s) => s.clone(),
+                    UserContent::Blocks(b) => b
+                        .iter()
+                        .filter_map(|x| match x {
+                            UserContentBlock::Text(t) => Some(t.text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                }),
+                _ => None,
+            })
+            .collect()
+    };
+
+    faux.set_responses(vec![
+        FauxResponseStep::from_sync(move |ctx, _, _, _| {
+            cap1.lock().unwrap().push((
+                get_current_system_prompt(&ctx.messages),
+                extract_user_texts(&ctx.messages),
+            ));
+            Ok(faux_assistant_text("Reply 1"))
+        }),
+        FauxResponseStep::from_sync(move |ctx, _, _, _| {
+            cap2.lock().unwrap().push((
+                get_current_system_prompt(&ctx.messages),
+                extract_user_texts(&ctx.messages),
+            ));
+            Ok(faux_assistant_text("Reply 2"))
+        }),
+        FauxResponseStep::from_sync(move |ctx, _, _, _| {
+            cap3.lock().unwrap().push((
+                get_current_system_prompt(&ctx.messages),
+                extract_user_texts(&ctx.messages),
+            ));
+            Ok(faux_assistant_text("Reply 3"))
+        }),
+    ]);
+
+    let initial_cwd = r"C:\Users\demo\work";
+    let sm = SessionManager::create(initial_cwd, dir.path()).unwrap();
+    let session_file = sm.session_file().unwrap().to_path_buf();
+
+    let session = AgentSession::new(make_session_config(
+        model.clone(),
+        sm,
+        CompactionSettings {
+            enabled: false,
+            ..Default::default()
+        },
+        Vec::new(),
+    ))
+    .unwrap();
+
+    assert_eq!(session.cwd(), initial_cwd);
+    assert_eq!(session.effective_system_prompt(), "You are a helpful assistant.");
+
+    // Turn 1: emits cwd inside <system-reminder>
+    session.prompt("First question").await.unwrap();
+    // Turn 2: cwd unchanged -> diff-gated (ZERO cwd reminder emitted!)
+    session.prompt("Second question").await.unwrap();
+    // Change cwd -> Turn 3 emits new cwd reminder while system prompt stays byte-static!
+    let updated_cwd = r"D:\projects\alpha";
+    session.set_cwd(updated_cwd);
+    assert_eq!(session.cwd(), updated_cwd);
+    session.prompt("Third question").await.unwrap();
+
+    {
+        let turns = captured_turns.lock().unwrap();
+        assert_eq!(turns.len(), 3);
+        for (idx, (sys_prompt, _)) in turns.iter().enumerate() {
+            assert_eq!(
+                sys_prompt, "You are a helpful assistant.",
+                "system prompt must stay byte-static on turn {idx}"
+            );
+            assert!(!sys_prompt.contains(initial_cwd));
+            assert!(!sys_prompt.contains(updated_cwd));
+        }
+
+        // Turn 1 user message carries JSON-escaped initial cwd inside <system-reminder>
+        assert!(turns[0].1[0].contains("<system-reminder>"));
+        assert!(turns[0].1[0].contains(&format_cwd_reminder(initial_cwd)));
+
+        // Turn 2 new user message has NO cwd reminder (diff-gated!)
+        assert!(!turns[1].1[1].contains("Current working directory:"));
+        assert!(!turns[1].1[1].contains("<system-reminder>"));
+
+        // Turn 3 new user message carries JSON-escaped updated cwd inside <system-reminder>
+        assert!(turns[2].1[2].contains("<system-reminder>"));
+        assert!(turns[2].1[2].contains(&format_cwd_reminder(updated_cwd)));
+    }
+
+    // Reopening the persisted session remembers the last reported cwd and does NOT re-emit
+    // when cwd hasn't changed, but DOES emit if cwd differs.
+    let reopened_sm = SessionManager::open(&session_file).unwrap();
+    let reopened = AgentSession::new(make_session_config(
+        model,
+        reopened_sm,
+        CompactionSettings {
+            enabled: false,
+            ..Default::default()
+        },
+        Vec::new(),
+    ))
+    .unwrap();
+    // Persisted session header still has `initial_cwd`, while Turn 3 reported `updated_cwd`.
+    // Setting cwd to `updated_cwd` matches last reported cwd -> NO reminder on Turn 4.
+    reopened.set_cwd(updated_cwd);
+    let reopened_turn = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rt_clone = Arc::clone(&reopened_turn);
+    faux.set_responses(vec![FauxResponseStep::from_sync(move |ctx, _, _, _| {
+        *rt_clone.lock().unwrap() = extract_user_texts(&ctx.messages);
+        Ok(faux_assistant_text("Reply 4"))
+    })]);
+    reopened.prompt("Fourth question after reopen").await.unwrap();
+    {
+        let u = reopened_turn.lock().unwrap();
+        let last_user = u.last().expect("user message");
+        assert!(
+            !last_user.contains("Current working directory:"),
+            "reopened session should not re-emit unchanged cwd, got: {last_user}"
+        );
+    }
 
     faux.unregister();
 }

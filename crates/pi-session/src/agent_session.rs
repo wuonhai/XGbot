@@ -71,6 +71,12 @@ pub fn canonical_json_string(value: &Value) -> String {
     serde_json::to_string(&canonicalize_value(value)).unwrap_or_default()
 }
 
+/// Format the DSH-style runtime working directory line: `Current working directory: "<escaped>".`
+pub fn format_cwd_reminder(cwd: &str) -> String {
+    let escaped = serde_json::to_string(cwd).unwrap_or_else(|_| format!("\"{cwd}\""));
+    format!("Current working directory: {escaped}.")
+}
+
 /// Format visible skills wrapped in a `<system-reminder>` block for diff-gated tail injection.
 pub fn format_skills_reminder(skills: &[Skill]) -> String {
     let body = format_skills_for_prompt(skills);
@@ -278,29 +284,54 @@ fn inject_reminder_into_message(msg: &mut AgentMessage, reminder: &str) {
     }
 }
 
-fn find_last_emitted_skills_reminder(messages: &[AgentMessage], current_reminder: &str) -> bool {
-    if current_reminder.is_empty() {
+fn extract_user_message_text(msg: &AgentMessage) -> Option<String> {
+    if let AgentMessage::Llm(Message::User(u)) = msg {
+        let text = match &u.content {
+            UserContent::Text(s) => s.clone(),
+            UserContent::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|b| match b {
+                    UserContentBlock::Text(t) => Some(t.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(""),
+        };
+        Some(text)
+    } else {
+        None
+    }
+}
+
+fn find_last_emitted_skills_body(messages: &[AgentMessage], current_skills_body: &str) -> bool {
+    if current_skills_body.is_empty() {
         return false;
     }
     for msg in messages.iter().rev() {
-        if let AgentMessage::Llm(Message::User(u)) = msg {
-            let text = match &u.content {
-                UserContent::Text(s) => s.clone(),
-                UserContent::Blocks(blocks) => blocks
-                    .iter()
-                    .filter_map(|b| match b {
-                        UserContentBlock::Text(t) => Some(t.text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join(""),
-            };
-            if text.contains(current_reminder) {
+        if let Some(text) = extract_user_message_text(msg) {
+            if text.contains(current_skills_body) {
                 return true;
             }
         }
     }
     false
+}
+
+fn find_last_reported_cwd(messages: &[AgentMessage]) -> Option<String> {
+    const PREFIX: &str = "Current working directory: ";
+    for msg in messages.iter().rev() {
+        if let Some(text) = extract_user_message_text(msg) {
+            for line in text.lines().rev() {
+                if let Some(rest) = line.trim().strip_prefix(PREFIX) {
+                    let json_part = rest.strip_suffix('.').unwrap_or(rest).trim();
+                    if let Ok(parsed) = serde_json::from_str::<String>(json_part) {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 struct MidLoopState {
@@ -316,7 +347,9 @@ pub struct AgentSession {
     session_manager: Arc<Mutex<SessionManager>>,
     compaction: CompactionSettings,
     skills: Arc<Mutex<Vec<Skill>>>,
-    last_emitted_skills_reminder: Arc<Mutex<Option<String>>>,
+    last_emitted_skills_body: Arc<Mutex<Option<String>>>,
+    cwd: Arc<Mutex<String>>,
+    last_reported_cwd: Arc<Mutex<Option<String>>>,
     static_system_prompt: String,
     simple_options: Option<SimpleStreamOptions>,
     api_key: Option<String>,
@@ -337,17 +370,22 @@ impl AgentSession {
             config.thinking_level
         };
 
-        let initial_reminder = format_skills_reminder(&config.skills);
-        let initial_emitted = if find_last_emitted_skills_reminder(&initial_ctx.messages, &initial_reminder) {
-            Some(initial_reminder)
-        } else {
-            None
-        };
+        let initial_skills_body = format_skills_for_prompt(&config.skills).trim().to_string();
+        let initial_emitted_skills =
+            if find_last_emitted_skills_body(&initial_ctx.messages, &initial_skills_body) {
+                Some(initial_skills_body)
+            } else {
+                None
+            };
+        let initial_cwd = config.session_manager.cwd().to_string();
+        let initial_reported_cwd = find_last_reported_cwd(&initial_ctx.messages);
 
         let session_id = config.session_manager.session_id().to_string();
         let session_manager = Arc::new(Mutex::new(config.session_manager));
         let skills = Arc::new(Mutex::new(config.skills));
-        let last_emitted_skills_reminder = Arc::new(Mutex::new(initial_emitted));
+        let last_emitted_skills_body = Arc::new(Mutex::new(initial_emitted_skills));
+        let cwd = Arc::new(Mutex::new(initial_cwd));
+        let last_reported_cwd = Arc::new(Mutex::new(initial_reported_cwd));
         let stats = Arc::new(Mutex::new(CompactionStats::default()));
         let repeat_reminder = Arc::new(Mutex::new(RepeatToolReminder::default()));
         let mid_loop = Arc::new(Mutex::new(MidLoopState {
@@ -656,7 +694,9 @@ impl AgentSession {
             session_manager,
             compaction: config.compaction,
             skills,
-            last_emitted_skills_reminder,
+            last_emitted_skills_body,
+            cwd,
+            last_reported_cwd,
             static_system_prompt,
             simple_options: config.simple_options,
             api_key: config.api_key,
@@ -686,6 +726,14 @@ impl AgentSession {
 
     pub fn update_skills(&self, new_skills: Vec<Skill>) {
         *self.skills.lock().expect("skills lock") = new_skills;
+    }
+
+    pub fn cwd(&self) -> String {
+        self.cwd.lock().expect("cwd lock").clone()
+    }
+
+    pub fn set_cwd(&self, cwd: impl Into<String>) {
+        *self.cwd.lock().expect("cwd lock") = cwd.into();
     }
 
     pub fn compaction_settings(&self) -> CompactionSettings {
@@ -962,23 +1010,47 @@ impl AgentSession {
         }
     }
 
-    fn apply_diff_gated_skills_reminder(&self, input: PromptInput) -> PromptInput {
-        let current_reminder = {
+    fn apply_diff_gated_runtime_reminders(&self, input: PromptInput) -> PromptInput {
+        let mut sections: Vec<String> = Vec::new();
+
+        // 1. Diff-gated working directory reminder (DSH-style: keeps static system prompt cache-warm)
+        let current_cwd = self.cwd.lock().expect("cwd lock").clone();
+        if !current_cwd.trim().is_empty() {
+            let mut last_cwd = self
+                .last_reported_cwd
+                .lock()
+                .expect("last_reported_cwd lock");
+            if last_cwd.as_deref() != Some(current_cwd.as_str()) {
+                sections.push(format_cwd_reminder(&current_cwd));
+                *last_cwd = Some(current_cwd);
+            }
+        }
+
+        // 2. Diff-gated skills reminder
+        let current_skills_body = {
             let guard = self.skills.lock().expect("skills lock");
-            format_skills_reminder(&guard)
+            format_skills_for_prompt(&guard).trim().to_string()
         };
-        if current_reminder.is_empty() {
+        if !current_skills_body.is_empty() {
+            let mut last_skills = self
+                .last_emitted_skills_body
+                .lock()
+                .expect("skills reminder lock");
+            if last_skills.as_deref() != Some(current_skills_body.as_str()) {
+                sections.push(current_skills_body.clone());
+                *last_skills = Some(current_skills_body);
+            }
+        }
+
+        if sections.is_empty() {
             return input;
         }
-        let mut last = self
-            .last_emitted_skills_reminder
-            .lock()
-            .expect("skills reminder lock");
-        if last.as_deref() == Some(current_reminder.as_str()) {
-            return input;
-        }
-        *last = Some(current_reminder.clone());
-        append_reminder_to_prompt_input(input, &current_reminder)
+
+        let block = format!(
+            "<system-reminder>\n{}\n</system-reminder>",
+            sections.join("\n\n")
+        );
+        append_reminder_to_prompt_input(input, &block)
     }
 
     pub async fn prompt(&self, input: impl Into<PromptInput>) -> Result<(), SessionError> {
@@ -986,7 +1058,7 @@ impl AgentSession {
             .lock()
             .expect("repeat reminder lock")
             .reset();
-        let prepared_input = self.apply_diff_gated_skills_reminder(input.into());
+        let prepared_input = self.apply_diff_gated_runtime_reminders(input.into());
         self.agent.prompt(prepared_input).await?;
         self.handle_post_run_and_overflow().await
     }

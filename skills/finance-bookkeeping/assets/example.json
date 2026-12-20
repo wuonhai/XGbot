@@ -1,0 +1,15 @@
+{
+  "start": "2026-12-12",
+  "end": "2026-12-13",
+  "accounts": [
+    {"id":"银行甲","kind":"actual","opening":"2000","inflow":"10018","outflow":"0","reference":"12018","actual":"12018"},
+    {"id":"扫码甲","kind":"transit","opening":"0","inflow":"10000","outflow":"10000","reference":"0","actual":"0"}
+  ],
+  "settlements": [
+    {"id":"S1","gross":"10000","net":"9960","fee":"40","allocations":["10000"]}
+  ],
+  "revenue":{"system":"2236","external":"0"},
+  "member":{"opening":"500","topups":[{"id":"T1","amount":"5000"},{"id":"T2","amount":"5000"}],"spent":"808","refunds":"0","adjustment":"0"},
+  "credit":{"opening":"0","sales":"1428","receipts":"58","adjustment":"0"},
+  "offset":"70"
+}

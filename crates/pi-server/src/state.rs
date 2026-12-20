@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use pi_agent::{AgentEvent, AgentTool, ThinkingLevel, UnsubscribeFn};
 use pi_ai::{
     deepseek_anthropic_model, get_model, known_api, known_provider, Model, SimpleStreamOptions,
-    UserContentBlock,
+    ThinkingLevel as PiThinkingLevel, UserContentBlock,
 };
 use pi_session::{
     append_subagent_delegation_guidance, filter_parent_skills, format_static_date_context,
@@ -140,6 +140,7 @@ impl AppState {
         system_prompt: String,
         confirm_tools: Vec<String>,
         enable_web_tools: Option<bool>,
+        thinking_level: Option<ThinkingLevel>,
     ) -> Result<Arc<ManagedSession>, ServerError> {
         let session_id = sm.session_id().to_string();
         let (event_tx, _) = broadcast::channel(SESSION_EVENT_CHANNEL_CAPACITY);
@@ -151,8 +152,11 @@ impl AppState {
             .join(&session_id);
         let spill_hook = SpillPolicy::new(spill_dir.clone()).into_after_tool_call_hook();
 
+        let effective_thinking = self.config.resolve_thinking_level(&model, thinking_level);
+
         let mut simple_options = SimpleStreamOptions::default();
         simple_options.base.cache_retention = self.config.cache_retention;
+        simple_options.reasoning = PiThinkingLevel::try_from(effective_thinking).ok();
 
         let api_key = self.config.resolve_api_key(&model.provider);
         let all_skills = self.skills_result.skills.clone();
@@ -167,6 +171,7 @@ impl AppState {
             let subagent_tool = SubagentTool::new(SubagentToolConfig {
                 cwd: self.config.cwd.to_string_lossy().into_owned(),
                 parent_model: model.clone(),
+                parent_thinking_level: effective_thinking,
                 registry: self.config.subagent_registry.clone(),
                 base_tools: child_base_tools,
                 skill_pool: all_skills,
@@ -207,7 +212,7 @@ impl AppState {
         let session = AgentSession::new(AgentSessionConfig {
             model,
             system_prompt: effective_system_prompt,
-            thinking_level: ThinkingLevel::Off,
+            thinking_level: effective_thinking,
             tools,
             session_manager: sm,
             compaction: self.config.compaction,
@@ -293,6 +298,9 @@ impl AppState {
         if model_overridden {
             sm.append_model_change(model.provider.clone(), model.id.clone())?;
         }
+        if let Some(level) = req.thinking_level {
+            sm.append_thinking_level_change(level)?;
+        }
 
         let system_prompt = req
             .system_prompt
@@ -307,6 +315,7 @@ impl AppState {
             system_prompt,
             confirm_tools,
             req.enable_web_tools,
+            req.thinking_level,
         )?;
         let id = managed.session.session_id();
         self.sessions
@@ -360,12 +369,14 @@ impl AppState {
             None => self.config.default_model.clone(),
         };
 
+        let saved_thinking = (ctx.thinking_level != ThinkingLevel::Off).then_some(ctx.thinking_level);
         let managed = self.build_managed_session(
             sm,
             model,
             self.config.default_system_prompt.clone(),
             self.config.confirm_tools.clone(),
             None,
+            saved_thinking,
         )?;
 
         let mut guard = self.sessions.write().await;

@@ -16,10 +16,11 @@ use pi_ai::{
 };
 use pi_session::{
     append_subagent_delegation_guidance, default_document_preset, default_subagent_model_resolver,
-    filter_parent_skills, load_skills_from_dir, AgentSession, AgentSessionConfig,
-    CompactionSettings, SessionManager, SubagentMode, SubagentModelResolver, SubagentRegistry,
-    SubagentRunReport, SubagentTool, SubagentToolConfig, DEFAULT_SUBAGENT_MAX_DEPTH,
-    DOCUMENT_OFFICE_SKILL_NAME, DOCUMENT_PRESET_NAME, SUBAGENT_TOOL_NAME,
+    filter_parent_skills, format_cwd_reminder, load_skills_from_dir, resolve_child_thinking_level,
+    AgentSession, AgentSessionConfig, CompactionSettings, SessionManager, SubagentMode,
+    SubagentModelResolver, SubagentRegistry, SubagentRunReport, SubagentTool, SubagentToolConfig,
+    DEFAULT_SUBAGENT_MAX_DEPTH, DOCUMENT_OFFICE_SKILL_NAME, DOCUMENT_PRESET_NAME,
+    SUBAGENT_TOOL_NAME,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -97,6 +98,7 @@ fn base_subagent_config(parent_model: Model) -> SubagentToolConfig {
     SubagentToolConfig {
         cwd: "/workspace".to_string(),
         parent_model,
+        parent_thinking_level: ThinkingLevel::High,
         registry: SubagentRegistry::with_default_document_preset(),
         base_tools: Vec::new(),
         skill_pool: Vec::new(),
@@ -772,14 +774,16 @@ fn append_subagent_delegation_guidance_is_clean_and_idempotent() {
 }
 
 #[tokio::test]
-async fn child_system_prompt_includes_working_directory_without_polluting_parent() {
+async fn child_delivers_working_directory_via_diff_gated_system_reminder_not_static_system_prompt() {
     let faux = register_faux_provider(RegisterFauxProviderOptions::default());
     let model = faux.get_model();
 
     let parent_sys = Arc::new(Mutex::new(String::new()));
     let child_sys = Arc::new(Mutex::new(String::new()));
+    let child_user = Arc::new(Mutex::new(String::new()));
     let p_clone = Arc::clone(&parent_sys);
-    let c_clone = Arc::clone(&child_sys);
+    let c_sys_clone = Arc::clone(&child_sys);
+    let c_user_clone = Arc::clone(&child_user);
 
     faux.set_responses(vec![
         // Parent turn 1: capture parent system prompt and delegate to subagent
@@ -800,9 +804,10 @@ async fn child_system_prompt_includes_working_directory_without_polluting_parent
                 },
             ))
         }),
-        // Child turn 1: capture child system prompt
+        // Child turn 1: capture child system prompt and user message
         FauxResponseStep::from_sync(move |ctx, _, _, _| {
-            *c_clone.lock().unwrap() = get_current_system_prompt(&ctx.messages);
+            *c_sys_clone.lock().unwrap() = get_current_system_prompt(&ctx.messages);
+            *c_user_clone.lock().unwrap() = extract_all_user_text(&ctx.messages);
             Ok(faux_assistant_text("Created analysis.xlsx"))
         }),
         // Parent turn 2
@@ -836,12 +841,259 @@ async fn child_system_prompt_includes_working_directory_without_polluting_parent
 
     let p_prompt = parent_sys.lock().unwrap().clone();
     let c_prompt = child_sys.lock().unwrap().clone();
+    let c_user = child_user.lock().unwrap().clone();
 
     assert_eq!(p_prompt, "Static parent prompt.");
     assert!(!p_prompt.contains("Working directory (cwd):"));
+    assert!(!p_prompt.contains(child_cwd));
+    // Child static system prompt must ALSO stay free of cwd (prefix KV cache hygiene!)
     assert!(
-        c_prompt.contains(&format!("Working directory (cwd): {child_cwd}")),
-        "expected child system prompt to include cwd, got: {c_prompt}"
+        !c_prompt.contains("Working directory (cwd):"),
+        "child static system prompt must NOT embed cwd, got: {c_prompt}"
+    );
+    assert!(
+        !c_prompt.contains(child_cwd),
+        "child static system prompt must NOT embed cwd path, got: {c_prompt}"
+    );
+    // Instead, child's first user message delivers JSON-escaped cwd via <system-reminder>
+    assert!(
+        c_user.contains("<system-reminder>") && c_user.contains(&format_cwd_reminder(child_cwd)),
+        "expected child user message to deliver cwd reminder, got: {c_user}"
+    );
+
+    faux.unregister();
+}
+
+#[test]
+fn resolve_child_thinking_level_matrix() {
+    // Omitted mode -> inherit parent; upgrade Off -> High ONLY when preset default is Deep
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, None, ThinkingLevel::High),
+        ThinkingLevel::High
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, None, ThinkingLevel::Low),
+        ThinkingLevel::Low
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, None, ThinkingLevel::Medium),
+        ThinkingLevel::Medium
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, None, ThinkingLevel::Xhigh),
+        ThinkingLevel::Xhigh
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, None, ThinkingLevel::Max),
+        ThinkingLevel::Max
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, None, ThinkingLevel::Off),
+        ThinkingLevel::High
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Fast, None, ThinkingLevel::Off),
+        ThinkingLevel::Off
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Fast, None, ThinkingLevel::High),
+        ThinkingLevel::High
+    );
+
+    // Explicit Deep -> at least High (preserve Xhigh / Max)
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, Some(SubagentMode::Deep), ThinkingLevel::Off),
+        ThinkingLevel::High
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, Some(SubagentMode::Deep), ThinkingLevel::Low),
+        ThinkingLevel::High
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, Some(SubagentMode::Deep), ThinkingLevel::Medium),
+        ThinkingLevel::High
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, Some(SubagentMode::Deep), ThinkingLevel::High),
+        ThinkingLevel::High
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, Some(SubagentMode::Deep), ThinkingLevel::Xhigh),
+        ThinkingLevel::Xhigh
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, Some(SubagentMode::Deep), ThinkingLevel::Max),
+        ThinkingLevel::Max
+    );
+
+    // Explicit Fast -> Low if thinking enabled, Off if parent Off
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, Some(SubagentMode::Fast), ThinkingLevel::High),
+        ThinkingLevel::Low
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, Some(SubagentMode::Fast), ThinkingLevel::Max),
+        ThinkingLevel::Low
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, Some(SubagentMode::Fast), ThinkingLevel::Low),
+        ThinkingLevel::Low
+    );
+    assert_eq!(
+        resolve_child_thinking_level(SubagentMode::Deep, Some(SubagentMode::Fast), ThinkingLevel::Off),
+        ThinkingLevel::Off
+    );
+}
+
+#[test]
+fn deepseek_resolver_preserves_unified_deepseek_flash_for_both_modes() {
+    let flash = Model {
+        id: "deepseek-flash".to_string(),
+        name: "DeepSeek Flash".to_string(),
+        api: known_api::ANTHROPIC_MESSAGES.to_string(),
+        provider: known_provider::DEEPSEEK.to_string(),
+        base_url: "https://proxy.example/anthropic".to_string(),
+        reasoning: true,
+        context_window: DEEPSEEK_ANTHROPIC_CONTEXT_WINDOW,
+        max_tokens: DEEPSEEK_ANTHROPIC_MAX_TOKENS,
+        ..Default::default()
+    };
+
+    let deep = default_subagent_model_resolver(SubagentMode::Deep, &flash);
+    assert_eq!(deep.id, "deepseek-flash");
+    assert!(deep.reasoning);
+    assert_eq!(deep.base_url, "https://proxy.example/anthropic");
+
+    let fast = default_subagent_model_resolver(SubagentMode::Fast, &flash);
+    assert_eq!(fast.id, "deepseek-flash");
+    assert!(fast.reasoning);
+    assert_eq!(fast.base_url, "https://proxy.example/anthropic");
+
+    // Any unified reasoning DeepSeek model (reasoning=true && !id.contains("reasoner")) stays unified
+    let unified = Model {
+        id: "deepseek-v4".to_string(),
+        api: known_api::ANTHROPIC_MESSAGES.to_string(),
+        provider: known_provider::DEEPSEEK.to_string(),
+        reasoning: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        default_subagent_model_resolver(SubagentMode::Fast, &unified).id,
+        "deepseek-v4"
+    );
+    assert_eq!(
+        default_subagent_model_resolver(SubagentMode::Deep, &unified).id,
+        "deepseek-v4"
+    );
+}
+
+#[tokio::test]
+async fn subagent_inherits_parent_thinking_level_and_applies_mode_override() {
+    let faux = register_faux_provider(RegisterFauxProviderOptions::default());
+    let model = faux.get_model();
+
+    let seen_reasonings = Arc::new(Mutex::new(Vec::<Option<pi_ai::ThinkingLevel>>::new()));
+    let r1 = Arc::clone(&seen_reasonings);
+    let r2 = Arc::clone(&seen_reasonings);
+    let r3 = Arc::clone(&seen_reasonings);
+    let r4 = Arc::clone(&seen_reasonings);
+
+    faux.set_responses(vec![
+        FauxResponseStep::from_sync(move |_ctx, opts, _state, _m| {
+            r1.lock().unwrap().push(opts.and_then(|o| o.reasoning));
+            Ok(faux_assistant_text("Run 1 ok"))
+        }),
+        FauxResponseStep::from_sync(move |_ctx, opts, _state, _m| {
+            r2.lock().unwrap().push(opts.and_then(|o| o.reasoning));
+            Ok(faux_assistant_text("Run 2 ok"))
+        }),
+        FauxResponseStep::from_sync(move |_ctx, opts, _state, _m| {
+            r3.lock().unwrap().push(opts.and_then(|o| o.reasoning));
+            Ok(faux_assistant_text("Run 3 ok"))
+        }),
+        FauxResponseStep::from_sync(move |_ctx, opts, _state, _m| {
+            r4.lock().unwrap().push(opts.and_then(|o| o.reasoning));
+            Ok(faux_assistant_text("Run 4 ok"))
+        }),
+    ]);
+
+    // 1. Parent = Max, omitted mode (document default Deep) -> child inherits Max
+    let reports1 = Arc::new(Mutex::new(Vec::<SubagentRunReport>::new()));
+    let mut cfg1 = base_subagent_config(model.clone());
+    cfg1.parent_thinking_level = ThinkingLevel::Max;
+    cfg1.reports = Some(Arc::clone(&reports1));
+    let res1 = SubagentTool::new(cfg1)
+        .execute(
+            "t-1".to_string(),
+            json!({ "preset": DOCUMENT_PRESET_NAME, "task": "Deep analysis" }),
+            None,
+            None,
+        )
+        .await
+        .expect("run 1 succeeds");
+    assert_eq!(res1.details["thinkingLevel"], json!("max"));
+    assert_eq!(reports1.lock().unwrap()[0].thinking_level, ThinkingLevel::Max);
+
+    // 2. Parent = High, explicit mode = "fast" -> child downgrades to Low
+    let reports2 = Arc::new(Mutex::new(Vec::<SubagentRunReport>::new()));
+    let mut cfg2 = base_subagent_config(model.clone());
+    cfg2.parent_thinking_level = ThinkingLevel::High;
+    cfg2.reports = Some(Arc::clone(&reports2));
+    let res2 = SubagentTool::new(cfg2)
+        .execute(
+            "t-2".to_string(),
+            json!({ "preset": DOCUMENT_PRESET_NAME, "task": "Quick export", "mode": "fast" }),
+            None,
+            None,
+        )
+        .await
+        .expect("run 2 succeeds");
+    assert_eq!(res2.details["thinkingLevel"], json!("low"));
+    assert_eq!(reports2.lock().unwrap()[0].thinking_level, ThinkingLevel::Low);
+
+    // 3. Parent = Off, omitted mode (document default Deep) -> child upgrades to High
+    let reports3 = Arc::new(Mutex::new(Vec::<SubagentRunReport>::new()));
+    let mut cfg3 = base_subagent_config(model.clone());
+    cfg3.parent_thinking_level = ThinkingLevel::Off;
+    cfg3.reports = Some(Arc::clone(&reports3));
+    let res3 = SubagentTool::new(cfg3)
+        .execute(
+            "t-3".to_string(),
+            json!({ "preset": DOCUMENT_PRESET_NAME, "task": "Deep model from off parent" }),
+            None,
+            None,
+        )
+        .await
+        .expect("run 3 succeeds");
+    assert_eq!(res3.details["thinkingLevel"], json!("high"));
+    assert_eq!(reports3.lock().unwrap()[0].thinking_level, ThinkingLevel::High);
+
+    // 4. Parent = Off, explicit mode = "fast" -> child stays Off
+    let reports4 = Arc::new(Mutex::new(Vec::<SubagentRunReport>::new()));
+    let mut cfg4 = base_subagent_config(model);
+    cfg4.parent_thinking_level = ThinkingLevel::Off;
+    cfg4.reports = Some(Arc::clone(&reports4));
+    let res4 = SubagentTool::new(cfg4)
+        .execute(
+            "t-4".to_string(),
+            json!({ "preset": DOCUMENT_PRESET_NAME, "task": "Fast export from off parent", "mode": "fast" }),
+            None,
+            None,
+        )
+        .await
+        .expect("run 4 succeeds");
+    assert_eq!(res4.details["thinkingLevel"], json!("off"));
+    assert_eq!(reports4.lock().unwrap()[0].thinking_level, ThinkingLevel::Off);
+
+    let captured = seen_reasonings.lock().unwrap().clone();
+    assert_eq!(
+        captured,
+        vec![
+            Some(pi_ai::ThinkingLevel::Max),
+            Some(pi_ai::ThinkingLevel::Low),
+            Some(pi_ai::ThinkingLevel::High),
+            None,
+        ]
     );
 
     faux.unregister();

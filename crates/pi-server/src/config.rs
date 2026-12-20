@@ -3,10 +3,10 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use pi_agent::AgentTool;
+use pi_agent::{AgentTool, ThinkingLevel};
 use pi_ai::{
     deepseek_anthropic_model, get_env_api_key, known_api, known_provider, CacheRetention, Model,
-    ModelCost, ModelInputModality, DEEPSEEK_ANTHROPIC_BASE_URL,
+    ModelCost, ModelInputModality, DEEPSEEK_ANTHROPIC_BASE_URL, DEEPSEEK_ANTHROPIC_DEFAULT_MODEL,
 };
 use pi_session::{
     CompactionSettings, SubagentModelResolver, SubagentRegistry, SubagentTool, SubagentToolConfig,
@@ -45,10 +45,27 @@ impl FromStr for ToolsMode {
     }
 }
 
-/// Default DeepSeek `deepseek-chat` model over DeepSeek's Anthropic-compatible endpoint
-/// (`https://api.deepseek.com/anthropic`, `api: "anthropic-messages"`, 400K context / 128K max output).
+/// Default unified DeepSeek model (`deepseek-flash`) over DeepSeek's Anthropic-compatible endpoint
+/// (`https://api.deepseek.com/anthropic`, `api: "anthropic-messages"`, 400K context / 128K max output,
+/// `reasoning: true`).
 pub fn default_deepseek_anthropic_model() -> Model {
-    deepseek_anthropic_model("deepseek-chat")
+    deepseek_anthropic_model(DEEPSEEK_ANTHROPIC_DEFAULT_MODEL)
+}
+
+/// Parse a CLI / environment thinking level string (`off|minimal|low|medium|high|xhigh|max`).
+pub fn parse_thinking_level(raw: &str) -> Result<ThinkingLevel, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(ThinkingLevel::Off),
+        "minimal" => Ok(ThinkingLevel::Minimal),
+        "low" => Ok(ThinkingLevel::Low),
+        "medium" => Ok(ThinkingLevel::Medium),
+        "high" => Ok(ThinkingLevel::High),
+        "xhigh" => Ok(ThinkingLevel::Xhigh),
+        "max" => Ok(ThinkingLevel::Max),
+        other => Err(format!(
+            "invalid thinking level '{other}' (expected: off | minimal | low | medium | high | xhigh | max)"
+        )),
+    }
 }
 
 /// DeepSeek `deepseek-chat` preset over DeepSeek's `/responses` API (`openai-responses`).
@@ -147,6 +164,7 @@ pub struct ServerConfig {
     pub confirm_tools: Vec<String>,
     pub api_key: Option<String>,
     pub cache_retention: Option<CacheRetention>,
+    pub default_thinking_level: ThinkingLevel,
     pub compaction: CompactionSettings,
     pub extra_tools: Vec<Arc<dyn AgentTool>>,
     pub subagent_registry: SubagentRegistry,
@@ -180,6 +198,7 @@ impl Default for ServerConfig {
             confirm_tools: Vec::new(),
             api_key: None,
             cache_retention: Some(CacheRetention::Short),
+            default_thinking_level: ThinkingLevel::High,
             compaction: CompactionSettings::default(),
             extra_tools: Vec::new(),
             subagent_registry: SubagentRegistry::with_default_document_preset(),
@@ -192,6 +211,23 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// Resolve effective thinking level for a session given its active model and optional override.
+    pub fn resolve_thinking_level(
+        &self,
+        model: &Model,
+        session_override: Option<ThinkingLevel>,
+    ) -> ThinkingLevel {
+        if let Some(explicit) = session_override {
+            return explicit;
+        }
+        if !model.reasoning
+            && (model.provider == known_provider::DEEPSEEK || self.default_model.reasoning)
+        {
+            return ThinkingLevel::Off;
+        }
+        self.default_thinking_level
+    }
+
     /// Resolve API key from explicit config or environment variables via `pi_ai::get_env_api_key`.
     pub fn resolve_api_key(&self, provider: &str) -> Option<String> {
         self.api_key
@@ -254,6 +290,7 @@ impl ServerConfig {
             let subagent_tool = SubagentTool::new(SubagentToolConfig {
                 cwd: self.cwd.to_string_lossy().into_owned(),
                 parent_model: self.default_model.clone(),
+                parent_thinking_level: self.resolve_thinking_level(&self.default_model, None),
                 registry: self.subagent_registry.clone(),
                 base_tools: tools.clone(),
                 skill_pool: Vec::new(),
@@ -286,9 +323,10 @@ pub fn print_cli_usage() {
            --sessions-dir <DIR>      Persisted JSONL sessions directory (default: <cwd>/.pi/sessions, env: PI_SESSIONS_DIR)\n\
            --skill-dir <DIR>         Additional skill directory (repeatable)\n\
            --provider <NAME>         Default provider (default: deepseek, env: PI_PROVIDER)\n\
-           --model <ID>              Default model ID (default: deepseek-chat, env: PI_MODEL)\n\
+           --model <ID>              Default model ID (default: deepseek-flash, env: PI_MODEL)\n\
            --api <API>               Provider API (default: anthropic-messages, env: PI_API)\n\
            --base-url <URL>          Provider base URL (default: https://api.deepseek.com/anthropic, env: PI_BASE_URL)\n\
+           --thinking <LEVEL>        Default thinking level: off|minimal|low|medium|high|xhigh|max (default: high, env: PI_THINKING_LEVEL)\n\
            --context-window <TOKS>   Override model context window (default: 400000, env: PI_CONTEXT_WINDOW)\n\
            --max-tokens <TOKS>       Override model max output tokens (default: 128000, env: PI_MAX_TOKENS)\n\
            --system-prompt <TEXT>    Default system prompt\n\
@@ -376,6 +414,9 @@ where
                 .map_err(|_| format!("invalid PI_MAX_TOKENS '{raw}'"))
         })
         .transpose()?;
+    let mut thinking_override = env_non_empty(env, "PI_THINKING_LEVEL")
+        .map(|raw| parse_thinking_level(&raw))
+        .transpose()?;
 
     let mut iter = args.into_iter().map(Into::into);
     while let Some(arg) = iter.next() {
@@ -419,6 +460,10 @@ where
                         .map_err(|_| format!("invalid max-tokens '{raw}'"))?,
                 );
             }
+            "--thinking" => {
+                let raw = next_val(&mut iter, "--thinking")?;
+                thinking_override = Some(parse_thinking_level(&raw)?);
+            }
             "--system-prompt" => {
                 config.default_system_prompt = next_val(&mut iter, "--system-prompt")?;
             }
@@ -459,6 +504,12 @@ where
         context_window_override,
         max_tokens_override,
     );
+
+    if let Some(level) = thinking_override {
+        config.default_thinking_level = level;
+    } else if !config.default_model.reasoning {
+        config.default_thinking_level = ThinkingLevel::Off;
+    }
 
     if !sessions_dir_explicit {
         config.sessions_dir = config.cwd.join(".pi").join("sessions");

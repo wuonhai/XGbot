@@ -14,7 +14,8 @@ pub use approval::{
 pub use audit::{AuditEntry, AuditLedger, AuditVerificationReport, AUDIT_GENESIS_HASH};
 pub use config::{
     apply_model_overrides, default_deepseek_anthropic_model, default_deepseek_responses_model,
-    parse_cli_args, parse_cli_args_with_env, print_cli_usage, CliArgs, ServerConfig, ToolsMode,
+    parse_cli_args, parse_cli_args_with_env, parse_thinking_level, print_cli_usage, CliArgs,
+    ServerConfig, ToolsMode,
 };
 pub use error::ServerError;
 pub use router::{

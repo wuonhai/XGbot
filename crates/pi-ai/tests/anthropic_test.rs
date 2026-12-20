@@ -15,11 +15,12 @@ use indexmap::IndexMap;
 use serde_json::{json, Value};
 
 use pi_ai::providers::anthropic::{
-    build_anthropic_headers, build_params, cleanup_anthropic_thread_state, from_claude_code_name,
-    get_anthropic_compat, get_beta_features, is_oauth_token, map_stop_reason,
-    parse_anthropic_sse_events, resolve_anthropic_env_auth, stream_anthropic,
-    stream_anthropic_simple, to_claude_code_name, AnthropicEffort, AnthropicOptions,
-    AnthropicResolvedAuth, ConfigurableAnthropicProvider, ANTHROPIC_MAX_CACHE_BREAKPOINTS,
+    build_anthropic_headers, build_params, build_simple_anthropic_options,
+    cleanup_anthropic_thread_state, from_claude_code_name, get_anthropic_compat, get_beta_features,
+    is_oauth_token, map_deepseek_thinking_effort, map_stop_reason, parse_anthropic_sse_events,
+    resolve_anthropic_env_auth, stream_anthropic, stream_anthropic_simple, to_claude_code_name,
+    AnthropicEffort, AnthropicOptions, AnthropicResolvedAuth, ConfigurableAnthropicProvider,
+    ANTHROPIC_MAX_CACHE_BREAKPOINTS,
 };
 use pi_ai::{
     cleanup_session_resources, deepseek_anthropic_model, format_user_agent, get_model,
@@ -27,9 +28,10 @@ use pi_ai::{
     AbortController, AnthropicAllowedFallbackModel, AnthropicMessagesCompat, ApiProvider,
     AssistantMessage, AssistantMessageEvent, CacheRetention, ConstrainedSamplingConfig,
     ContentBlock, Context, Message, Model, ModelCost, ModelThinkingLevel, SimpleStreamOptions,
-    StopReason, StreamOptions, StrictMode, SystemContent, SystemMessage, ThinkingContent, Tool,
-    ToolCall, ToolConstrainedSampling, ToolResultMessage, TranscriptContext, Usage,
-    UserContentBlock, UserMessage, DEEPSEEK_ANTHROPIC_BASE_URL, DEEPSEEK_ANTHROPIC_CONTEXT_WINDOW,
+    StopReason, StreamOptions, StrictMode, SystemContent, SystemMessage, ThinkingContent,
+    ThinkingLevel, Tool, ToolCall, ToolConstrainedSampling, ToolResultMessage, TranscriptContext,
+    Usage, UserContentBlock, UserMessage, DEEPSEEK_ANTHROPIC_BASE_URL,
+    DEEPSEEK_ANTHROPIC_CONTEXT_WINDOW, DEEPSEEK_ANTHROPIC_DEFAULT_MODEL,
     DEEPSEEK_ANTHROPIC_MAX_TOKENS,
 };
 
@@ -1862,6 +1864,110 @@ fn deepseek_reasoner_anthropic_never_disables_thinking_omits_temperature_and_rep
 }
 
 #[test]
+fn deepseek_flash_preset_and_dsh_thinking_effort_serialization() {
+    assert_eq!(DEEPSEEK_ANTHROPIC_DEFAULT_MODEL, "deepseek-flash");
+
+    let flash = deepseek_anthropic_model(DEEPSEEK_ANTHROPIC_DEFAULT_MODEL);
+    assert_eq!(flash.id, "deepseek-flash");
+    assert_eq!(flash.api, known_api::ANTHROPIC_MESSAGES);
+    assert_eq!(flash.provider, "deepseek");
+    assert_eq!(flash.base_url, DEEPSEEK_ANTHROPIC_BASE_URL);
+    assert!(flash.reasoning);
+    assert_eq!(flash.context_window, 400_000);
+    assert_eq!(flash.max_tokens, 128_000);
+    assert!((flash.cost.input - 0.3).abs() < 1e-9);
+    assert!((flash.cost.output - 1.2).abs() < 1e-9);
+    assert!((flash.cost.cache_read - 0.006).abs() < 1e-9);
+    let flash_compat = get_anthropic_compat(&flash);
+    assert!(flash_compat.allow_empty_signature);
+    assert!(flash_compat.supports_cache_control_on_tools);
+    assert!(!flash_compat.supports_long_cache_retention);
+
+    // 1. Exact effort mapping
+    assert_eq!(map_deepseek_thinking_effort(ThinkingLevel::Minimal), AnthropicEffort::Low);
+    assert_eq!(map_deepseek_thinking_effort(ThinkingLevel::Low), AnthropicEffort::Low);
+    assert_eq!(map_deepseek_thinking_effort(ThinkingLevel::Medium), AnthropicEffort::High);
+    assert_eq!(map_deepseek_thinking_effort(ThinkingLevel::High), AnthropicEffort::High);
+    assert_eq!(map_deepseek_thinking_effort(ThinkingLevel::Xhigh), AnthropicEffort::High);
+    assert_eq!(map_deepseek_thinking_effort(ThinkingLevel::Max), AnthropicEffort::Max);
+
+    let ctx = user_transcript("Solve 17 * 23");
+
+    // 2. Default stream_simple (reasoning: None) on deepseek-flash -> thinking enabled + effort high, no temperature
+    let mut default_simple = SimpleStreamOptions::default();
+    default_simple.base.temperature = Some(0.7);
+    let default_opts = build_simple_anthropic_options(&flash, &ctx, None, Some(&default_simple));
+    let built_default =
+        build_params(&flash, &ctx, false, Some(&default_opts), false, false).unwrap();
+    assert_eq!(built_default.params["thinking"], json!({ "type": "enabled" }));
+    assert_eq!(built_default.params["output_config"], json!({ "effort": "high" }));
+    assert!(
+        built_default.params.get("temperature").is_none(),
+        "temperature must be omitted when deepseek-flash thinking is enabled"
+    );
+
+    // Direct build_params with options=None also defaults deepseek-flash to enabled + high
+    let built_none = build_params(&flash, &ctx, false, None, false, false).unwrap();
+    assert_eq!(built_none.params["thinking"], json!({ "type": "enabled" }));
+    assert_eq!(built_none.params["output_config"], json!({ "effort": "high" }));
+
+    // 3. All ThinkingLevel tiers emit exact DSH wire JSON (no budget_tokens / no display / no temperature)
+    for (level, expected_effort) in [
+        (ThinkingLevel::Minimal, "low"),
+        (ThinkingLevel::Low, "low"),
+        (ThinkingLevel::Medium, "high"),
+        (ThinkingLevel::High, "high"),
+        (ThinkingLevel::Xhigh, "high"),
+        (ThinkingLevel::Max, "max"),
+    ] {
+        let mut s_opts = SimpleStreamOptions::default().with_reasoning(level);
+        s_opts.base.temperature = Some(0.5);
+        let a_opts = build_simple_anthropic_options(&flash, &ctx, None, Some(&s_opts));
+        let built = build_params(&flash, &ctx, false, Some(&a_opts), false, false).unwrap();
+        assert_eq!(
+            built.params["thinking"],
+            json!({ "type": "enabled" }),
+            "level {level:?} must emit clean thinking={{type:enabled}}"
+        );
+        assert_eq!(
+            built.params["output_config"],
+            json!({ "effort": expected_effort }),
+            "level {level:?} effort mismatch"
+        );
+        assert!(
+            built.params.get("temperature").is_none(),
+            "level {level:?} must omit temperature"
+        );
+    }
+
+    // 4. Explicit Off (thinking_enabled: Some(false)) emits thinking: { type: "disabled" } and omits output_config
+    let off_opts = AnthropicOptions {
+        base: StreamOptions {
+            temperature: Some(0.4),
+            ..Default::default()
+        },
+        thinking_enabled: Some(false),
+        ..Default::default()
+    };
+    let built_off = build_params(&flash, &ctx, false, Some(&off_opts), false, false).unwrap();
+    assert_eq!(built_off.params["thinking"], json!({ "type": "disabled" }));
+    assert!(
+        built_off.params.get("output_config").is_none(),
+        "output_config must be omitted when thinking is disabled"
+    );
+
+    // 5. Non-DeepSeek Anthropic (claude-sonnet-4-6) remains completely unchanged (budget_tokens + display, no output_config)
+    let sonnet = get_model("anthropic", "claude-sonnet-4-6").unwrap();
+    let sonnet_simple = SimpleStreamOptions::default().with_reasoning(ThinkingLevel::High);
+    let sonnet_opts = build_simple_anthropic_options(&sonnet, &ctx, None, Some(&sonnet_simple));
+    let built_sonnet = build_params(&sonnet, &ctx, false, Some(&sonnet_opts), false, false).unwrap();
+    assert_eq!(built_sonnet.params["thinking"]["type"], json!("enabled"));
+    assert!(built_sonnet.params["thinking"].get("budget_tokens").is_some());
+    assert_eq!(built_sonnet.params["thinking"]["display"], json!("summarized"));
+    assert!(built_sonnet.params.get("output_config").is_none());
+}
+
+#[test]
 fn deterministic_lexicographic_tool_sorting_and_kv_cache_breakpoints() {
     let model = deepseek_anthropic_model("deepseek-chat");
 
@@ -2567,6 +2673,237 @@ async fn live_deepseek_reasoner_anthropic_tool_calling() {
         msg_high.error_message
     );
     assert!(high_thinking >= 1, "expected thinking block with ThinkingLevel::High");
+}
+
+#[tokio::test]
+#[ignore = "requires live DEEPSEEK_API_KEY"]
+async fn live_deepseek_flash_anthropic_effort_levels() {
+    let api_key = std::env::var("DEEPSEEK_API_KEY").expect("DEEPSEEK_API_KEY must be set");
+    let model = deepseek_anthropic_model(DEEPSEEK_ANTHROPIC_DEFAULT_MODEL);
+
+    let hard_prompt = "A portfolio starts at $1,000,000. Year 1: +12.5%, then $40,000 withdrawn. Year 2: -8.0%, then $25,000 added. Year 3: +15.2%. Compute the exact ending value rounded to 2 decimal places.";
+
+    // 1. Low effort
+    let low_opts = SimpleStreamOptions::default()
+        .with_api_key(api_key.clone())
+        .with_reasoning(ThinkingLevel::Low);
+    let msg_low = stream_simple(
+        &model,
+        &Context {
+            system_prompt: Some("Compute accurately and give the final dollar amount.".to_string()),
+            messages: vec![Message::User(UserMessage::text(hard_prompt, 1))],
+            tools: None,
+        },
+        Some(&low_opts),
+    )
+    .unwrap()
+    .result()
+    .await;
+    let low_think_chars: usize = msg_low
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Thinking(t) => Some(t.thinking.len()),
+            _ => None,
+        })
+        .sum();
+    eprintln!(
+        "[live deepseek-flash low] stop={:?} think_chars={} in={} out={} err={:?}",
+        msg_low.stop_reason, low_think_chars, msg_low.usage.input, msg_low.usage.output, msg_low.error_message
+    );
+    assert_eq!(msg_low.stop_reason, StopReason::Stop, "low err: {:?}", msg_low.error_message);
+    assert!(low_think_chars > 0, "expected thinking block on low effort");
+
+    // 2. High effort
+    let high_opts = SimpleStreamOptions::default()
+        .with_api_key(api_key.clone())
+        .with_reasoning(ThinkingLevel::High);
+    let msg_high = stream_simple(
+        &model,
+        &Context {
+            system_prompt: Some("Compute accurately and give the final dollar amount.".to_string()),
+            messages: vec![Message::User(UserMessage::text(hard_prompt, 1))],
+            tools: None,
+        },
+        Some(&high_opts),
+    )
+    .unwrap()
+    .result()
+    .await;
+    let high_think_chars: usize = msg_high
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Thinking(t) => Some(t.thinking.len()),
+            _ => None,
+        })
+        .sum();
+    eprintln!(
+        "[live deepseek-flash high] stop={:?} think_chars={} in={} out={} err={:?}",
+        msg_high.stop_reason, high_think_chars, msg_high.usage.input, msg_high.usage.output, msg_high.error_message
+    );
+    assert_eq!(msg_high.stop_reason, StopReason::Stop, "high err: {:?}", msg_high.error_message);
+    assert!(high_think_chars > 0, "expected thinking block on high effort");
+
+    // 3. Disabled thinking (thinking_enabled: Some(false)) -> 0 thinking blocks
+    let disabled_ctx = normalize_context(&Context {
+        system_prompt: Some("Reply concisely.".to_string()),
+        messages: vec![Message::User(UserMessage::text("What is 17 * 23? Answer with the number only.", 1))],
+        tools: None,
+    });
+    let msg_off = stream_anthropic(
+        &model,
+        &disabled_ctx,
+        Some(&AnthropicOptions {
+            base: StreamOptions {
+                api_key: Some(api_key.clone()),
+                max_tokens: Some(64),
+                ..Default::default()
+            },
+            thinking_enabled: Some(false),
+            ..Default::default()
+        }),
+    )
+    .result()
+    .await;
+    let off_think_blocks = msg_off
+        .content
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::Thinking(_)))
+        .count();
+    eprintln!(
+        "[live deepseek-flash disabled] stop={:?} think_blocks={} in={} out={} err={:?}",
+        msg_off.stop_reason, off_think_blocks, msg_off.usage.input, msg_off.usage.output, msg_off.error_message
+    );
+    assert_eq!(msg_off.stop_reason, StopReason::Stop, "disabled err: {:?}", msg_off.error_message);
+    assert_eq!(off_think_blocks, 0, "disabled mode must emit 0 thinking blocks");
+
+    // 4. 2-turn tool replay with default stream_simple (reasoning: None -> enabled + high) + KV cache hit
+    let mut long_system = String::from(
+        "You are XGbot running deepseek-flash. Call the calculator tool once, then report the exact result without calling any further tools.\n",
+    );
+    for idx in 0..80 {
+        long_system.push_str(&format!(
+            "Audit Policy #{idx}: Verify calculations via tool calls, preserve exact decimals, and keep prefix formatting deterministic.\n"
+        ));
+    }
+    let tools = vec![Tool::new(
+        "calc_nav",
+        "Computes exact ending NAV given start_nav and pct_change",
+        json!({
+            "type": "object",
+            "properties": {
+                "start_nav": { "type": "number" },
+                "pct_change": { "type": "number" }
+            },
+            "required": ["start_nav", "pct_change"]
+        }),
+    )];
+    let prompt = "Start NAV is 2500000 and pct_change is 0.064. Call calc_nav ONCE, then report the exact ending_nav without calling any more tools.";
+    let t1_payload = Arc::new(Mutex::new(None::<Value>));
+    let t1_payload_c = Arc::clone(&t1_payload);
+    let mut opts1 = SimpleStreamOptions::default()
+        .with_api_key(api_key.clone())
+        .with_cache_retention(CacheRetention::Short);
+    opts1.base.on_payload = Some(Arc::new(move |p, _| {
+        *t1_payload_c.lock().unwrap() = Some(p);
+        None
+    }));
+
+    let msg1 = stream_simple(
+        &model,
+        &Context {
+            system_prompt: Some(long_system.clone()),
+            messages: vec![Message::User(UserMessage::text(prompt, 1))],
+            tools: Some(tools.clone()),
+        },
+        Some(&opts1),
+    )
+    .unwrap()
+    .result()
+    .await;
+    let t1_think = msg1
+        .content
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::Thinking(_)))
+        .count();
+    let tc = msg1
+        .content
+        .iter()
+        .find_map(|b| match b {
+            ContentBlock::ToolCall(c) => Some(c.clone()),
+            _ => None,
+        })
+        .expect("Turn 1 must return calc_nav tool call");
+    if let Some(p1) = t1_payload.lock().unwrap().as_ref() {
+        eprintln!(
+            "[live deepseek-flash Turn 1 wire] thinking={:?} output_config={:?} temp={:?}",
+            p1.get("thinking"),
+            p1.get("output_config"),
+            p1.get("temperature")
+        );
+    }
+    eprintln!(
+        "[live deepseek-flash Turn 1] stop={:?} think_blocks={} in={} out={} cache_read={} err={:?}",
+        msg1.stop_reason, t1_think, msg1.usage.input, msg1.usage.output, msg1.usage.cache_read, msg1.error_message
+    );
+    assert_eq!(msg1.stop_reason, StopReason::ToolUse);
+    assert!(t1_think >= 1);
+    assert_eq!(tc.name, "calc_nav");
+
+    let msg2 = stream_simple(
+        &model,
+        &Context {
+            system_prompt: Some(long_system),
+            messages: vec![
+                Message::User(UserMessage::text(prompt, 1)),
+                Message::Assistant(msg1),
+                Message::ToolResult(ToolResultMessage {
+                    tool_call_id: tc.id,
+                    tool_name: tc.name,
+                    content: vec![UserContentBlock::text(r#"{"ending_nav":2660000}"#)],
+                    details: None,
+                    usage: None,
+                    is_error: false,
+                    timestamp: 2,
+                    duration_ms: None,
+                }),
+            ],
+            tools: Some(tools),
+        },
+        Some(
+            &SimpleStreamOptions::default()
+                .with_api_key(api_key)
+                .with_cache_retention(CacheRetention::Short),
+        ),
+    )
+    .unwrap()
+    .result()
+    .await;
+    let denom = msg2.usage.input + msg2.usage.cache_read;
+    let hit_pct = if denom > 0 {
+        (msg2.usage.cache_read as f64 / denom as f64) * 100.0
+    } else {
+        0.0
+    };
+    eprintln!(
+        "[live deepseek-flash Turn 2] stop={:?} in={} out={} cache_read={} cache_hit={:.2}% err={:?}",
+        msg2.stop_reason, msg2.usage.input, msg2.usage.output, msg2.usage.cache_read, hit_pct, msg2.error_message
+    );
+    assert_eq!(msg2.stop_reason, StopReason::Stop, "Turn 2 err: {:?}", msg2.error_message);
+    assert!(msg2.usage.cache_read > 0, "expected Turn 2 cache_read > 0");
+    let reply: String = msg2
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        reply.contains("2,660,000") || reply.contains("2660000"),
+        "expected 2,660,000 in reply, got: {reply}"
+    );
 }
 
 // ===========================================================================

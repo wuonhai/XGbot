@@ -1302,9 +1302,17 @@ pub fn build_params(
         params.insert("system".to_string(), Value::Array(vec![Value::Object(sys_block)]));
     }
 
+    let is_deepseek = is_deepseek_anthropic(model);
+    let deepseek_thinking_enabled = is_deepseek
+        && !thinking_disabled
+        && (options.and_then(|o| o.thinking_enabled) == Some(true)
+            || (options.and_then(|o| o.thinking_enabled).is_none()
+                && is_deepseek_flash_model(model)));
+
     // Temperature
     if let Some(temp) = options.and_then(|o| o.base.temperature) {
         if options.and_then(|o| o.thinking_enabled) != Some(true)
+            && !deepseek_thinking_enabled
             && !supports_mid_convo_effort
             && compat.supports_temperature
         {
@@ -1362,7 +1370,18 @@ pub fn build_params(
         .unwrap_or(AnthropicThinkingDisplay::Summarized)
         .as_str();
 
-    if thinking_disabled {
+    if is_deepseek {
+        // DeepSeek Anthropic thinking wire format (matching deepseek-harness serialize.ts):
+        // - Off: `thinking: { "type": "disabled" }` (omitting `output_config`)
+        // - Enabled: `thinking: { "type": "enabled" }` + `output_config: { "effort": "low"|"high"|"max" }`
+        if thinking_disabled {
+            params.insert("thinking".to_string(), json!({ "type": "disabled" }));
+        } else if deepseek_thinking_enabled {
+            let effort_str = normalize_deepseek_effort(options.and_then(|o| o.effort));
+            params.insert("thinking".to_string(), json!({ "type": "enabled" }));
+            params.insert("output_config".to_string(), json!({ "effort": effort_str }));
+        }
+    } else if thinking_disabled {
         params.insert("thinking".to_string(), json!({ "type": "disabled" }));
     } else if effort_messages {
         params.insert(
@@ -2858,12 +2877,41 @@ pub fn stream_anthropic_simple(
     stream_anthropic_simple_with_settings(model, context, None, options)
 }
 
-pub fn stream_anthropic_simple_with_settings(
+fn is_deepseek_anthropic(model: &Model) -> bool {
+    model.provider == "deepseek"
+}
+
+fn is_deepseek_flash_model(model: &Model) -> bool {
+    is_deepseek_anthropic(model) && model.id.contains("flash")
+}
+
+fn normalize_deepseek_effort(effort: Option<AnthropicEffort>) -> &'static str {
+    match effort {
+        Some(AnthropicEffort::Low) => "low",
+        Some(AnthropicEffort::Max) => "max",
+        Some(AnthropicEffort::Medium | AnthropicEffort::High | AnthropicEffort::Xhigh) | None => {
+            "high"
+        }
+    }
+}
+
+/// Maps a `ThinkingLevel` to DeepSeek's Anthropic `output_config.effort` tier
+/// (`Minimal|Low -> Low`, `Medium|High|Xhigh -> High`, `Max -> Max`).
+pub fn map_deepseek_thinking_effort(level: ThinkingLevel) -> AnthropicEffort {
+    match level {
+        ThinkingLevel::Minimal | ThinkingLevel::Low => AnthropicEffort::Low,
+        ThinkingLevel::Medium | ThinkingLevel::High | ThinkingLevel::Xhigh => AnthropicEffort::High,
+        ThinkingLevel::Max => AnthropicEffort::Max,
+    }
+}
+
+/// Converts `SimpleStreamOptions` into provider-specific `AnthropicOptions`.
+pub fn build_simple_anthropic_options(
     model: &Model,
     context: &TranscriptContext,
     claude_code_tool_names: Option<bool>,
     options: Option<&SimpleStreamOptions>,
-) -> AssistantMessageEventStream {
+) -> AnthropicOptions {
     let base = build_base_options(
         model,
         context,
@@ -2875,15 +2923,42 @@ pub fn stream_anthropic_simple_with_settings(
         ToolChoice::None => json!("none"),
     });
 
+    if is_deepseek_anthropic(model) {
+        return match options.and_then(|o| o.reasoning) {
+            Some(level) => AnthropicOptions {
+                base,
+                tool_choice,
+                thinking_enabled: Some(true),
+                effort: Some(map_deepseek_thinking_effort(level)),
+                claude_code_tool_names,
+                ..Default::default()
+            },
+            None if is_deepseek_flash_model(model) => AnthropicOptions {
+                base,
+                tool_choice,
+                thinking_enabled: Some(true),
+                effort: Some(AnthropicEffort::High),
+                claude_code_tool_names,
+                ..Default::default()
+            },
+            None => AnthropicOptions {
+                base,
+                tool_choice,
+                thinking_enabled: Some(false),
+                claude_code_tool_names,
+                ..Default::default()
+            },
+        };
+    }
+
     let Some(reasoning) = options.and_then(|o| o.reasoning) else {
-        let opts = AnthropicOptions {
+        return AnthropicOptions {
             base,
             tool_choice,
             thinking_enabled: Some(false),
             claude_code_tool_names,
             ..Default::default()
         };
-        return stream_anthropic(model, context, Some(&opts));
     };
 
     let force_adaptive = model
@@ -2893,7 +2968,7 @@ pub fn stream_anthropic_simple_with_settings(
         == Some(true);
     if force_adaptive {
         let effort = map_thinking_level_to_effort(model, reasoning);
-        let opts = AnthropicOptions {
+        return AnthropicOptions {
             base,
             tool_choice,
             thinking_enabled: Some(true),
@@ -2901,7 +2976,6 @@ pub fn stream_anthropic_simple_with_settings(
             claude_code_tool_names,
             ..Default::default()
         };
-        return stream_anthropic(model, context, Some(&opts));
     }
 
     let (adj_max, adj_budget) = adjust_max_tokens_for_thinking(
@@ -2913,13 +2987,22 @@ pub fn stream_anthropic_simple_with_settings(
     let max_tokens = clamp_max_tokens_to_context(model, context, adj_max);
     let mut final_base = base;
     final_base.max_tokens = Some(max_tokens);
-    let opts = AnthropicOptions {
+    AnthropicOptions {
         base: final_base,
         tool_choice,
         thinking_enabled: Some(true),
         thinking_budget_tokens: Some(adj_budget.min(max_tokens.saturating_sub(1024))),
         claude_code_tool_names,
         ..Default::default()
-    };
+    }
+}
+
+pub fn stream_anthropic_simple_with_settings(
+    model: &Model,
+    context: &TranscriptContext,
+    claude_code_tool_names: Option<bool>,
+    options: Option<&SimpleStreamOptions>,
+) -> AssistantMessageEventStream {
+    let opts = build_simple_anthropic_options(model, context, claude_code_tool_names, options);
     stream_anthropic(model, context, Some(&opts))
 }

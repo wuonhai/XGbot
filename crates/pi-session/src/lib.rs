@@ -32,9 +32,9 @@ pub enum SessionError {
 }
 
 pub use agent_session::{
-    build_effective_system_prompt, canonical_json_string, format_skills_reminder, AgentSession,
-    AgentSessionConfig, CompactionStats, RepeatToolReminder, DEFAULT_MAX_OVERFLOW_RETRIES,
-    DEFAULT_REPEAT_TOOL_THRESHOLDS,
+    build_effective_system_prompt, canonical_json_string, format_cwd_reminder,
+    format_skills_reminder, AgentSession, AgentSessionConfig, CompactionStats, RepeatToolReminder,
+    DEFAULT_MAX_OVERFLOW_RETRIES, DEFAULT_REPEAT_TOOL_THRESHOLDS,
 };
 pub use compaction::{
     compact, compact_with_warm_prefix, estimate_agent_message_tokens,
@@ -71,7 +71,8 @@ pub use skills::{
 };
 pub use subagent::{
     append_subagent_delegation_guidance, default_document_preset, default_subagent_model_resolver,
-    filter_parent_skills, SubagentMode, SubagentModelResolver, SubagentPreset, SubagentRegistry,
-    SubagentRunReport, SubagentTool, SubagentToolConfig, DEFAULT_SUBAGENT_MAX_DEPTH,
-    DOCUMENT_OFFICE_SKILL_NAME, DOCUMENT_PRESET_NAME, SUBAGENT_TOOL_NAME,
+    filter_parent_skills, resolve_child_thinking_level, SubagentMode, SubagentModelResolver,
+    SubagentPreset, SubagentRegistry, SubagentRunReport, SubagentTool, SubagentToolConfig,
+    DEFAULT_SUBAGENT_MAX_DEPTH, DOCUMENT_OFFICE_SKILL_NAME, DOCUMENT_PRESET_NAME,
+    SUBAGENT_TOOL_NAME,
 };

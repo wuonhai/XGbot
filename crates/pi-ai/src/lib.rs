@@ -42,7 +42,8 @@ pub use models::{
     get_providers, get_supported_thinking_levels, models_are_equal, AiGatewayPricing,
     AiGatewayTier, OpenRouterPricing, OpenRouterPricingOverride, ANTHROPIC_API_KEY_ENV,
     ANTHROPIC_AUTH_TOKEN_ENV, ANTHROPIC_OAUTH_TOKEN_ENV, DEEPSEEK_ANTHROPIC_BASE_URL,
-    DEEPSEEK_ANTHROPIC_CONTEXT_WINDOW, DEEPSEEK_ANTHROPIC_MAX_TOKENS,
+    DEEPSEEK_ANTHROPIC_CONTEXT_WINDOW, DEEPSEEK_ANTHROPIC_DEFAULT_MODEL,
+    DEEPSEEK_ANTHROPIC_MAX_TOKENS,
 };
 pub use overflow::{
     calculate_context_tokens, estimate_context_tokens, estimate_message_tokens,

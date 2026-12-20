@@ -16,6 +16,7 @@ pub const ANTHROPIC_OAUTH_TOKEN_ENV: &str = "ANTHROPIC_OAUTH_TOKEN";
 pub const ANTHROPIC_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 
 pub const DEEPSEEK_ANTHROPIC_BASE_URL: &str = "https://api.deepseek.com/anthropic";
+pub const DEEPSEEK_ANTHROPIC_DEFAULT_MODEL: &str = "deepseek-flash";
 pub const DEEPSEEK_ANTHROPIC_CONTEXT_WINDOW: u64 = 400_000;
 pub const DEEPSEEK_ANTHROPIC_MAX_TOKENS: u64 = 128_000;
 
@@ -23,7 +24,10 @@ pub const DEEPSEEK_ANTHROPIC_MAX_TOKENS: u64 = 128_000;
 /// (`https://api.deepseek.com/anthropic`) with a 400K context window and 128K max output tokens.
 pub fn deepseek_anthropic_model(id: &str) -> Model {
     let is_reasoner = id.contains("reasoner") || id.contains("r1");
+    let is_flash = id.contains("flash");
+    let is_reasoning = is_reasoner || is_flash || id.contains("v4");
     let name = match id {
+        "deepseek-flash" => "DeepSeek V4.1 Flash (Anthropic)".to_string(),
         "deepseek-chat" => "DeepSeek Chat (Anthropic)".to_string(),
         "deepseek-reasoner" => "DeepSeek Reasoner (Anthropic)".to_string(),
         other => format!("{other} (Anthropic)"),
@@ -33,6 +37,14 @@ pub fn deepseek_anthropic_model(id: &str) -> Model {
             input: 0.55,
             output: 2.19,
             cache_read: 0.14,
+            cache_write: 0.0,
+            ..Default::default()
+        }
+    } else if is_flash {
+        ModelCost {
+            input: 0.3,
+            output: 1.2,
+            cache_read: 0.006,
             cache_write: 0.0,
             ..Default::default()
         }
@@ -54,6 +66,18 @@ pub fn deepseek_anthropic_model(id: &str) -> Model {
         let mut map = IndexMap::new();
         map.insert(ModelThinkingLevel::Off, None);
         Some(map)
+    } else if is_flash {
+        // `deepseek-flash` is a unified thinking model supporting explicit `disabled`
+        // as well as `output_config.effort` tiers (`low`, `high`, `max`).
+        let mut map = IndexMap::new();
+        map.insert(ModelThinkingLevel::Off, Some("disabled".to_string()));
+        map.insert(ModelThinkingLevel::Minimal, Some("low".to_string()));
+        map.insert(ModelThinkingLevel::Low, Some("low".to_string()));
+        map.insert(ModelThinkingLevel::Medium, Some("high".to_string()));
+        map.insert(ModelThinkingLevel::High, Some("high".to_string()));
+        map.insert(ModelThinkingLevel::Xhigh, Some("high".to_string()));
+        map.insert(ModelThinkingLevel::Max, Some("max".to_string()));
+        Some(map)
     } else {
         None
     };
@@ -64,7 +88,7 @@ pub fn deepseek_anthropic_model(id: &str) -> Model {
         api: known_api::ANTHROPIC_MESSAGES.to_string(),
         provider: known_provider::DEEPSEEK.to_string(),
         base_url: DEEPSEEK_ANTHROPIC_BASE_URL.to_string(),
-        reasoning: is_reasoner,
+        reasoning: is_reasoning,
         thinking_level_map,
         prompt_cache: Some(ModelPromptCache {
             short: Some(300.0),

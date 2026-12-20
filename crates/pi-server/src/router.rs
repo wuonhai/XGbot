@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
-use pi_agent::AgentMessage;
+use pi_agent::{AgentMessage, ThinkingLevel};
 use pi_ai::{complete_simple, AssistantMessage, Context, Message, SimpleStreamOptions, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,6 +55,8 @@ pub struct CreateSessionRequest {
     pub confirm_tools: Option<Vec<String>>,
     #[serde(default, alias = "enableWebTools")]
     pub enable_web_tools: Option<bool>,
+    #[serde(default, alias = "thinkingLevel")]
+    pub thinking_level: Option<ThinkingLevel>,
 }
 
 /// Request body for `POST /sessions/{id}/branch`.
@@ -181,6 +183,7 @@ async fn get_health(State(state): State<AppState>) -> Json<Value> {
         "base_url": cfg.default_model.base_url,
         "context_window": cfg.default_model.context_window,
         "max_tokens": cfg.default_model.max_tokens,
+        "thinking_level": cfg.default_thinking_level,
         "tools_count": tools_count,
         "skills_count": skills_count,
         "web_tools_enabled": web_tools_enabled,
@@ -289,6 +292,7 @@ async fn create_session(
             "model": agent_state.model.id,
             "provider": agent_state.model.provider,
             "api": agent_state.model.api,
+            "thinkingLevel": agent_state.thinking_level,
             "session_file": session_file,
         })),
     ))
@@ -308,6 +312,7 @@ async fn get_session(
         "name": managed.name(),
         "leaf_id": managed.session.leaf_id(),
         "is_streaming": agent_state.is_streaming,
+        "thinkingLevel": agent_state.thinking_level,
         "messages": agent_state.messages,
         "pending_approvals": managed.approval_gate.list_pending(),
         "compactionStats": compaction_stats,

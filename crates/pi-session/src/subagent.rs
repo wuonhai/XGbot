@@ -198,6 +198,14 @@ fn is_standard_deepseek_base_url(url: &str) -> bool {
 /// for non-DeepSeek providers.
 pub fn default_subagent_model_resolver(mode: SubagentMode, parent_model: &Model) -> Model {
     if parent_model.provider == known_provider::DEEPSEEK {
+        // Unified DeepSeek reasoning models (e.g. `deepseek-flash`) keep the same model ID;
+        // depth is controlled via `ThinkingLevel` -> Anthropic `output_config.effort`.
+        if parent_model.id == "deepseek-flash"
+            || (parent_model.reasoning && !parent_model.id.contains("reasoner"))
+        {
+            return parent_model.clone();
+        }
+        // Legacy split `deepseek-chat` / `deepseek-reasoner` routing.
         let mut child = match mode {
             SubagentMode::Deep => deepseek_anthropic_model("deepseek-reasoner"),
             SubagentMode::Fast => deepseek_anthropic_model("deepseek-chat"),
@@ -211,12 +219,51 @@ pub fn default_subagent_model_resolver(mode: SubagentMode, parent_model: &Model)
     }
 }
 
+/// Resolve child [`ThinkingLevel`] from preset default mode, optional explicit mode override,
+/// and parent [`ThinkingLevel`] (DSH thinking inheritance).
+pub fn resolve_child_thinking_level(
+    preset_default_mode: SubagentMode,
+    requested_mode: Option<SubagentMode>,
+    parent_level: ThinkingLevel,
+) -> ThinkingLevel {
+    match requested_mode {
+        None => {
+            if parent_level == ThinkingLevel::Off && preset_default_mode == SubagentMode::Deep {
+                ThinkingLevel::High
+            } else {
+                parent_level
+            }
+        }
+        Some(SubagentMode::Deep) => match parent_level {
+            ThinkingLevel::Max | ThinkingLevel::Xhigh => parent_level,
+            _ => ThinkingLevel::High,
+        },
+        Some(SubagentMode::Fast) => match parent_level {
+            ThinkingLevel::Off => ThinkingLevel::Off,
+            _ => ThinkingLevel::Low,
+        },
+    }
+}
+
+fn thinking_level_str(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off => "off",
+        ThinkingLevel::Minimal => "minimal",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Xhigh => "xhigh",
+        ThinkingLevel::Max => "max",
+    }
+}
+
 /// Telemetry & spend report produced for every completed subagent run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubagentRunReport {
     pub preset: String,
     pub mode: SubagentMode,
+    pub thinking_level: ThinkingLevel,
     pub model_id: String,
     pub api: String,
     pub turns: usize,
@@ -236,6 +283,7 @@ pub struct SubagentRunReport {
 pub struct SubagentToolConfig {
     pub cwd: String,
     pub parent_model: Model,
+    pub parent_thinking_level: ThinkingLevel,
     pub registry: SubagentRegistry,
     pub base_tools: Vec<Arc<dyn AgentTool>>,
     pub skill_pool: Vec<Skill>,
@@ -330,7 +378,7 @@ impl SubagentTool {
         &self.config
     }
 
-    fn build_child_tools(&self) -> Vec<Arc<dyn AgentTool>> {
+    fn build_child_tools(&self, child_thinking: ThinkingLevel) -> Vec<Arc<dyn AgentTool>> {
         let mut child_tools: Vec<Arc<dyn AgentTool>> = self
             .config
             .base_tools
@@ -342,6 +390,7 @@ impl SubagentTool {
         if self.config.current_depth + 1 < self.config.max_depth {
             let mut nested_cfg = self.config.clone();
             nested_cfg.current_depth += 1;
+            nested_cfg.parent_thinking_level = child_thinking;
             nested_cfg.base_tools = child_tools.clone();
             child_tools.push(Arc::new(SubagentTool::new(nested_cfg)));
         }
@@ -443,11 +492,11 @@ impl AgentTool for SubagentTool {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "Subagent 'task' must be a non-empty string".to_string())?;
 
-        let mode = match params.get("mode") {
-            None | Some(JsonValue::Null) => preset.default_mode,
+        let requested_mode = match params.get("mode") {
+            None | Some(JsonValue::Null) => None,
             Some(JsonValue::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
-                "deep" => SubagentMode::Deep,
-                "fast" => SubagentMode::Fast,
+                "deep" => Some(SubagentMode::Deep),
+                "fast" => Some(SubagentMode::Fast),
                 other => {
                     return Err(format!(
                         "Invalid subagent mode '{other}' (expected 'deep' or 'fast')"
@@ -458,6 +507,7 @@ impl AgentTool for SubagentTool {
                 return Err("Subagent 'mode' must be a string ('deep' or 'fast')".to_string());
             }
         };
+        let mode = requested_mode.unwrap_or(preset.default_mode);
 
         let files: Vec<String> = match params.get("files") {
             None | Some(JsonValue::Null) => Vec::new(),
@@ -490,30 +540,23 @@ impl AgentTool for SubagentTool {
             .collect();
 
         // 5. Build isolated child tools & options
-        let child_tools = self.build_child_tools();
+        let child_thinking = resolve_child_thinking_level(
+            preset.default_mode,
+            requested_mode,
+            self.config.parent_thinking_level,
+        );
+        let child_tools = self.build_child_tools(child_thinking);
         let mut child_opts = self.config.simple_options.clone().unwrap_or_default();
         if child_opts.base.cache_retention.is_none() {
             child_opts.base.cache_retention = Some(CacheRetention::Short);
         }
+        child_opts.reasoning = pi_ai::ThinkingLevel::try_from(child_thinking).ok();
 
-        let child_thinking = if child_model.reasoning {
-            ThinkingLevel::High
-        } else {
-            ThinkingLevel::Off
-        };
-
-        let child_system_prompt = if self.config.cwd.trim().is_empty() {
-            preset.system_prompt.clone()
-        } else {
-            format!(
-                "{}\n\nWorking directory (cwd): {}",
-                preset.system_prompt, self.config.cwd
-            )
-        };
-
+        // Keep child static system prompt byte-static (no `cwd`); `AgentSession` automatically
+        // delivers `Current working directory: "<escaped>".` via its diff-gated `<system-reminder>`.
         let child_session = AgentSession::new(AgentSessionConfig {
             model: child_model.clone(),
-            system_prompt: child_system_prompt,
+            system_prompt: preset.system_prompt.clone(),
             thinking_level: child_thinking,
             tools: child_tools,
             session_manager: SessionManager::in_memory(self.config.cwd.clone()),
@@ -603,6 +646,7 @@ impl AgentTool for SubagentTool {
         let report = SubagentRunReport {
             preset: preset.name.clone(),
             mode,
+            thinking_level: child_thinking,
             model_id: child_model.id.clone(),
             api: child_model.api.clone(),
             turns: snapshot.turns,
@@ -635,9 +679,10 @@ impl AgentTool for SubagentTool {
         };
 
         let footer = format!(
-            "[subagent telemetry: preset={} mode={} model={} turns={} tools={} in={} out={} cache_read={} cache_write={} cost=${:.5} l2_prunes={} l3_compactions={} dur={}ms]",
+            "[subagent telemetry: preset={} mode={} thinking={} model={} turns={} tools={} in={} out={} cache_read={} cache_write={} cost=${:.5} l2_prunes={} l3_compactions={} dur={}ms]",
             report.preset,
             report.mode.as_str(),
+            thinking_level_str(report.thinking_level),
             report.model_id,
             report.turns,
             report.tool_calls,
