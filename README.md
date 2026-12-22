@@ -2,6 +2,32 @@
 
 XGbot is a pure-Rust TDD port of [Pi-Mono](https://github.com/badlogic/pi-mono) (`packages/ai`, `packages/agent`, and headless coding-agent runtime), faithful to Pi's event-stream protocol, streaming JSON/SSE primitives, JSON Schema validation & coercion, cross-provider message transformation, OpenAI-compatible (including DeepSeek `/responses` & `/chat/completions`) & Anthropic-compatible streaming providers, stateful agent loop runtime, pure-Rust coding tools, Pi v3 JSONL tree sessions with compaction & `SKILL.md` discovery, and a headless Axum HTTP/SSE server with HITL tool approval gates.
 
+## Web chat
+
+Open [the conversation UI](http://127.0.0.1:3000/) after starting `pi-server`. The [local replay](http://127.0.0.1:3000/#demo) shows thinking, tool transitions and streamed text without invoking a model. Static assets ship in the executable. See [Web chat and execution trace](docs/web-chat.md) for launch options, approvals and recovery.
+
+## Durable turns and step recovery
+
+See [轮次、步骤与故障恢复](docs/turn-step-recovery.md) for the recovery contract and PowerShell examples. One HTTP prompt opens a turn. Each prepared model request and its tool batch is one step. The server records durable requests, answers, tool intents and per-call outcomes in a sibling `.runs` file. Back it up with the session JSONL. A failed or interrupted turn requires an explicit resume. Inspect uncertain effects before deciding whether to retry them.
+
+[Run budgets and safe pause](docs/run-budget.md) cover per-turn limits, pre-step extension hooks, in-flight tool settlement and recovery. Limits are optional. The web chat can set the next turn's budget and raise an exhausted limit on resume.
+
+[LoopGuard and batch interruption](docs/loop-guard.md) use committed tool results to detect repeated work across restarts. In the chat, choose “跳过剩余工具” to let started tools finish and skip the rest of the batch before delivering a new instruction.
+
+[Turn limits](docs/run-budget.md) include optional cooperative tool timeouts and a per-delegation child model request ceiling. Child usage is tracked independently. A user can also [correct or withdraw a pending memory](docs/memory-engineering.md) during a turn.
+
+## Extension runtime
+
+Register trusted Rust extensions at startup with `AppState::with_extensions(config, [extension])`. An extension can add tools, skill directories and approval rules, then create per-session hooks for context, tool guards, result processing and events. The server pins the extension manifest when a session starts. See the [Extension Runtime guide](docs/extension-runtime.md) and the [review example](crates/pi-server/examples/review.rs).
+
+## Context engineering
+
+New steps freeze the model-facing transcript after compaction, message conversion and budgeted `SessionHooks::context` contributions. Resume verifies and reuses that input. Inspect `GET /sessions/{id}/context` for budgets and source decisions. Use `--memory-file NOTES.md` to opt into read-only workspace notes. See the [context and replay guide](docs/context-engineering.md).
+
+## Memory engineering
+
+Pass `--memory` to enable workspace learning, or start the Rust host with `AppState::with_memory(config, extensions)`. The server recognizes short, direct user statements, retrieves relevant facts through the existing extension runtime, and commits changes with a per-turn receipt. Automatic preferences expire after 90 days. Explicit facts can be corrected or forgotten. Keep `memory.json` with the session files and use this unauthenticated service only in a trusted single-user environment. See the [memory guide](docs/memory-engineering.md).
+
 ## Workspace Layout
 
 | Path | Workspace Status | Purpose |
@@ -10,7 +36,7 @@ XGbot is a pure-Rust TDD port of [Pi-Mono](https://github.com/badlogic/pi-mono) 
 | `crates/pi-agent` | Member | Stateful Pi Agent runtime (`pi-agent-core`): `Agent` lifecycle (`prompt`, `continue_run`, `steer`, `follow_up`, `abort`, `wait_for_idle`, `reset`, async `subscribe`), low-level `agent_loop` / `agent_loop_continue` / `run_tool_call` (parallel & sequential execution, `beforeToolCall`/`afterToolCall`, `finishTurn`, `prepareRequest`, `prepareNextTurn`, `All`/`OneAtATime` queues), `stream_fn` default registry, and `stream_proxy` SSE client. |
 | `crates/pi-tools` | Member | Pure-Rust native Pi coding-agent tools (`read`, `write`, `edit`, `grep`, `find`, `ls`, `shell`/`powershell`/`bash` with pre-spawn destructive command guard, cache-safe `current_time`, on-demand `tool_hub` dispatcher) plus optional DeepSeek direct web tools (`web_search`, `web_fetch`) implementing `pi_agent::AgentTool`, powered in-process by `ignore`, `grep-searcher`, `grep-regex`, `grep-matcher`, `globset`, `similar`, `unicode-normalization`, `chrono`, and `reqwest` (zero external `rg`/`fd` binaries required). |
 | `crates/pi-session` | Member | Headless session persistence, context compaction, and skill discovery: Pi v3 append-only tree JSONL `SessionManager` with O(1) `.jsonl.idx.json` sidecar indexing (branching, labels, session summaries, crash-tolerant recovery), token-budgeted `compaction` (`find_cut_point`, `serialize_conversation`, `prepare_compaction`, `compact`), `SKILL.md` frontmatter discovery & `<available_skills>` prompt injection (`skills`), cache-safe static date context helper, and unified `AgentSession` orchestrator. |
-| `crates/pi-server` | Member | Headless Axum HTTP/SSE server (`pi-server` lib + binary) exposing session CRUD, live SSE prompt streaming, mid-run `/steer` & `/follow-up` & `/abort`, tree inspection & `/branch`, manual `/compact`, `/tools` & `/skills` discovery, permissive CORS, generic HITL `confirm_tools` approval gates (`approval_required` SSE + `/confirm` with `approve`/`reject`/`updated_args`), and a tamper-evident SHA-256 hash-linked audit ledger (`/audit`, `/audit/verify`). |
+| `crates/pi-server` | Member | Headless Axum HTTP/SSE server (`pi-server` lib + binary) exposing session CRUD, live SSE prompt streaming, mid-run `/steer`, `/interrupt`, `/follow-up`, `/pause` and `/abort`, tree inspection & `/branch`, manual `/compact`, `/tools`, `/skills` and `/extensions` discovery, permissive CORS, generic HITL `confirm_tools` approval gates (`approval_required` SSE + `/confirm` with `approve`/`reject`/`updated_args`), and a tamper-evident SHA-256 hash-linked audit ledger (`/audit`, `/audit/verify`). |
 | `crates/mock-finance-cli` | Preserved & Excluded | Standalone finance CLI artifact preserved untouched on disk and excluded from root `Cargo.toml` (`exclude = ["crates/mock-finance-cli"]`). |
 
 ## TDD Parity Summary
@@ -23,8 +49,8 @@ All offline tests run deterministically with zero API keys required via `FauxPro
 | `crates/pi-agent` | **100** | 0 | **0** | 100% offline port covering all 97 expanded Pi `packages/agent` cases + 3 Rust schema/proxy cases: `agent_loop_test` (41), `agent_test` (41), `agent_tool_schema_test` (2), `proxy_test` (6), `e2e_test` (10). |
 | `crates/pi-tools` | **80** | 0 | **1** | Pure-Rust native coding tools across 10 suites (`truncate_test` 11, `path_utils_test` 8 incl. MSYS `/tmp` & `/c/...` normalization, `file_mutation_queue_test` 6, `read_write_edit_test` 16, `grep_find_ls_test` 8, `shell_test` 15 incl. Windows Git Bash default + Unix `bash`->`zsh` + pre-spawn destructive command guard, `spill_test` 5 L1 disk spill, `time_test` 3 cache-safe `current_time`, `discover_test` 2 on-demand `tool_hub`, and `web_test` 6 offline mock-TCP + 1 opt-in live DeepSeek `/v1/tools/{search,fetch}` smoke test). |
 | `crates/pi-session` | **54** | 0 | **0** | Pi v3 JSONL sessions + O(1) `.jsonl.idx.json` sidecar index & `format_static_date_context` (`session_manager_test` 15), 5-layer compaction & tool-pairing-balanced cut points (`compaction_test` 11), `SKILL.md` discovery (`skills_test` 5), `AgentSession` mid-loop auto-compaction + reactive overflow recovery + `RepeatToolReminder` + DSH diff-gated `cwd` `<system-reminder>` (`agent_session_test` 10), and generic in-process `subagent` delegation + static `<subagent_delegation>` guidance + `parent_thinking_level` inheritance (`subagent_test` 13). |
-| `crates/pi-server` | **30** | 0 | **0** | End-to-end HTTP/SSE server integration tests (`server_test` 30): `/health`+`/tools`+`/skills`+CORS, JSONL restart persistence, `/tree` & `/branch`, `/compact`, mid-run `/steer`+`/follow-up`+`/abort`, HITL `confirm_tools`, `/sessions` DELETE, `BeforeToolCallHook`, stateless `POST /complete`, unified `deepseek-flash` 400K/128K + `ThinkingLevel::High` default + `--thinking`/`PI_THINKING_LEVEL`/per-session `thinkingLevel` overrides, DSH diff-gated `cwd` `<system-reminder>` (static `system_prompt` free of `cwd`), lexicographic tool sorting, L1 temp spill hook, `compactionStats`/`model`, `subagent` delegation + skill isolation + `thinkingLevel` inheritance + `subagentRuns`/`subagentTotals` telemetry, idempotent `<subagent_delegation>` parent policy + 15s SSE keep-alive, optional readiness-gated `web_search`/`web_fetch`, `current_time` + idempotent static date context, on-demand `tool_hub`, and SHA-256 hash-linked `AuditLedger` (`/audit`, `/audit/verify`). |
-| **Total** | **412** | **0** | **8** | **412 offline passed, 0 failed, 8 opt-in live tests** |
+| `crates/pi-server` | **62** | 0 | **0** | End-to-end HTTP/SSE server integration tests (`server_test` 62, including embedded chat assets, seven recovery tests, nine extension tests, seven context tests and eight memory tests): `/health`+`/tools`+`/skills`+CORS, JSONL restart persistence, `/tree` & `/branch`, `/compact`, mid-run `/steer`+`/follow-up`+`/abort`, HITL `confirm_tools`, `/sessions` DELETE, `BeforeToolCallHook`, stateless `POST /complete`, unified `deepseek-flash` 400K/128K + `ThinkingLevel::High` default + `--thinking`/`PI_THINKING_LEVEL`/per-session `thinkingLevel` overrides, DSH diff-gated `cwd` `<system-reminder>` (static `system_prompt` free of `cwd`), lexicographic tool sorting, L1 temp spill hook, `compactionStats`/`model`, `subagent` delegation + skill isolation + `thinkingLevel` inheritance + `subagentRuns`/`subagentTotals` telemetry, idempotent `<subagent_delegation>` parent policy + 15s SSE keep-alive, optional readiness-gated `web_search`/`web_fetch`, `current_time` + idempotent static date context, on-demand `tool_hub`, and SHA-256 hash-linked `AuditLedger` (`/audit`, `/audit/verify`). |
+| **Total** | **444** | **0** | **8** | **444 offline passed, 0 failed, 8 opt-in live tests** |
 
 ## Build, Lint & Test (Windows PowerShell 5.1)
 
@@ -114,6 +140,10 @@ cargo run -p pi-server --bin pi-server -- `
 | Method & Path | Description |
 | --- | --- |
 | `GET /health` | Server health, default provider/model/API/`base_url`/`context_window`/`max_tokens`, `thinking_level`, `web_tools_enabled`, active tool count, and loaded skill count |
+| `GET /memories?q=...&limit=50` | Search learned workspace facts and their revisions when `--memory` is enabled |
+| `PUT /memories/{key}` | Correct a fact with `{"revision":1,"value":"updated"}` |
+| `DELETE /memories/{key}` | Forget a fact with `{"revision":1}`. Historical snapshots remain unchanged |
+| `GET /extensions` | Registered custom extensions in order, with version, direct tools and discoverable tools |
 | `GET /tools` | Active tools sorted lexicographically (`name`, `label`, `description`, `parameters`, `requires_confirmation`) |
 | `GET /skills` | Discovered `SKILL.md` skills and load diagnostics |
 | `POST /complete` | Stateless single-turn LLM completion (`system_prompt?`, `messages`, `tools?`, model/API overrides) backed directly by `pi_ai::complete_simple` (powers official BFCL & τ-bench adapters) |
@@ -121,16 +151,29 @@ cargo run -p pi-server --bin pi-server -- `
 | `POST /sessions` | Create a persisted JSONL session (`name?`, `system_prompt?`, `model?`, `provider?`, `api?`, `base_url?`, `confirm_tools?`, `enableWebTools?`, `thinkingLevel?`) |
 | `GET /sessions/{id}` | Inspect session state (`id`, `name`, `leaf_id`, `is_streaming`, `messages`, `pending_approvals`, `compactionStats`, `model`, `thinkingLevel`, `subagentRuns`, `subagentTotals`); auto-reopens JSONL from disk after server restart |
 | `DELETE /sessions/{id}` | Abort active run / pending approvals, remove session temp spill dir, and delete JSONL session file |
+| `GET /sessions/{id}/context` | Active token estimates, compaction counters and last recorded step budget, note sources and checksum |
 | `GET /sessions/{id}/tree` | Return the full append-only conversation tree (`session_id`, `leaf_id`, `tree`) |
 | `POST /sessions/{id}/branch` | Branch active leaf to `{ "entry_id": "..." }` |
 | `POST /sessions/{id}/compact` | Run manual LLM compaction (`{ "custom_instructions"?: "..." }`) |
-| `POST /sessions/{id}/prompt` | Run an agent turn (`{ "message": "..." }`) and stream live SSE events (`agent_start`, `message_update`, `tool_execution_*`, `approval_required`, `turn_end` with `usage.cacheRead`/`cacheWrite`, `agent_end`) |
-| `POST /sessions/{id}/steer` | Queue a mid-run steering message (`{ "message": "..." }`) |
-| `POST /sessions/{id}/follow-up` | Queue a follow-up message (`{ "message": "..." }`) |
-| `POST /sessions/{id}/abort` | Cancel the active run and unblock any pending HITL approval gates |
-| `POST /sessions/{id}/confirm` | Resolve a pending HITL approval (`{ "tool_call_id": "...", "decision": "approve" \| "reject", "updated_args"?: {...}, "reason"?: "..." }`) |
+| `POST /sessions/{id}/prompt` | Run an agent turn (`{ "message": "...", "budget": { "maxSteps": 8 } }`, optional `budget` and `Idempotency-Key` header) and stream live SSE events (`agent_start`, `message_update`, `tool_execution_*`, `approval_required`, `turn_end` with `usage.cacheRead`/`cacheWrite`, `agent_end`) |
+| `GET /sessions/{id}/turns` | Read turn and step history, current attempt, call states and pending reconciliation IDs |
+| `GET /sessions/{id}/turns/{turn}/steps/{step}` | Inspect the frozen model input, answer, failed attempts and tool results without executing anything |
+| `POST /sessions/{id}/pause` | Request a safe pause with `{"turn":1}`. Already dispatched work settles before `run_end` |
+| `POST /sessions/{id}/resume` | Resume with `turn`, `step`, `attempt` and optional `resolutions` or `extendBudget` (new absolute limits). For `incomplete` only, include `action` set to `continue` or `regenerate`. Streams SSE |
+| `POST /sessions/{id}/steer` | Persist a message for the next new step. Accepts `message`, an optional active `turn` and an optional `Idempotency-Key` header |
+| `POST /sessions/{id}/interrupt` | Persist `message` for the running `turn` (both required). Drain admitted calls, skip remaining calls and prioritize this instruction. Supports `Idempotency-Key` |
+| `POST /sessions/{id}/follow-up` | Same contract as `/steer`, delivered after the current task settles |
+| `GET /sessions/{id}/inbox` | Inspect pending messages and their first frozen delivery positions. The session snapshot includes only pending `inbox` items and separate `outputs` for live and interrupted generations |
+| `POST /sessions/{id}/abort` | Record cancellation before signalling the active run. Include the current `turn` to reject stale requests. Unconsumed inbox messages survive cancellation. |
+| `POST /sessions/{id}/confirm` | Resolve a pending HITL approval (`{ "approval_id": "...", "tool_call_id": "...", "decision": "approve" \| "reject", "updated_args"?: {...}, "reason"?: "..." }`) |
 | `GET /audit` | Query tamper-evident governance audit entries (`?session_id=...&limit=...` -> `{ entries, count }`) |
 | `GET /audit/verify` | Verify SHA-256 hash chain integrity of `<sessions_dir>/audit_ledger.jsonl` (`{ valid, entriesChecked, headHash, firstCorruptedSeq, error }`) |
+
+The server emits `run_start` or `run_resume`, `step_start`, `step_end`, and `run_end` in addition to legacy Pi events. Check `run_end.status` for the overall result. Repeated submission keys and stale recovery cursors return HTTP 409. A tool can pass its durable call key to a downstream service by overriding `AgentTool::execute_effect`.
+
+Each approval requires the current `approval_id` and `tool_call_id` from `approval_required` or `pending_approvals`. A paused tool gets a fresh approval ID on resume. Missing approval IDs return 400. Stale or mismatched pairs return 409 without consuming the current request.
+
+Managed sessions emit `retry_wait` and `attempt_start` for bounded automatic retries of transient model failures before output. Each dispatch reuses the frozen step input and consumes model budget. After visible output, use explicit recovery. See [retry and approval semantics](docs/turn-step-recovery.md).
 
 ### Quick Smoke Walkthrough (PowerShell)
 

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, Query, Request, State};
@@ -10,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
-use pi_agent::{AgentMessage, ThinkingLevel};
+use pi_agent::ThinkingLevel;
 use pi_ai::{complete_simple, AssistantMessage, Context, Message, SimpleStreamOptions, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,9 +19,10 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::oneshot;
 
 use crate::approval::{ApprovalDecision, ServerEvent};
+use crate::checkpoint::{ResumeRequest, Start};
 use crate::config::apply_model_overrides;
 use crate::error::ServerError;
-use crate::state::AppState;
+use crate::state::{AppState, ManagedSession};
 
 /// Metadata for an active tool returned by `GET /tools`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,10 +74,17 @@ pub struct CompactRequest {
     pub custom_instructions: Option<String>,
 }
 
-/// Request body for `POST /sessions/{id}/prompt`, `/steer`, and `/follow-up`.
+/// Request body for `POST /sessions/{id}/prompt`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptRequest {
     pub message: String,
+    #[serde(default)]
+    pub budget: crate::RunBudget,
+}
+
+#[derive(Deserialize)]
+struct PauseRequest {
+    turn: u64,
 }
 
 /// Request body for `POST /complete` (stateless single-turn completion with custom tools).
@@ -112,6 +121,8 @@ pub struct AuditQuery {
 /// Request body for `POST /sessions/{id}/confirm`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfirmRequest {
+    #[serde(default)]
+    pub approval_id: String,
     pub tool_call_id: String,
     pub decision: String,
     #[serde(default)]
@@ -147,11 +158,18 @@ fn apply_cors_headers(resp: &mut Response) {
     );
 }
 
-/// Build the headless Pi HTTP/SSE Axum router with permissive CORS.
+/// Build the chat UI and Pi HTTP/SSE API.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .merge(crate::web::routes())
         .route("/health", get(get_health))
         .route("/tools", get(get_tools))
+        .route("/extensions", get(get_extensions))
+        .route("/memories", get(memories))
+        .route(
+            "/memories/{key}",
+            axum::routing::put(correct_memory).delete(forget_memory),
+        )
         .route("/skills", get(get_skills))
         .route("/audit", get(get_audit))
         .route("/audit/verify", get(verify_audit))
@@ -159,12 +177,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/tree", get(get_session_tree))
+        .route("/sessions/{id}/context", get(get_context))
         .route("/sessions/{id}/branch", post(branch_session))
         .route("/sessions/{id}/compact", post(compact_session))
         .route("/sessions/{id}/prompt", post(prompt_session))
+        .route("/sessions/{id}/turns", get(turns))
+        .route("/sessions/{id}/turns/{turn}/steps/{step}", get(step))
+        .route("/sessions/{id}/resume", post(resume_session))
+        .route("/sessions/{id}/inbox", get(inbox))
         .route("/sessions/{id}/steer", post(steer_session))
+        .route("/sessions/{id}/interrupt", post(interrupt_session))
         .route("/sessions/{id}/follow-up", post(follow_up_session))
         .route("/sessions/{id}/abort", post(abort_session))
+        .route("/sessions/{id}/pause", post(pause_session))
         .route("/sessions/{id}/confirm", post(confirm_tool_call))
         .with_state(state)
         .layer(middleware::from_fn(cors_middleware))
@@ -188,6 +213,62 @@ async fn get_health(State(state): State<AppState>) -> Json<Value> {
         "skills_count": skills_count,
         "web_tools_enabled": web_tools_enabled,
     }))
+}
+
+#[derive(Deserialize)]
+struct MemoryQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
+async fn memories(
+    State(state): State<AppState>,
+    Query(query): Query<MemoryQuery>,
+) -> Result<Json<Vec<crate::Memory>>, ServerError> {
+    Ok(Json(
+        state
+            .memory()?
+            .search(&query.q, query.limit.unwrap_or(50).min(200)),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Correction {
+    revision: u64,
+    value: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Forget {
+    revision: u64,
+}
+
+async fn correct_memory(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Json(edit): Json<Correction>,
+) -> Result<Json<Option<crate::Memory>>, ServerError> {
+    Ok(Json(state.memory()?.edit(
+        &key,
+        edit.revision,
+        Some(edit.value),
+    )?))
+}
+
+async fn forget_memory(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    Json(edit): Json<Forget>,
+) -> Result<Json<Value>, ServerError> {
+    state.memory()?.edit(&key, edit.revision, None)?;
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn get_extensions(State(state): State<AppState>) -> Json<Vec<crate::ExtensionInfo>> {
+    Json(state.extensions().to_vec())
 }
 
 async fn get_tools(State(state): State<AppState>) -> Json<Vec<ToolInfo>> {
@@ -215,10 +296,7 @@ async fn get_skills(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
-async fn get_audit(
-    State(state): State<AppState>,
-    Query(query): Query<AuditQuery>,
-) -> Json<Value> {
+async fn get_audit(State(state): State<AppState>, Query(query): Query<AuditQuery>) -> Json<Value> {
     let entries = state
         .audit_ledger()
         .list(query.session_id.as_deref(), query.limit);
@@ -267,9 +345,9 @@ async fn complete_turn(
 
 async fn list_sessions(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
     let summaries = state.list_sessions()?;
-    Ok(Json(serde_json::to_value(summaries).map_err(|e| {
-        ServerError::Internal(e.to_string())
-    })?))
+    Ok(Json(
+        serde_json::to_value(summaries).map_err(|e| ServerError::Internal(e.to_string()))?,
+    ))
 }
 
 async fn create_session(
@@ -303,7 +381,8 @@ async fn get_session(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ServerError> {
     let managed = state.get_or_open_session(&id).await?;
-    let agent_state = managed.session.state();
+    let mut agent_state = managed.session.state();
+    let inbox = managed.journal.pending_inbox(&mut agent_state.messages);
     let compaction_stats = managed.session.compaction_stats();
     let subagent_runs = managed.subagent_runs();
     let subagent_totals = managed.subagent_totals();
@@ -315,6 +394,10 @@ async fn get_session(
         "thinkingLevel": agent_state.thinking_level,
         "messages": agent_state.messages,
         "pending_approvals": managed.approval_gate.list_pending(),
+        "run":managed.journal.cursor(),
+        "inbox": inbox,
+        "outputs": managed.journal.outputs(&agent_state.messages),
+        "confirm_tools":managed.confirm_tools,
         "compactionStats": compaction_stats,
         "subagentRuns": subagent_runs,
         "subagentTotals": subagent_totals,
@@ -337,6 +420,24 @@ async fn delete_session(
     Ok(Json(json!({ "ok": true, "id": id })))
 }
 
+async fn get_context(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let managed = state.get_or_open_session(&id).await?;
+    let current = managed.session.state();
+    let budget = crate::ContextBudget::new(
+        &current.model,
+        managed.session.compaction_settings(),
+        &current.messages,
+    );
+    Ok(Json(json!({
+        "budget": budget,
+        "compactionStats": managed.session.compaction_stats(),
+        "lastStep": managed.journal.last_context(),
+    })))
+}
+
 async fn get_session_tree(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -355,6 +456,8 @@ async fn branch_session(
     Json(req): Json<BranchRequest>,
 ) -> Result<Json<Value>, ServerError> {
     let managed = state.get_or_open_session(&id).await?;
+    let _lease = managed.reserve()?;
+    managed.journal.ready()?;
     if managed.session.is_streaming() {
         return Err(ServerError::Conflict(
             "Cannot branch while session is streaming".to_string(),
@@ -374,6 +477,8 @@ async fn compact_session(
     payload: Option<Json<CompactRequest>>,
 ) -> Result<Json<Value>, ServerError> {
     let managed = state.get_or_open_session(&id).await?;
+    let _lease = managed.reserve()?;
+    managed.journal.ready()?;
     if managed.session.is_streaming() {
         return Err(ServerError::Conflict(
             "Cannot compact while session is streaming".to_string(),
@@ -403,39 +508,139 @@ async fn compact_session(
     }
 }
 
+async fn turns(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    Ok(Json(state.get_or_open_session(&id).await?.journal.turns()))
+}
+
+async fn step(
+    State(state): State<AppState>,
+    Path((id, turn, step)): Path<(String, usize, usize)>,
+) -> Result<Json<Value>, ServerError> {
+    Ok(Json(
+        state
+            .get_or_open_session(&id)
+            .await?
+            .journal
+            .snapshot(turn, step)?,
+    ))
+}
+
+async fn resume_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ResumeRequest>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
+    let managed = state.get_or_open_session(&id).await?;
+    let lease = managed.reserve()?;
+    let action = managed
+        .journal
+        .resume(req, &managed.session.state().tools)?;
+    stream_run(managed, lease, action)
+}
+
 async fn prompt_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<PromptRequest>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
     let managed = state.get_or_open_session(&id).await?;
-    if managed.session.is_streaming() {
-        return Err(ServerError::Conflict(
-            "Session is already streaming; use /steer, /follow-up, or /abort".to_string(),
-        ));
-    }
+    let lease = managed.reserve()?;
+    let key = idempotency_key(&headers)?;
+    let action = managed.journal.begin(
+        req.message,
+        req.budget,
+        managed.session.leaf_id(),
+        key,
+        &managed.runtime,
+        managed.memory.as_ref(),
+    )?;
+    stream_run(managed, lease, action)
+}
 
-    // Subscribe BEFORE spawning prompt so zero events can be missed.
+async fn execute_run(managed: &ManagedSession, action: Start) -> Result<(), ServerError> {
+    let session = &managed.session;
+    match action {
+        Start::Prompt(text) => session.prompt(text).await?,
+        Start::RetryPrompt(leaf, text) => {
+            if let Some(id) = leaf {
+                session.branch(&id)?
+            } else {
+                session
+                    .session_manager()
+                    .lock()
+                    .expect("session lock")
+                    .reset_leaf();
+                session.agent().replace_messages(
+                    session
+                        .messages()
+                        .into_iter()
+                        .filter(|m| m.role() == "system")
+                        .collect(),
+                );
+            }
+            session.prompt(text).await?;
+        }
+        Start::Resume(leaf, messages, recovery) => {
+            managed.journal.emit(&managed.runtime, "step_start");
+            session.resume_step(&leaf, messages, *recovery).await?;
+        }
+    }
+    session
+        .session_manager()
+        .lock()
+        .expect("session lock")
+        .checkpoint()?;
+    Ok(())
+}
+
+fn stream_run(
+    managed: Arc<ManagedSession>,
+    lease: tokio::sync::OwnedMutexGuard<()>,
+    action: Start,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ServerError> {
     let rx = managed.event_tx.subscribe();
     let (done_tx, done_rx) = oneshot::channel::<Result<(), String>>();
-
-    let session_for_task = managed.session.clone();
-    let tx_for_err = managed.event_tx.clone();
-    let message = req.message;
     tokio::spawn(async move {
-        let res = session_for_task.prompt(message).await;
-        match res {
-            Ok(()) => {
-                let _ = done_tx.send(Ok(()));
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                let _ = tx_for_err.send(ServerEvent::Error {
-                    message: msg.clone(),
-                });
-                let _ = done_tx.send(Err(msg));
-            }
+        let tx = &managed.runtime;
+        managed.journal.emit(
+            tx,
+            if matches!(action, Start::Prompt(_)) {
+                "run_start"
+            } else {
+                "run_resume"
+            },
+        );
+        let res = execute_run(&managed, action).await;
+        let end = managed.last_end.lock().expect("end event lock").take();
+        let stop = managed
+            .session
+            .messages()
+            .last()
+            .and_then(|m| m.as_assistant())
+            .map(|a| a.stop_reason);
+        let failed = res.is_err() || end.is_none();
+        let res = managed
+            .journal
+            .finish(
+                failed,
+                stop == Some(pi_ai::StopReason::Aborted),
+                managed.memory.as_ref(),
+            )
+            .and(res);
+        managed.journal.emit(tx, "run_end");
+        if let Err(err) = &res {
+            tx.send(ServerEvent::Error {
+                message: err.to_string(),
+            });
+        } else if let Some(event) = end {
+            tx.send(ServerEvent::Agent(Box::new(event)));
         }
+        drop(lease);
+        let _ = done_tx.send(res.map_err(|e| e.to_string()));
     });
 
     struct SseState {
@@ -482,9 +687,8 @@ async fn prompt_session(
                             st.finished = true;
                             if let Some(msg) = st.prompt_err.take() {
                                 let payload = json!({ "type": "error", "message": msg });
-                                let sse_ev = Event::default()
-                                    .event("error")
-                                    .data(payload.to_string());
+                                let sse_ev =
+                                    Event::default().event("error").data(payload.to_string());
                                 return Some((Ok(sse_ev), st));
                             }
                             return None;
@@ -521,35 +725,112 @@ async fn prompt_session(
     ))
 }
 
+fn idempotency_key(headers: &axum::http::HeaderMap) -> Result<Option<String>, ServerError> {
+    headers
+        .get("idempotency-key")
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128)
+                .map(str::to_owned)
+                .ok_or_else(|| ServerError::BadRequest("Invalid Idempotency-Key".into()))
+        })
+        .transpose()
+}
+
+#[derive(Deserialize)]
+struct InboxRequest {
+    message: String,
+    turn: Option<u64>,
+}
+
+async fn inbox(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    Ok(Json(state.get_or_open_session(&id).await?.journal.inbox()))
+}
+
+async fn interrupt_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<InboxRequest>,
+) -> Result<Json<Value>, ServerError> {
+    let managed = state.get_or_open_session(&id).await?;
+    Ok(Json(managed.journal.enqueue(
+        pi_agent::InboxKind::Interrupt,
+        req.message,
+        idempotency_key(&headers)?,
+        req.turn,
+    )?))
+}
+
 async fn steer_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(req): Json<PromptRequest>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<InboxRequest>,
 ) -> Result<Json<Value>, ServerError> {
     let managed = state.get_or_open_session(&id).await?;
-    managed.session.steer(AgentMessage::user_text(req.message));
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(managed.journal.enqueue(
+        pi_agent::InboxKind::Steer,
+        req.message,
+        idempotency_key(&headers)?,
+        req.turn,
+    )?))
 }
 
 async fn follow_up_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(req): Json<PromptRequest>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<InboxRequest>,
 ) -> Result<Json<Value>, ServerError> {
     let managed = state.get_or_open_session(&id).await?;
-    managed
-        .session
-        .follow_up(AgentMessage::user_text(req.message));
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(managed.journal.enqueue(
+        pi_agent::InboxKind::FollowUp,
+        req.message,
+        idempotency_key(&headers)?,
+        req.turn,
+    )?))
+}
+
+async fn pause_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PauseRequest>,
+) -> Result<Json<Value>, ServerError> {
+    let managed = state.get_or_open_session(&id).await?;
+    let (cursor, accepted) = managed.journal.pause(req.turn)?;
+    if accepted {
+        // Publish the snapshot that was admitted, even if the run has since ended.
+        let mut event = cursor.clone();
+        event["type"] = json!("pause_requested");
+        managed
+            .runtime
+            .send(ServerEvent::Lifecycle("pause_requested", event));
+    }
+    Ok(Json(cursor))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AbortRequest {
+    turn: Option<u64>,
 }
 
 async fn abort_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    body: Option<Json<AbortRequest>>,
 ) -> Result<Json<Value>, ServerError> {
     let managed = state.get_or_open_session(&id).await?;
-    managed.approval_gate.cancel_all();
-    managed.session.abort();
+    // The run signal also withdraws its own approval waiters.
+    managed
+        .journal
+        .abort(body.and_then(|r| r.turn), || managed.session.abort())?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -575,16 +856,25 @@ async fn confirm_tool_call(
         }
     };
 
-    if !managed.approval_gate.resolve(&req.tool_call_id, decision) {
-        return Err(ServerError::NotFound(format!(
-            "No pending approval found for tool_call_id '{}'",
-            req.tool_call_id
-        )));
+    if req.approval_id.trim().is_empty() {
+        return Err(ServerError::BadRequest(
+            "Missing approval_id. Use the current approval_required event or pending_approvals."
+                .into(),
+        ));
+    }
+    if !managed
+        .approval_gate
+        .resolve(&req.tool_call_id, &req.approval_id, decision)
+    {
+        return Err(ServerError::Conflict(
+            "Approval is stale, mismatched or already resolved".into(),
+        ));
     }
 
     Ok(Json(json!({
         "ok": true,
         "tool_call_id": req.tool_call_id,
+        "approval_id":req.approval_id,
         "decision": req.decision,
     })))
 }

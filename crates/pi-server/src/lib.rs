@@ -2,10 +2,18 @@
 
 pub mod approval;
 pub mod audit;
+mod checkpoint;
+pub use checkpoint::{PreStep, RequestError, ResumeRequest, RunBudget, RunUsage};
 pub mod config;
+pub mod context;
+pub use context::{workspace_memory, ContextBudget, ContextNote, StepContext};
 pub mod error;
+pub mod extensions;
+pub mod memory;
+pub use memory::{Memory, MemoryStore};
 pub mod router;
 pub mod state;
+mod web;
 
 pub use approval::{
     wrap_tools_with_approval, ApprovalDecision, ApprovalGate, ApprovalGatedTool,
@@ -18,6 +26,7 @@ pub use config::{
     ServerConfig, ToolsMode,
 };
 pub use error::ServerError;
+pub use extensions::{Decision, Extension, ExtensionInfo, Invocation, SessionHooks, SessionInfo};
 pub use router::{
     build_router, AuditQuery, BranchRequest, CompactRequest, CompleteRequest, ConfirmRequest,
     CreateSessionRequest, PromptRequest, ToolInfo,

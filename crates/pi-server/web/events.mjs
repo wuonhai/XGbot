@@ -1,0 +1,245 @@
+// POST SSE. Each chunk may split a UTF-8 character or a CRLF pair.
+export async function readEvents(body, receive) {
+  let buffer = '', event = '', lines = []
+  for await (const chunk of body.pipeThrough(new TextDecoderStream())) {
+    buffer += chunk
+    let offset = 0
+    for (let end; (end = buffer.indexOf('\n', offset)) >= 0; offset = end + 1) {
+      const line = buffer.slice(offset, end).replace(/\r$/, '')
+      if (!line) {
+        if (lines.length) receive(event, JSON.parse(lines.join('\n')))
+        event = ''
+        lines = []
+      } else if (line.startsWith('event:')) event = line.slice(6).trim()
+      else if (line.startsWith('data:')) lines.push(line.slice(5).trimStart())
+    }
+    buffer = buffer.slice(offset)
+  }
+}
+
+export function plain(content) {
+  if (typeof content === 'string') return content
+  return content?.filter(b => b.type === 'text').map(b => b.text).join('\n') || ''
+}
+
+export const userText = content => plain(content).replace(/\n\n<system-reminder>[\s\S]*?<\/system-reminder>\s*$/, '')
+export const active = state => ['preparing', 'running', 'approval'].includes(state)
+export const canResume = run => ['failed', 'interrupted', 'aborted', 'incomplete', 'paused'].includes(run?.status)
+  && !run.needsReview?.length
+
+// A message_update is a full snapshot. Reuse a block by index while it streams,
+// and its tool by ID through execution, approval and the persisted toolResult.
+export class Conversation {
+  rows = []
+  batch = 0
+  hasUser = false
+  blocks = []
+  calls = new Map()
+  inbox = []
+  loopGuard = null
+  delivered = new Set()
+  outputs = []
+  run = null
+  error = ''
+  ended = false
+
+  queued(receipt, message) {
+    if (receipt.consumed || this.delivered.has(receipt.id) || this.inbox.some(i => i.id === receipt.id)) return
+    this.inbox = [...this.inbox, { ...receipt, message }]
+  }
+
+  add(kind, fields) {
+    const row = { kind, ...fields }
+    if (kind === 'user') this.hasUser = true
+    this.rows.push(row)
+    return row
+  }
+
+  call(id, name, args) {
+    if (!this.calls.has(id)) {
+      this.calls.set(id, this.add('tool', { id, name, batch: this.batch, state: 'preparing' }))
+    }
+    const row = this.calls.get(id)
+    if (name) row.name = name
+    if (args) row.args = args
+    return row
+  }
+
+  result(data, result) {
+    const row = this.call(data.toolCallId, data.toolName)
+    row.state = ['output_limit', 'interrupt', 'abort'].includes(result?.details?.skipped) ? 'skipped' : data.isError ? 'failed' : 'done'
+    row.output = plain(result?.content)
+    row.details = result?.details ?? row.details
+    // The persisted toolResult can follow tool_execution_end without structuredContent.
+    row.structured = result?.structuredContent ?? row.structured
+    row.duration = data.durationMs ?? row.duration
+    row.pending = false
+  }
+
+  message(message, final) {
+    if (message.role === 'user' && final) {
+      const text = userText(message.content)
+      if (!this.optimistic && !/^<system-reminder>[\s\S]*<\/system-reminder>$/.test(text)) {
+        this.add('user', { text, time: message.timestamp })
+      }
+      this.optimistic = false
+    }
+    if (message.role === 'toolResult' && final) this.result(message, message)
+    if (message.role !== 'assistant') return
+    const blocks = message.content
+    // Recovery re-emits the saved assistant message and its tool results. The
+    // timestamp and call IDs belong to this step, never to a later model call.
+    if (this.replaying) {
+      const saved = this.lastAnswer === message.timestamp &&
+        (this.run?.stepStatus === 'completed' || blocks.some(b => b.type === 'toolCall' && this.calls.has(b.id)))
+      if (final || !saved) this.replaying = false
+      if (saved) return
+      this.calls.clear()
+    }
+    this.answerStart ??= this.rows.length
+    for (const [i, block] of blocks.entries()) {
+      if (block.type === 'toolCall' && block.id) {
+        this.call(block.id, block.name, block.arguments)
+      } else if (block.type === 'thinking' || block.type === 'text') {
+        const row = this.blocks[i] ??= this.add(block.type, { time: message.timestamp })
+        row.text = block.redacted ? '' : block[block.type]
+        row.live = !final && i === blocks.length - 1
+      }
+    }
+    if (final) {
+      this.batch++
+      this.lastAnswer = message.timestamp
+      // A continuation re-emits the truncated answer. A regeneration replaces it.
+      this.failedAt = ['error', 'aborted', 'length'].includes(message.stopReason) ? this.answerStart : undefined
+      this.answerStart = undefined
+      this.blocks = []
+      if (message.stopReason === 'error') this.error = message.errorMessage || '模型请求失败'
+    }
+  }
+
+  finish(run) {
+    this.loopGuard = null
+    this.run = run
+    this.ended = true
+    if (run?.status === 'paused') this.error = ''
+    for (const row of this.rows) {
+      row.live = false
+      if (active(row.state)) row.state = run?.needsReview?.includes(row.id) ? 'review'
+        : run?.status === 'paused' ? 'paused' : 'interrupted'
+    }
+  }
+
+  event(type, data) {
+    switch (type) {
+      case 'run_start':
+      case 'run_resume':
+      case 'step_start':
+        this.run = data
+        this.ended = false
+        this.error = ''
+        this.blocks = []
+        if (type === 'run_resume') {
+          this.outputs = this.outputs.filter(o => o.status !== 'recorded')
+          if (this.failedAt != null) this.rows.length = this.failedAt
+          this.replaying = data.step > 0 && this.failedAt == null
+          this.optimistic = data.step === 0 && this.rows.at(-1)?.kind === 'user'
+        }
+        if (type === 'run_start') this.replaying = false
+        if (type !== 'step_start' || data.inboxId != null) this.loopGuard = null
+        if (type === 'step_start') {
+          this.batch++
+          if (data.inboxId != null) {
+            this.delivered.add(data.inboxId)
+            this.inbox = this.inbox.filter(item => item.id !== data.inboxId)
+          }
+        }
+        if (!this.replaying) this.calls.clear()
+        this.failedAt = undefined
+        this.answerStart = undefined
+        break
+      case 'step_end':
+        if (!this.ended && data.turn === this.run?.turn && data.step === this.run.step && data.attempt === this.run.attempt) {
+          this.loopGuard = data.loopGuard
+        }
+        break
+      case 'retry_wait':
+        this.run = data
+        break
+      case 'attempt_start':
+        // An automatic retry starts before any content was exposed. Discard
+        // empty placeholders left by the provider's first start event.
+        if (this.answerStart != null) this.rows.length = this.answerStart
+        this.answerStart = undefined
+        this.blocks = []
+        this.calls.clear()
+        this.replaying = false
+        this.run = data
+        break
+      case 'budget_update':
+      case 'pause_requested':
+        if (!this.ended && data.turn === this.run?.turn && data.step === this.run.step && data.attempt === this.run.attempt) {
+          if (type === 'pause_requested') this.run = data
+          else {
+            this.run.usage = data.usage
+            if (data.childUsage) this.run.childUsage = data.childUsage
+          }
+        }
+        break
+      case 'message_start':
+      case 'message_update':
+      case 'message_end':
+        this.message(data.message, type === 'message_end')
+        break
+      case 'tool_execution_start':
+      case 'tool_execution_update': {
+        const row = this.call(data.toolCallId, data.toolName, data.args)
+        if (row.state !== 'approval') row.state = 'running'
+        if (data.partialResult) {
+          row.output = plain(data.partialResult.content)
+          row.details = data.partialResult.details
+        }
+        break
+      }
+      case 'approval_required': {
+        const row = this.call(data.tool_call_id, data.tool_name, data.args)
+        row.approvalId = data.approval_id
+        row.state = 'approval'
+        row.pending = false
+        break
+      }
+      case 'approval_resolved': {
+        const row = this.calls.get(data.tool_call_id)
+        if (row?.state === 'approval' && row.approvalId === data.approval_id) {
+          row.approvalId = undefined
+          row.state = data.decision === 'paused' ? 'paused' : ['cancelled', 'interrupted'].includes(data.decision) ? 'interrupted' : 'running'
+        }
+        break
+      }
+      case 'tool_execution_end': this.result(data, data.result); break
+      case 'run_end': this.finish(data); break
+      case 'error': this.error = data.message; break
+    }
+  }
+
+  static restore(session) {
+    const chat = new Conversation()
+    chat.run = session.run
+    chat.inbox = session.inbox || []
+    chat.outputs = (session.outputs || []).filter(o => o.status !== 'streaming')
+    for (const m of session.messages) {
+      if (m.role === 'assistant' || m.role === 'user') chat.calls.clear()
+      // A failed stream has a separate text-only attempt. Keep its error
+      // metadata without displaying the same fragment as a completed answer.
+      const failed = m.role === 'assistant' && ['error', 'aborted'].includes(m.stopReason)
+      chat.message(failed && chat.outputs.length ? { ...m, content: [] } : m, true)
+    }
+    for (const output of session.outputs || []) {
+      if (output.status !== 'streaming') continue
+      chat.blocks = output.blocks.map(text => chat.add('text', { text, live: true }))
+    }
+    for (const p of session.pending_approvals) chat.event('approval_required', p)
+    if (session.run?.status !== 'running' && !session.is_streaming) chat.finish(session.run)
+    if (chat.run?.status !== 'failed') chat.error = ''
+    return chat
+  }
+}

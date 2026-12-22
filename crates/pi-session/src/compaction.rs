@@ -311,7 +311,12 @@ pub fn estimate_agent_message_tokens(msg: &AgentMessage) -> usize {
         AgentMessage::Custom(v) => {
             let role = v.get("role").and_then(Value::as_str).unwrap_or("");
             match role {
-                "compactionSummary" | "branchSummary" => v
+                "compactionSummary" => {
+                    return estimate_framed_compaction_tokens(
+                        v.get("summary").and_then(Value::as_str).unwrap_or(""),
+                    );
+                }
+                "branchSummary" => v
                     .get("summary")
                     .and_then(Value::as_str)
                     .map(|s| s.chars().count())
@@ -344,8 +349,18 @@ pub fn estimate_agent_message_tokens(msg: &AgentMessage) -> usize {
 /// Estimate total context tokens for a slice of [`AgentMessage`]s, anchoring on the last valid assistant usage.
 pub fn estimate_session_context_tokens(messages: &[AgentMessage]) -> usize {
     let mut last_usage: Option<(usize, usize)> = None;
+    // A retained assistant's usage can still describe the much larger, pre-summary
+    // transcript. Only subsequent requests can establish a fresh usage baseline.
+    let mut compacted_at = None;
     for (idx, msg) in messages.iter().enumerate() {
+        if msg.role() == "compactionSummary" {
+            last_usage = None;
+            compacted_at = Some(msg.timestamp());
+        }
         if let AgentMessage::Llm(Message::Assistant(a)) = msg {
+            if compacted_at.is_some_and(|at| a.timestamp <= at) {
+                continue;
+            }
             if a.stop_reason != StopReason::Aborted && a.stop_reason != StopReason::Error {
                 let total = calculate_context_tokens(&a.usage) as usize;
                 if total > 0 {

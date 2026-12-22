@@ -26,6 +26,14 @@ impl CurrentTimeTool {
 
 #[async_trait]
 impl AgentTool for CurrentTimeTool {
+    fn execution_mode(&self) -> Option<pi_agent::ToolExecutionMode> {
+        Some(pi_agent::ToolExecutionMode::Parallel)
+    }
+
+    fn replay(&self) -> Option<pi_agent::ToolReplayPolicy> {
+        Some(pi_agent::ToolReplayPolicy::Safe)
+    }
+
     fn name(&self) -> &str {
         CURRENT_TIME_TOOL_NAME
     }

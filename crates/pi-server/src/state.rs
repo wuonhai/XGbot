@@ -3,25 +3,26 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use pi_agent::{AgentEvent, AgentTool, ThinkingLevel, UnsubscribeFn};
+use pi_agent::{AgentEvent, ThinkingLevel, UnsubscribeFn};
 use pi_ai::{
     deepseek_anthropic_model, get_model, known_api, known_provider, Model, SimpleStreamOptions,
-    ThinkingLevel as PiThinkingLevel, UserContentBlock,
+    ThinkingLevel as PiThinkingLevel,
 };
 use pi_session::{
-    append_subagent_delegation_guidance, filter_parent_skills, format_static_date_context,
-    load_skills, AgentSession, AgentSessionConfig, LoadSkillsOptions, LoadSkillsResult,
-    SessionManager, SessionSummary, SubagentRunReport, SubagentTool, SubagentToolConfig,
-    DEFAULT_SUBAGENT_MAX_DEPTH,
+    append_subagent_delegation_guidance, filter_parent_skills, load_skills, AgentSession,
+    AgentSessionConfig, LoadSkillsOptions, LoadSkillsResult, SessionManager, SessionSummary,
+    SubagentRunReport, SubagentTool, SubagentToolConfig, DEFAULT_SUBAGENT_MAX_DEPTH,
 };
-use pi_tools::{current_date_utc, SpillPolicy};
+use pi_tools::SpillPolicy;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, RwLock};
 
-use crate::approval::{wrap_tools_with_approval, ApprovalGate, ServerEvent};
+use crate::approval::{governed_tool, ApprovalGate, ServerEvent};
 use crate::audit::AuditLedger;
+use crate::checkpoint::{log_path, Journal, Recorder, Settings};
 use crate::config::{apply_model_overrides, ServerConfig, ToolsMode};
 use crate::error::ServerError;
+use crate::extensions::{Extension, ExtensionInfo, ExtensionRuntime, Registry, SessionInfo};
 use crate::router::CreateSessionRequest;
 
 const SESSION_EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -63,6 +64,11 @@ impl SubagentTotals {
 
 /// Runtime handle for an active or reopened session.
 pub struct ManagedSession {
+    pub(crate) memory: Option<crate::MemoryStore>,
+    pub(crate) journal: Journal,
+    pub(crate) runtime: ExtensionRuntime,
+    pub(crate) operation: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) last_end: Arc<Mutex<Option<AgentEvent>>>,
     pub session: AgentSession,
     pub approval_gate: ApprovalGate,
     pub event_tx: broadcast::Sender<ServerEvent>,
@@ -73,6 +79,13 @@ pub struct ManagedSession {
 }
 
 impl ManagedSession {
+    pub(crate) fn reserve(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, ServerError> {
+        self.operation
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ServerError::Conflict("Session is busy".into()))
+    }
+
     pub fn name(&self) -> Option<String> {
         self.session
             .session_manager()
@@ -98,7 +111,9 @@ impl ManagedSession {
 /// Shared application state for the Axum router.
 #[derive(Clone)]
 pub struct AppState {
+    memory: Option<crate::MemoryStore>,
     config: Arc<ServerConfig>,
+    extensions: Arc<Registry>,
     skills_result: Arc<LoadSkillsResult>,
     sessions: Arc<RwLock<HashMap<String, Arc<ManagedSession>>>>,
     audit_ledger: AuditLedger,
@@ -106,6 +121,41 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
+        Self::from_parts(config, Registry::default())
+    }
+
+    /// Install trusted extensions before discovering skills or serving sessions.
+    pub fn with_extensions(
+        mut config: ServerConfig,
+        extensions: impl IntoIterator<Item = Extension>,
+    ) -> Result<Self, ServerError> {
+        let registry = Registry::install(&mut config, extensions)?;
+        Ok(Self::from_parts(config, registry))
+    }
+
+    /// Opt into a single workspace memory shared by sessions of this host.
+    pub fn with_memory(
+        config: ServerConfig,
+        extensions: impl IntoIterator<Item = Extension>,
+    ) -> Result<Self, ServerError> {
+        let memory = crate::MemoryStore::open(&config)?;
+        let mut state =
+            Self::with_extensions(config, extensions.into_iter().chain([memory.extension()]))?;
+        state.memory = Some(memory);
+        Ok(state)
+    }
+
+    pub fn memory(&self) -> Result<&crate::MemoryStore, ServerError> {
+        self.memory
+            .as_ref()
+            .ok_or_else(|| ServerError::NotFound("Learned memory disabled".into()))
+    }
+
+    pub fn extensions(&self) -> &[ExtensionInfo] {
+        &self.extensions.manifest
+    }
+
+    fn from_parts(config: ServerConfig, extensions: Registry) -> Self {
         let skills_result = load_skills(&LoadSkillsOptions {
             cwd: config.cwd.clone(),
             agent_dir: None,
@@ -114,7 +164,9 @@ impl AppState {
         });
         let audit_ledger = AuditLedger::new(config.sessions_dir.join("audit_ledger.jsonl"));
         Self {
+            memory: None,
             config: Arc::new(config),
+            extensions: Arc::new(extensions),
             skills_result: Arc::new(skills_result),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             audit_ledger,
@@ -133,18 +185,87 @@ impl AppState {
         &self.audit_ledger
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_managed_session(
         &self,
         sm: SessionManager,
-        model: Model,
-        system_prompt: String,
-        confirm_tools: Vec<String>,
-        enable_web_tools: Option<bool>,
-        thinking_level: Option<ThinkingLevel>,
+        journal: Journal,
+        mut model: Model,
+        mut system_prompt: String,
+        mut confirm_tools: Vec<String>,
+        mut enable_web_tools: Option<bool>,
+        mut thinking_level: Option<ThinkingLevel>,
     ) -> Result<Arc<ManagedSession>, ServerError> {
         let session_id = sm.session_id().to_string();
+        let saved = journal.settings();
+        if let Some(cfg) = &saved {
+            if cfg.extensions != self.extensions() {
+                return Err(ServerError::Conflict(
+                    "Session extension mismatch. Restore the original extensions, versions and registration order.".into(),
+                ));
+            }
+            if cfg.session_id != session_id || sm.cwd() != self.config.cwd.to_string_lossy() {
+                return Err(ServerError::Conflict(
+                    "Checkpoint session or working directory mismatch".into(),
+                ));
+            }
+            let headers = (cfg.model.provider == self.config.default_model.provider
+                && cfg.model.base_url == self.config.default_model.base_url)
+                .then(|| self.config.default_model.headers.clone())
+                .flatten();
+            model = cfg.model.clone();
+            model.headers = headers;
+            system_prompt = cfg.system_prompt.clone();
+            confirm_tools = cfg.confirm_tools.clone();
+            enable_web_tools = Some(cfg.web);
+            thinking_level = Some(cfg.thinking);
+        }
+        // A session can require more approvals, never drop a host requirement.
+        confirm_tools.extend(self.config.confirm_tools.iter().cloned());
+        confirm_tools.sort();
+        confirm_tools.dedup();
         let (event_tx, _) = broadcast::channel(SESSION_EVENT_CHANNEL_CAPACITY);
-        let approval_gate = ApprovalGate::with_audit(event_tx.clone(), self.audit_ledger.clone());
+        let all_skills = self.skills_result.skills.clone();
+        let parent_skills = filter_parent_skills(&all_skills, &self.config.subagent_registry);
+        let runtime = self.extensions.open(
+            SessionInfo {
+                id: &session_id,
+                cwd: &self.config.cwd,
+                reopening: saved.is_some() || !sm.header().requires_run_log,
+            },
+            event_tx.clone(),
+            self.audit_ledger.clone(),
+            &parent_skills,
+        )?;
+        let approval_gate = ApprovalGate::with_runtime(runtime.clone(), self.audit_ledger.clone());
+
+        let effective_thinking = self.config.resolve_thinking_level(&model, thinking_level);
+        let mut compaction = saved
+            .as_ref()
+            .and_then(|cfg| cfg.compaction)
+            .unwrap_or(self.config.compaction);
+        if saved.is_none() {
+            if !self.config.subagent_registry.names().is_empty()
+                && self.config.tools_mode != ToolsMode::None
+            {
+                system_prompt = append_subagent_delegation_guidance(
+                    &system_prompt,
+                    &self.config.subagent_registry,
+                );
+            }
+            runtime.configure(&mut system_prompt, &mut compaction)?;
+            sm.checkpoint()?;
+            journal.initialize(Settings {
+                session_id: session_id.clone(),
+                model: model.clone(),
+                thinking: effective_thinking,
+                system_prompt: system_prompt.clone(),
+                confirm_tools: confirm_tools.clone(),
+                web: self.config.web_tools_active(enable_web_tools),
+                extensions: self.extensions().to_vec(),
+                compaction: Some(compaction),
+            })?;
+        }
 
         // Session-scoped L1 disk spill directory strictly inside OS temp dir (never in user cwd).
         let spill_dir = std::env::temp_dir()
@@ -152,21 +273,18 @@ impl AppState {
             .join(&session_id);
         let spill_hook = SpillPolicy::new(spill_dir.clone()).into_after_tool_call_hook();
 
-        let effective_thinking = self.config.resolve_thinking_level(&model, thinking_level);
-
         let mut simple_options = SimpleStreamOptions::default();
         simple_options.base.cache_retention = self.config.cache_retention;
         simple_options.reasoning = PiThinkingLevel::try_from(effective_thinking).ok();
 
         let api_key = self.config.resolve_api_key(&model.provider);
-        let all_skills = self.skills_result.skills.clone();
-        let parent_skills = filter_parent_skills(&all_skills, &self.config.subagent_registry);
         let subagent_reports = Arc::new(Mutex::new(Vec::<SubagentRunReport>::new()));
 
-        let child_base_tools = self
-            .config
-            .build_child_base_tools_with_web(enable_web_tools);
-        let mut parent_tools: Vec<Arc<dyn AgentTool>> = child_base_tools.clone();
+        let mut tool_config = (*self.config).clone();
+        let nested = |tool| governed_tool(tool, &session_id, &approval_gate, &confirm_tools, None);
+        tool_config.discoverable_tools.map_tools(nested);
+        let mut parent_tools = tool_config.build_child_base_tools_with_web(enable_web_tools);
+        let child_base_tools = parent_tools.iter().cloned().map(nested).collect();
         if !self.config.subagent_registry.names().is_empty() {
             let subagent_tool = SubagentTool::new(SubagentToolConfig {
                 cwd: self.config.cwd.to_string_lossy().into_owned(),
@@ -175,9 +293,9 @@ impl AppState {
                 registry: self.config.subagent_registry.clone(),
                 base_tools: child_base_tools,
                 skill_pool: all_skills,
-                compaction: self.config.compaction,
+                compaction,
                 after_tool_call: Some(spill_hook.clone()),
-                stream_fn: None,
+                stream_fn: Some(crate::approval::child_stream(runtime.clone())),
                 api_key: api_key.clone(),
                 simple_options: Some(simple_options.clone()),
                 model_resolver: self.config.subagent_model_resolver.clone(),
@@ -189,75 +307,65 @@ impl AppState {
             parent_tools.sort_by(|a, b| a.name().cmp(b.name()));
         }
 
-        let tools =
-            wrap_tools_with_approval(parent_tools, &session_id, &confirm_tools, &approval_gate);
+        let tools = parent_tools
+            .into_iter()
+            .map(|t| {
+                governed_tool(
+                    t,
+                    &session_id,
+                    &approval_gate,
+                    &confirm_tools,
+                    Some(journal.clone()),
+                )
+            })
+            .collect();
 
-        let mut effective_system_prompt = if !self.config.subagent_registry.names().is_empty()
-            && self.config.tools_mode != ToolsMode::None
-        {
-            append_subagent_delegation_guidance(&system_prompt, &self.config.subagent_registry)
-        } else {
-            system_prompt
-        };
-        if !effective_system_prompt.contains("Current date:") {
-            let date_note = format_static_date_context(&current_date_utc());
-            if effective_system_prompt.trim().is_empty() {
-                effective_system_prompt = date_note;
-            } else {
-                effective_system_prompt.push_str("\n\n");
-                effective_system_prompt.push_str(&date_note);
-            }
-        }
-
-        let session = AgentSession::new(AgentSessionConfig {
+        let session = AgentSession::new_with_external_loop_guard(AgentSessionConfig {
             model,
-            system_prompt: effective_system_prompt,
+            system_prompt,
             thinking_level: effective_thinking,
             tools,
             session_manager: sm,
-            compaction: self.config.compaction,
+            compaction,
             skills: parent_skills,
-            stream_fn: None,
+            stream_fn: Some(journal.model_stream()),
             api_key,
             simple_options: Some(simple_options),
             after_tool_call: Some(spill_hook),
         })?;
 
-        let tx_for_sub = event_tx.clone();
-        let ledger_for_sub = self.audit_ledger.clone();
-        let sid_for_sub = session_id.clone();
+        session.agent().set_step_recorder(Arc::new(Recorder {
+            journal: journal.clone(),
+            manager: session.session_manager(),
+            compaction,
+            tx: runtime.clone(),
+        }));
+        let last_end = Arc::new(Mutex::new(None));
+        let end_for_sub = last_end.clone();
+        let journal_for_sub = journal.clone();
+        let tx_for_sub = runtime.clone();
         let event_sub = session.subscribe_sync(move |event, _signal| {
-            if let AgentEvent::ToolExecutionEnd {
-                tool_name,
-                result,
-                is_error: true,
-                ..
-            } = &event
-            {
-                let text = result
-                    .content
-                    .iter()
-                    .filter_map(|b| match b {
-                        UserContentBlock::Text(t) => Some(t.text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if text.contains("[shell_guard:") {
-                    let _ = ledger_for_sub.record(
-                        Some(sid_for_sub.clone()),
-                        "shell_guard_blocked",
-                        Some(tool_name.clone()),
-                        "blocked",
-                        Some(text),
-                        Some("shell_guard".to_string()),
-                    );
-                }
+            if let Err(e) = journal_for_sub.observe(&event) {
+                tracing::error!(error=%e,"agent event could not be checkpointed");
+                // Never publish an unsynced answer fragment.
+                return;
             }
-            let _ = tx_for_sub.send(ServerEvent::Agent(Box::new(event)));
+            if matches!(event, AgentEvent::AgentEnd { .. }) {
+                *end_for_sub.lock().expect("end event lock") = Some(event);
+                return;
+            }
+            if matches!(event, AgentEvent::TurnEnd { .. }) {
+                journal_for_sub.emit(&tx_for_sub, "step_end");
+            }
+            tx_for_sub.send(ServerEvent::Agent(Box::new(event)));
         });
 
         Ok(Arc::new(ManagedSession {
+            memory: self.memory.clone(),
+            journal,
+            runtime,
+            operation: Arc::default(),
+            last_end,
             session,
             approval_gate,
             event_tx,
@@ -273,7 +381,7 @@ impl AppState {
         req: CreateSessionRequest,
     ) -> Result<Arc<ManagedSession>, ServerError> {
         let cwd_str = self.config.cwd.to_string_lossy().into_owned();
-        let mut sm = SessionManager::create(cwd_str, &self.config.sessions_dir)?;
+        let mut sm = SessionManager::create_with_run_log(cwd_str, &self.config.sessions_dir, true)?;
 
         if let Some(name) = req.name.filter(|s| !s.trim().is_empty()) {
             sm.append_session_info(Some(name))?;
@@ -298,9 +406,10 @@ impl AppState {
         if model_overridden {
             sm.append_model_change(model.provider.clone(), model.id.clone())?;
         }
-        if let Some(level) = req.thinking_level {
-            sm.append_thinking_level_change(level)?;
-        }
+        sm.append_thinking_level_change(
+            self.config
+                .resolve_thinking_level(&model, req.thinking_level),
+        )?;
 
         let system_prompt = req
             .system_prompt
@@ -309,14 +418,27 @@ impl AppState {
             .confirm_tools
             .unwrap_or_else(|| self.config.confirm_tools.clone());
 
-        let managed = self.build_managed_session(
-            sm,
-            model,
-            system_prompt,
-            confirm_tools,
-            req.enable_web_tools,
-            req.thinking_level,
-        )?;
+        let path = sm.session_file().expect("new persisted session").to_owned();
+        let journal = Journal::open(&path)?;
+        let managed = self
+            .build_managed_session(
+                sm,
+                journal,
+                model,
+                system_prompt,
+                confirm_tools,
+                req.enable_web_tools,
+                req.thinking_level,
+            )
+            .inspect_err(|_| {
+                // Only a newly allocated session can be discarded on initialization failure.
+                // Reopening an existing session never removes its history.
+                if let Err(e) = SessionManager::delete_session(&path) {
+                    tracing::warn!(error=%e, "failed to clean up uninitialized session");
+                } else if let Err(e) = fs::remove_file(log_path(&path)) {
+                    tracing::warn!(error=%e, "failed to clean up uninitialized journal");
+                }
+            })?;
         let id = managed.session.session_id();
         self.sessions
             .write()
@@ -344,7 +466,18 @@ impl AppState {
             .find(|s| s.id == id)
             .ok_or_else(|| ServerError::NotFound(format!("Session '{id}' not found")))?;
 
+        let mut guard = self.sessions.write().await;
+        if let Some(existing) = guard.get(id) {
+            return Ok(existing.clone());
+        }
+        let journal = Journal::open(&summary.path)?;
         let sm = SessionManager::open(&summary.path)?;
+        if sm.header().requires_run_log && journal.settings().is_none() {
+            return Err(ServerError::Conflict(
+                "Missing execution journal. Restore the matching .runs file before continuing."
+                    .into(),
+            ));
+        }
         let ctx = sm.build_session_context();
         let model = match ctx.model {
             Some((provider, model_id)) => {
@@ -369,9 +502,11 @@ impl AppState {
             None => self.config.default_model.clone(),
         };
 
-        let saved_thinking = (ctx.thinking_level != ThinkingLevel::Off).then_some(ctx.thinking_level);
+        let saved_thinking =
+            (ctx.thinking_level != ThinkingLevel::Off).then_some(ctx.thinking_level);
         let managed = self.build_managed_session(
             sm,
+            journal,
             model,
             self.config.default_system_prompt.clone(),
             self.config.confirm_tools.clone(),
@@ -379,23 +514,38 @@ impl AppState {
             saved_thinking,
         )?;
 
-        let mut guard = self.sessions.write().await;
-        if let Some(existing) = guard.get(id).cloned() {
-            return Ok(existing);
-        }
         guard.insert(id.to_string(), Arc::clone(&managed));
         Ok(managed)
     }
 
     pub async fn delete_session(&self, id: &str) -> Result<(), ServerError> {
-        let removed = self.sessions.write().await.remove(id);
+        let mut guard = self.sessions.write().await;
+        // Preserve DELETE's cancellation contract, but wait for the terminal
+        // journal commit before unlinking either file.
+        let _lease = if let Some(m) = guard.get(id) {
+            match m.reserve() {
+                Ok(lease) => Some(lease),
+                Err(_) if m.session.is_streaming() => {
+                    m.session.abort();
+                    m.approval_gate.cancel_all();
+                    Some(m.operation.clone().lock_owned().await)
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        let removed = guard.remove(id);
         if let Some(managed) = removed {
             managed.approval_gate.cancel_all();
             managed.session.abort();
             managed.session.wait_for_idle().await;
             if let Some(path) = managed.session.session_file() {
                 if path.exists() {
-                    SessionManager::delete_session(path)?;
+                    SessionManager::delete_session(&path)?;
+                    if log_path(&path).exists() {
+                        fs::remove_file(log_path(&path)).map_err(pi_session::SessionError::Io)?;
+                    }
                 }
             }
             if managed.spill_dir.exists() {
@@ -417,7 +567,9 @@ impl AppState {
             .into_iter()
             .find(|s| s.id == id)
             .ok_or_else(|| ServerError::NotFound(format!("Session '{id}' not found")))?;
+        let _journal = Journal::open(&summary.path)?;
         SessionManager::delete_session(&summary.path)?;
+        fs::remove_file(log_path(&summary.path)).map_err(pi_session::SessionError::Io)?;
         let spill_dir = std::env::temp_dir().join("pi-server-spill").join(id);
         if spill_dir.exists() {
             let _ = fs::remove_dir_all(spill_dir);

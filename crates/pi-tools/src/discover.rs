@@ -59,6 +59,13 @@ impl DiscoverableToolRegistry {
         self
     }
 
+    /// Apply the host's policies to the actual target as well as the dispatcher.
+    pub fn map_tools(&mut self, f: impl Fn(Arc<dyn AgentTool>) -> Arc<dyn AgentTool>) {
+        for entry in self.entries.values_mut() {
+            entry.tool = f(entry.tool.clone());
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -241,6 +248,16 @@ impl AgentTool for ToolHubTool {
                 };
 
                 let prepared = entry.tool.prepare_arguments(raw_args)?;
+                let nested = pi_ai::ToolCall::new(
+                    &tool_call_id,
+                    name,
+                    prepared
+                        .as_object()
+                        .ok_or("Prepared tool arguments must be an object")?
+                        .clone(),
+                );
+                let prepared = pi_ai::validate_tool_arguments(&entry.tool.to_tool(), &nested)
+                    .map_err(|e| e.to_string())?;
                 entry
                     .tool
                     .execute(tool_call_id, prepared, signal, on_update)

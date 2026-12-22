@@ -153,6 +153,7 @@ struct ActiveRun {
 }
 
 struct AgentInnerState {
+    step_recorder: Option<Arc<dyn crate::StepRecorder>>,
     model: Model,
     thinking_level: ThinkingLevel,
     tools: Vec<Arc<dyn AgentTool>>,
@@ -237,6 +238,7 @@ impl Agent {
         });
 
         let state = AgentInnerState {
+            step_recorder: None,
             model: init.model.unwrap_or_else(default_model),
             thinking_level: init.thinking_level.unwrap_or(ThinkingLevel::Off),
             tools,
@@ -357,6 +359,10 @@ impl Agent {
 
     pub fn set_thinking_level(&self, level: ThinkingLevel) {
         self.inner.lock().expect("agent state lock").thinking_level = level;
+    }
+
+    pub fn set_step_recorder(&self, recorder: Arc<dyn crate::StepRecorder>) {
+        self.inner.lock().expect("agent state lock").step_recorder = Some(recorder);
     }
 
     pub fn set_tools(&self, tools: Vec<Arc<dyn AgentTool>>) {
@@ -671,7 +677,7 @@ impl Agent {
                 self.run_prompt_messages(messages, skip_initial_steering_poll)
                     .await
             }
-            ContinueAction::Continue => self.run_continuation().await,
+            ContinueAction::Continue => self.run_continuation(None).await,
         }
     }
 
@@ -703,9 +709,20 @@ impl Agent {
         Ok(())
     }
 
-    async fn run_continuation(&self) -> Result<(), PiAgentError> {
+    /// Resume from the already prepared messages, bypassing the initial queue
+    /// drain and compaction exactly once.
+    pub async fn resume_step(&self, recovery: crate::StepRecovery) -> Result<(), PiAgentError> {
+        self.run_continuation(Some(recovery)).await
+    }
+
+    async fn run_continuation(
+        &self,
+        recovery: Option<crate::StepRecovery>,
+    ) -> Result<(), PiAgentError> {
         let signal = self.begin_run()?;
-        let (context, config, stream_fn) = self.create_run_inputs(false, signal.clone());
+        let (context, mut config, stream_fn) =
+            self.create_run_inputs(recovery.is_some(), signal.clone());
+        config.recovery = recovery;
         let emit = self.event_sink();
 
         let res = run_agent_loop_continue(
@@ -787,12 +804,17 @@ impl Agent {
             skip_initial_steering_poll,
         ));
         let inner_steer = Arc::clone(&self.inner);
+        let steer_log = guard.step_recorder.clone();
         let get_steering_messages = Arc::new(move || {
+            let log = steer_log.clone();
             let skip_flag = Arc::clone(&skip_flag);
             let inner_steer = Arc::clone(&inner_steer);
             Box::pin(async move {
                 if skip_flag.swap(false, std::sync::atomic::Ordering::SeqCst) {
                     return Vec::new();
+                }
+                if let Some(message) = log.and_then(|r| r.claim_inbox(crate::InboxKind::Steer)) {
+                    return vec![message];
                 }
                 inner_steer
                     .lock()
@@ -803,9 +825,14 @@ impl Agent {
         });
 
         let inner_follow = Arc::clone(&self.inner);
+        let follow_log = guard.step_recorder.clone();
         let get_follow_up_messages = Arc::new(move || {
+            let log = follow_log.clone();
             let inner_follow = Arc::clone(&inner_follow);
             Box::pin(async move {
+                if let Some(message) = log.and_then(|r| r.claim_inbox(crate::InboxKind::FollowUp)) {
+                    return vec![message];
+                }
                 inner_follow
                     .lock()
                     .expect("agent state lock")
@@ -819,7 +846,9 @@ impl Agent {
             other => PiThinkingLevel::try_from(other).ok(),
         };
 
-        let mut config = AgentLoopConfig::new(guard.model.clone(), Arc::clone(&guard.convert_to_llm));
+        let mut config =
+            AgentLoopConfig::new(guard.model.clone(), Arc::clone(&guard.convert_to_llm));
+        config.step_recorder = guard.step_recorder.clone();
         config.reasoning = reasoning;
         config.session_id = guard.session_id.clone();
         config.on_payload = guard.on_payload.clone();

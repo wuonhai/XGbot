@@ -73,6 +73,9 @@ fn safe_file_timestamp(iso: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHeader {
+    /// A server-created conversation requires its matching execution journal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_run_log: bool,
     #[serde(rename = "type", default = "default_header_type")]
     pub entry_type: String,
     #[serde(default = "default_session_version")]
@@ -777,6 +780,7 @@ fn extract_message_text(message: &AgentMessage) -> String {
 /// Manages a Pi v3 append-only tree session (in-memory or JSONL file-backed).
 #[derive(Debug, Clone)]
 pub struct SessionManager {
+    persistence_error: Option<String>,
     header: SessionHeader,
     session_file: Option<PathBuf>,
     entries: Vec<SessionEntry>,
@@ -791,6 +795,7 @@ pub struct SessionManager {
 impl SessionManager {
     pub fn in_memory(cwd: impl Into<String>) -> Self {
         let header = SessionHeader {
+            requires_run_log: false,
             entry_type: "session".to_string(),
             version: CURRENT_SESSION_VERSION,
             id: Uuid::new_v4().to_string(),
@@ -800,6 +805,7 @@ impl SessionManager {
         };
         Self {
             header,
+            persistence_error: None,
             session_file: None,
             entries: Vec::new(),
             by_id: HashMap::new(),
@@ -815,6 +821,14 @@ impl SessionManager {
         cwd: impl Into<String>,
         sessions_dir: impl AsRef<Path>,
     ) -> Result<Self, SessionError> {
+        Self::create_with_run_log(cwd, sessions_dir, false)
+    }
+
+    pub fn create_with_run_log(
+        cwd: impl Into<String>,
+        sessions_dir: impl AsRef<Path>,
+        requires_run_log: bool,
+    ) -> Result<Self, SessionError> {
         let dir = sessions_dir.as_ref();
         fs::create_dir_all(dir)?;
 
@@ -824,6 +838,7 @@ impl SessionManager {
         let file_path = dir.join(file_name);
 
         let header = SessionHeader {
+            requires_run_log,
             entry_type: "session".to_string(),
             version: CURRENT_SESSION_VERSION,
             id,
@@ -844,6 +859,7 @@ impl SessionManager {
 
         let manager = Self {
             header,
+            persistence_error: None,
             session_file: Some(file_path),
             entries: Vec::new(),
             by_id: HashMap::new(),
@@ -922,6 +938,7 @@ impl SessionManager {
 
         let mut manager = Self {
             header,
+            persistence_error: None,
             session_file: Some(path_ref.to_path_buf()),
             entries,
             by_id: HashMap::new(),
@@ -1029,7 +1046,29 @@ impl SessionManager {
         }
     }
 
+    /// Persist the branch anchor before its identity is referenced by a run log.
+    pub fn checkpoint(&self) -> Result<(), SessionError> {
+        if let Some(e) = &self.persistence_error {
+            return Err(SessionError::InvalidSessionFile(e.clone()));
+        }
+        if let Some(path) = &self.session_file {
+            OpenOptions::new().write(true).open(path)?.sync_data()?;
+        }
+        Ok(())
+    }
+
     fn append_entry(&mut self, entry: SessionEntry) -> Result<String, SessionError> {
+        if let Some(e) = &self.persistence_error {
+            return Err(SessionError::InvalidSessionFile(e.clone()));
+        }
+        let result = self.try_append_entry(entry);
+        if let Err(err) = &result {
+            self.persistence_error = Some(err.to_string())
+        }
+        result
+    }
+
+    fn try_append_entry(&mut self, entry: SessionEntry) -> Result<String, SessionError> {
         let id = entry.id().to_string();
         let entry_offset = if let Some(path) = &self.session_file {
             let prev_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -1385,6 +1424,7 @@ impl SessionManager {
         let new_path = dir.join(format!("{}_{}.jsonl", safe_file_timestamp(&timestamp), new_id));
 
         let header = SessionHeader {
+            requires_run_log: false,
             entry_type: "session".to_string(),
             version: CURRENT_SESSION_VERSION,
             id: new_id,

@@ -1,4 +1,4 @@
-//! Full 1:1 port of `pi-mono/packages/agent/test/agent-loop.test.ts` (41 concrete cases).
+//! Port of `pi-mono/packages/agent/test/agent-loop.test.ts` plus XGbot recovery cases.
 
 mod common;
 
@@ -1005,7 +1005,108 @@ async fn should_prepare_tool_arguments_for_validation() {
 }
 
 #[tokio::test]
-async fn should_emit_tool_execution_end_in_completion_order_but_persist_tool_results_in_source_order() {
+async fn bounded_read_groups_keep_exclusive_boundaries_even_on_recovery() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let overlap = Arc::new(Mutex::new(Vec::new()));
+    let tools: Vec<Arc<dyn AgentTool>> = [
+        ("read", Some(ToolExecutionMode::Parallel)),
+        ("write", Some(ToolExecutionMode::Sequential)),
+        ("custom", None),
+    ]
+    .into_iter()
+    .map(|(name, mode)| {
+        let active = active.clone();
+        let overlap = overlap.clone();
+        let mut tool = FnTool::new(name, name, name, empty_obj_schema(), move |id, _, _, _| {
+            let active = active.clone();
+            let overlap = overlap.clone();
+            async move {
+                let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                overlap.lock().unwrap().push((id.clone(), count));
+                tokio::task::yield_now().await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(AgentToolResult::text(id).with_terminate(true))
+            }
+        });
+        tool.execution_mode = mode;
+        Arc::new(tool) as Arc<dyn AgentTool>
+    })
+    .collect();
+    let names = [
+        "read", "read", "read", "read", "read", "write", "read", "read", "custom", "read",
+    ];
+    let answer = common::create_assistant_message(
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                ContentBlock::ToolCall(make_tool_call(&i.to_string(), name, json!({})))
+            })
+            .collect(),
+        StopReason::ToolUse,
+    );
+    let mut recovery = pi_agent::StepRecovery {
+        answer: Some(answer.clone()),
+        ..Default::default()
+    };
+    for replay in [false, true] {
+        let mut config = AgentLoopConfig::new(common::create_model(), common::identity_converter());
+        if replay {
+            config.recovery = Some(recovery.clone());
+        }
+        let msg = answer.clone();
+        let stream = agent_loop(
+            vec![common::create_user_message("run")],
+            AgentContext {
+                messages: vec![],
+                tools: tools.clone(),
+            },
+            config,
+            None,
+            Some(stream_fn_sync(move |_, _, _| {
+                assert!(!replay, "must reuse saved answer");
+                let s = create_assistant_message_event_stream();
+                s.push(AssistantMessageEvent::Done {
+                    reason: StopReason::ToolUse,
+                    message: msg.clone(),
+                });
+                Ok(s)
+            })),
+        );
+        let events = stream.collect_all().await;
+        let messages = stream.result().await;
+        assert_eq!(
+            tool_result_texts(&messages),
+            (0..names.len())
+                .map(|i| (i.to_string(), i.to_string()))
+                .collect::<Vec<_>>()
+        );
+        let starts = tool_event_ids(&events, "tool_execution_start");
+        let counts: Vec<_> = overlap
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|(_, count)| count)
+            .collect();
+        if replay {
+            assert_eq!(starts, ["0", "2", "3", "4", "6", "7", "8", "9"]);
+            assert_eq!(counts, [1, 2, 3, 1, 1, 2, 1, 1]);
+        } else {
+            assert_eq!(counts, [1, 2, 3, 4, 1, 1, 1, 2, 1, 1]);
+            for receipt in messages.iter().filter_map(AgentMessage::as_tool_result) {
+                if matches!(receipt.tool_call_id.as_str(), "1" | "5") {
+                    recovery
+                        .results
+                        .insert(receipt.tool_call_id.clone(), (receipt.clone(), true));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn should_emit_tool_execution_end_in_completion_order_but_persist_tool_results_in_source_order(
+) {
     let first_resolved = Arc::new(AtomicBool::new(false));
     let parallel_observed = Arc::new(AtomicBool::new(false));
     let release_first = Arc::new(Notify::new());
@@ -1014,7 +1115,7 @@ async fn should_emit_tool_execution_end_in_completion_order_but_persist_tool_res
     let po = Arc::clone(&parallel_observed);
     let rf = Arc::clone(&release_first);
 
-    let tool: Arc<dyn AgentTool> = Arc::new(FnTool::new(
+    let mut tool = FnTool::new(
         "echo",
         "Echo",
         "Echo tool",
@@ -1036,7 +1137,9 @@ async fn should_emit_tool_execution_end_in_completion_order_but_persist_tool_res
                     .with_details(json!({ "value": val })))
             }
         },
-    ));
+    );
+    tool.execution_mode = Some(ToolExecutionMode::Parallel);
+    let tool: Arc<dyn AgentTool> = Arc::new(tool);
 
     let mut config = AgentLoopConfig::new(common::create_model(), common::identity_converter());
     config.tool_execution = Some(ToolExecutionMode::Parallel);
@@ -1415,7 +1518,7 @@ async fn answers_every_tool_call_of_a_parallel_batch_aborted_while_calls_are_pre
     let ctrl_c = controller.clone();
     let executed = Arc::new(Mutex::new(Vec::<String>::new()));
     let exec_c = Arc::clone(&executed);
-    let tool: Arc<dyn AgentTool> = Arc::new(FnTool::new(
+    let mut tool = FnTool::new(
         "slow",
         "Slow",
         "Slow tool",
@@ -1428,7 +1531,9 @@ async fn answers_every_tool_call_of_a_parallel_batch_aborted_while_calls_are_pre
                 Ok(AgentToolResult::text(val))
             }
         },
-    ));
+    );
+    tool.execution_mode = Some(ToolExecutionMode::Parallel);
+    let tool: Arc<dyn AgentTool> = Arc::new(tool);
 
     let hook_calls = Arc::new(Mutex::new(Vec::<String>::new()));
     let hc = Arc::clone(&hook_calls);

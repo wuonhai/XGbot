@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>XGbot</title>
+  <link rel="icon" href="/ui/mark.svg">
+  <link rel="stylesheet" href="/ui/style.css">
+  <script type="module" src="/ui/app.mjs"></script>
+</head>
+<body>
+  <button id="shade" aria-label="关闭侧栏" tabindex="-1"></button>
+  <aside id="sidebar" aria-label="会话侧栏">
+    <div class="brand">
+      <img src="/ui/mark.svg" alt="" width="33" height="33"> XGbot
+      <button class="icon fold" aria-label="收起侧栏" data-icon="panel"></button>
+    </div>
+    <button id="new" data-icon="new">新会话</button>
+    <nav>
+      <button id="search" data-icon="search">搜索会话</button>
+      <button id="tools" data-icon="blocks">工具列表 <span id="count"></span></button>
+      <button id="demo" data-icon="play">工具调用演示</button>
+    </nav>
+    <div class="section-label">工作区<button id="refresh" class="icon" aria-label="刷新会话" data-icon="refresh"></button></div>
+    <button id="folder" aria-expanded="true" data-icon="folder">默认工作区<span data-icon="chevron"></span></button>
+    <div id="sessions"></div>
+    <div class="connection"><span data-icon="server"></span><span id="server">正在连接</span><i></i></div>
+  </aside>
+
+  <main>
+    <header>
+      <div class="bar">
+        <button class="icon fold" aria-label="展开侧栏" data-icon="panel"></button>
+        <h1>新会话</h1>
+        <span id="sample" hidden>本地演示</span>
+        <button id="replay" data-icon="refresh" hidden>重新播放</button>
+        <button id="outline" class="icon" aria-label="会话目录" data-icon="list"></button>
+        <button id="create" class="icon" aria-label="新会话" data-icon="edit"></button>
+      </div>
+      <nav aria-label="会话视图">
+        <button id="chatTab" aria-pressed="true">对话</button>
+        <button id="traceTab" aria-pressed="false">轨迹</button>
+      </nav>
+    </header>
+    <div id="scroll">
+      <div id="chat" class="column">
+        <section id="welcome">
+          <img src="/ui/mark.svg" alt="" width="56" height="56">
+          <h2>有什么我可以帮你的？</h2>
+          <button id="watch" data-icon="play">看一次工具调用演示</button>
+        </section>
+        <button id="older" class="page" hidden>加载更早的消息</button>
+        <div id="messages"></div>
+        <div id="attempts" hidden></div>
+        <button id="newer" class="page" hidden>加载后续消息</button>
+        <div id="status" role="status" hidden></div>
+        <div id="notice" hidden>
+          <div></div>
+          <button id="resume" data-icon="play">从断点继续</button>
+          <button id="regenerate" hidden>重新生成这一步</button>
+        </div>
+      </div>
+      <section id="trace" class="column" hidden></section>
+    </div>
+
+    <footer>
+      <button id="bottom" class="icon" data-icon="down" aria-label="回到最新消息" hidden></button>
+      <form id="composer">
+        <div id="loopGuard" role="status" hidden></div>
+        <div id="queued" hidden aria-live="polite"></div>
+        <textarea id="prompt" aria-label="消息" placeholder="发消息或描述任务" rows="1"></textarea>
+        <div id="queueActions" hidden>
+          <button type="button" id="steer" title="本批工具完成后再调整">下一步调整</button>
+          <button type="button" id="interrupt" title="让已启动的工具收尾，跳过本批剩余工具并按新指令继续">跳过剩余工具</button>
+          <button type="button" id="followUp">完成后再处理</button>
+        </div>
+        <div class="controls">
+          <button type="button" id="attach" class="icon" aria-label="插入文本文件内容" data-icon="plus"></button>
+          <input type="file" id="file" hidden accept="text/*,.md,.json,.rs,.toml,.js,.ts,.py,.csv,.log">
+          <button type="button" id="permissions" data-icon="shield" aria-label="工具审批设置">
+            <span>写入前确认</span><i data-icon="chevron"></i>
+          </button>
+          <button type="button" id="model" aria-label="模型与思考强度">
+            <span></span><small></small><i data-icon="chevron"></i>
+          </button>
+          <button type="button" id="pause" title="等待已启动的操作完成后暂停" hidden>暂停</button>
+          <button type="submit" id="send" class="icon" aria-label="发送消息" data-icon="up" disabled></button>
+        </div>
+      </form>
+      <div id="meter" data-icon="meter"><span>新会话</span><button type="button" id="budget">运行预算</button></div>
+    </footer>
+  </main>
+  <dialog>
+    <div class="bar"><h2></h2><button aria-label="关闭" data-icon="x" class="icon"></button></div>
+    <div id="dialogBody"></div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

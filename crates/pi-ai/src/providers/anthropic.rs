@@ -2121,7 +2121,8 @@ pub fn stream_anthropic(
                                         || (parsed_err.error_code.is_none()
                                             && status == Some(400)
                                             && parsed_err.message.contains("thread"));
-                                    if !start_new_thread && !threads_unsupported {
+                                    // A managed caller can require exactly one HTTP dispatch.
+                                    if max_transport_retries == 0 || (!start_new_thread && !threads_unsupported) {
                                         Err(err)
                                     } else {
                                         let mut details = JsonObject::new();
@@ -2213,7 +2214,7 @@ pub fn stream_anthropic(
                             ..
                         }) => {
                             let parsed_err = parse_anthropic_error_details(status, message);
-                            let can_downgrade = !options
+                            let can_downgrade = max_transport_retries > 0 && !options
                                 .base
                                 .signal
                                 .as_ref()

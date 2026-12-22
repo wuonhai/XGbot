@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use pi_server::{build_router, parse_cli_args, AppState};
+use pi_server::{build_router, parse_cli_args};
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -12,7 +12,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse()?;
-    let state = AppState::new(cli.config);
+    let state = cli.into_state([])?;
     let cfg = state.config();
     let tools_count = cfg.build_base_tools().len();
     let skills_count = state.skills_result().skills.len();

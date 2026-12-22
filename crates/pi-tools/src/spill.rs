@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use pi_agent::{AfterToolCallContext, AfterToolCallHook, AfterToolCallResult};
 use pi_ai::{TextContent, UserContentBlock};
+use sha2::{Digest, Sha256};
 
 /// Default inline token budget before spilling full output to disk (~50KB at 4 bytes/token).
 pub const DEFAULT_MAX_INLINE_TOKENS: usize = 12_500;
@@ -218,12 +219,26 @@ impl SpillPolicy {
                     return Ok(None);
                 }
 
+                // Fingerprint the filtered full result before replacing its middle
+                // with a random file reference. Include images and block boundaries.
+                let mut hash = Sha256::new();
+                serde_json::to_writer(&mut hash, &ctx.result.content).map_err(|e| e.to_string())?;
+                let mut details = match ctx.result.details {
+                    serde_json::Value::Object(map) => map,
+                    serde_json::Value::Null => Default::default(),
+                    other => serde_json::Map::from_iter([("originalDetails".into(), other)]),
+                };
+                details.insert(
+                    "spillSha256".into(),
+                    format!("{:x}", hash.finalize()).into(),
+                );
                 let mut new_content = Vec::with_capacity(1 + non_text_blocks.len());
                 new_content.push(UserContentBlock::Text(TextContent::new(outcome.text)));
                 new_content.extend(non_text_blocks);
 
                 Ok(Some(AfterToolCallResult {
                     content: Some(new_content),
+                    details: Some(details.into()),
                     ..Default::default()
                 }))
             })

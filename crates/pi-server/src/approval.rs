@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::audit::AuditLedger;
+use crate::extensions::{ExtensionRuntime, Invocation};
 
 /// Decision submitted via `POST /sessions/{id}/confirm`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -31,6 +32,7 @@ pub enum ApprovalDecision {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PendingApprovalInfo {
     pub session_id: String,
+    pub approval_id: String,
     pub tool_call_id: String,
     pub tool_name: String,
     pub args: Value,
@@ -39,9 +41,11 @@ pub struct PendingApprovalInfo {
 /// Server-level SSE event broadcast for a session.
 #[derive(Debug, Clone)]
 pub enum ServerEvent {
+    Lifecycle(&'static str, Value),
     Agent(Box<AgentEvent>),
     ApprovalRequired(PendingApprovalInfo),
     ApprovalResolved {
+        approval_id: String,
         session_id: String,
         tool_call_id: String,
         decision: String,
@@ -54,6 +58,7 @@ pub enum ServerEvent {
 impl ServerEvent {
     pub fn event_type(&self) -> &'static str {
         match self {
+            ServerEvent::Lifecycle(kind, _) => kind,
             ServerEvent::Agent(ev) => ev.event_type(),
             ServerEvent::ApprovalRequired(_) => "approval_required",
             ServerEvent::ApprovalResolved { .. } => "approval_resolved",
@@ -63,16 +68,19 @@ impl ServerEvent {
 
     pub fn to_json_value(&self) -> Value {
         match self {
+            ServerEvent::Lifecycle(_, data) => data.clone(),
             ServerEvent::Agent(ev) => serde_json::to_value(ev.as_ref()).unwrap_or(Value::Null),
             ServerEvent::ApprovalRequired(info) => {
                 serde_json::to_value(info).unwrap_or(Value::Null)
             }
             ServerEvent::ApprovalResolved {
+                approval_id,
                 session_id,
                 tool_call_id,
                 decision,
             } => json!({
                 "type": "approval_resolved",
+                "approval_id": approval_id,
                 "session_id": session_id,
                 "tool_call_id": tool_call_id,
                 "decision": decision,
@@ -94,7 +102,7 @@ struct PendingEntry {
 #[derive(Clone)]
 pub struct ApprovalGate {
     pending: Arc<Mutex<HashMap<String, PendingEntry>>>,
-    event_tx: broadcast::Sender<ServerEvent>,
+    runtime: ExtensionRuntime,
     audit_ledger: Option<AuditLedger>,
 }
 
@@ -102,15 +110,19 @@ impl ApprovalGate {
     pub fn new(event_tx: broadcast::Sender<ServerEvent>) -> Self {
         Self {
             pending: Arc::new(Mutex::new(HashMap::new())),
-            event_tx,
+            runtime: ExtensionRuntime::empty(event_tx),
             audit_ledger: None,
         }
     }
 
     pub fn with_audit(event_tx: broadcast::Sender<ServerEvent>, audit_ledger: AuditLedger) -> Self {
+        Self::with_runtime(ExtensionRuntime::empty(event_tx), audit_ledger)
+    }
+
+    pub(crate) fn with_runtime(runtime: ExtensionRuntime, audit_ledger: AuditLedger) -> Self {
         Self {
             pending: Arc::new(Mutex::new(HashMap::new())),
-            event_tx,
+            runtime,
             audit_ledger: Some(audit_ledger),
         }
     }
@@ -118,6 +130,26 @@ impl ApprovalGate {
     /// Block tool execution until an explicit HITL decision arrives or `signal` is aborted.
     pub async fn check_approval(
         &self,
+        session_id: &str,
+        tool_call_id: &str,
+        tool_name: &str,
+        args: Value,
+        signal: Option<AbortSignal>,
+    ) -> BeforeToolCallResult {
+        self.ask(
+            &uuid::Uuid::new_v4().to_string(),
+            session_id,
+            tool_call_id,
+            tool_name,
+            args,
+            signal,
+        )
+        .await
+    }
+
+    async fn ask(
+        &self,
+        approval_id: &str,
         session_id: &str,
         tool_call_id: &str,
         tool_name: &str,
@@ -135,6 +167,7 @@ impl ApprovalGate {
 
         let (tx, rx) = oneshot::channel::<ApprovalDecision>();
         let info = PendingApprovalInfo {
+            approval_id: approval_id.to_owned(),
             session_id: session_id.to_string(),
             tool_call_id: tool_call_id.to_string(),
             tool_name: tool_name.to_string(),
@@ -143,6 +176,14 @@ impl ApprovalGate {
 
         {
             let mut guard = self.pending.lock().expect("approval gate lock");
+            if guard.contains_key(tool_call_id) {
+                return BeforeToolCallResult {
+                    block: true,
+                    reason: Some("Duplicate pending approval id".into()),
+                    terminate: None,
+                    args: None,
+                };
+            }
             guard.insert(
                 tool_call_id.to_string(),
                 PendingEntry {
@@ -158,22 +199,21 @@ impl ApprovalGate {
                 "tool_approval_requested",
                 Some(tool_name.to_string()),
                 "pending",
-                Some(format!("tool_call_id={tool_call_id}")),
+                Some(format!(
+                    "tool_call_id={tool_call_id} approval_id={approval_id}"
+                )),
                 Some("agent".to_string()),
             );
         }
 
-        let _ = self.event_tx.send(ServerEvent::ApprovalRequired(info));
+        self.runtime.send(ServerEvent::ApprovalRequired(info));
 
         let decision = match signal {
             Some(sig) => {
                 tokio::select! {
                     res = rx => res.ok(),
                     _ = sig.cancelled() => {
-                        self.pending
-                            .lock()
-                            .expect("approval gate lock")
-                            .remove(tool_call_id);
+                        self.withdraw(tool_call_id, approval_id, "cancelled");
                         return BeforeToolCallResult {
                             block: true,
                             reason: Some("Tool execution aborted".to_string()),
@@ -212,14 +252,59 @@ impl ApprovalGate {
         }
     }
 
-    /// Resolve a pending approval by `tool_call_id`. Returns `false` if not found.
-    pub fn resolve(&self, tool_call_id: &str, decision: ApprovalDecision) -> bool {
-        let entry = self
-            .pending
-            .lock()
-            .expect("approval gate lock")
-            .remove(tool_call_id);
-        let Some(entry) = entry else {
+    // Compare and remove under one lock. A stale reply must leave a newer
+    // request for the same logical call intact, including after a restart.
+    fn take(&self, tool_call_id: &str, approval_id: &str) -> Option<PendingEntry> {
+        let mut pending = self.pending.lock().expect("approval gate lock");
+        if pending.get(tool_call_id)?.info.approval_id != approval_id {
+            return None;
+        }
+        pending.remove(tool_call_id)
+    }
+
+    fn settled(
+        &self,
+        info: PendingApprovalInfo,
+        label: &str,
+        event: &str,
+        reason: Option<String>,
+        actor: &str,
+    ) {
+        if let Some(ledger) = &self.audit_ledger {
+            let ids = format!(
+                "tool_call_id={} approval_id={}",
+                info.tool_call_id, info.approval_id
+            );
+            let _ = ledger.record(
+                Some(info.session_id.clone()),
+                event,
+                Some(info.tool_name),
+                label,
+                Some(reason.map_or_else(|| ids.clone(), |r| format!("{ids} {r}"))),
+                Some(actor.to_string()),
+            );
+        }
+        self.runtime.send(ServerEvent::ApprovalResolved {
+            session_id: info.session_id,
+            approval_id: info.approval_id,
+            tool_call_id: info.tool_call_id,
+            decision: label.to_string(),
+        });
+    }
+
+    fn withdraw(&self, id: &str, approval_id: &str, label: &str) {
+        if let Some(entry) = self.take(id, approval_id) {
+            self.settled(entry.info, label, "tool_approval_withdrawn", None, "agent");
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        tool_call_id: &str,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> bool {
+        let Some(entry) = self.take(tool_call_id, approval_id) else {
             return false;
         };
         let (label, audit_event, audit_reason) = match &decision {
@@ -230,21 +315,7 @@ impl ApprovalGate {
                 (!reason.trim().is_empty()).then(|| reason.clone()),
             ),
         };
-        if let Some(ledger) = &self.audit_ledger {
-            let _ = ledger.record(
-                Some(entry.info.session_id.clone()),
-                audit_event,
-                Some(entry.info.tool_name.clone()),
-                label,
-                audit_reason,
-                Some("human".to_string()),
-            );
-        }
-        let _ = self.event_tx.send(ServerEvent::ApprovalResolved {
-            session_id: entry.info.session_id,
-            tool_call_id: entry.info.tool_call_id,
-            decision: label.to_string(),
-        });
+        self.settled(entry.info, label, audit_event, audit_reason, "human");
         let _ = entry.tx.send(decision);
         true
     }
@@ -256,6 +327,13 @@ impl ApprovalGate {
             guard.drain().map(|(_, v)| v).collect()
         };
         for entry in drained {
+            self.settled(
+                entry.info,
+                "cancelled",
+                "tool_approval_withdrawn",
+                None,
+                "agent",
+            );
             let _ = entry.tx.send(ApprovalDecision::Reject {
                 reason: "Session aborted".to_string(),
             });
@@ -305,8 +383,84 @@ impl ApprovalGate {
     }
 }
 
+// The context follows a delegated future, including parallel siblings. A nested
+// invocation remains part of its parent's recovery unit, never a new root call.
+tokio::task_local! {
+    static OUTER_EFFECT: (crate::checkpoint::Journal,String,String);
+}
+
+/// Child model dispatches run in the existing outer effect scope. Only the
+/// parent is recoverable, so no independent session or replay log is needed.
+pub(crate) fn child_stream(runtime: ExtensionRuntime) -> pi_agent::StreamFn {
+    let stream = pi_agent::stream_simple_fn();
+    Arc::new(move |model, mut input, options| {
+        let stream = stream.clone();
+        let runtime = runtime.clone();
+        Box::pin(async move {
+            let mut options = options.unwrap_or_default();
+            if options
+                .base
+                .signal
+                .as_ref()
+                .is_some_and(AbortSignal::is_aborted)
+            {
+                return Err(pi_agent::PiAgentError::InvalidState("Child stopped".into()));
+            }
+            let last = OUTER_EFFECT
+                .try_with(|(log, id, key)| {
+                    let last = log.child_admission(id, Some(key))?;
+                    log.emit(&runtime, "budget_update");
+                    Ok::<_, String>(last)
+                })
+                .map_err(|_| pi_agent::PiAgentError::InvalidState("No parent effect".into()))?
+                .map_err(pi_agent::PiAgentError::Stream)?;
+            if last {
+                input.messages.push(pi_ai::Message::User(pi_ai::UserMessage::text(
+                    "<system-reminder>This is the final child request. Return a handoff with completed work, evidence and unfinished items. No more tools are available.</system-reminder>",
+                    pi_ai::now_millis(),
+                )));
+            }
+            options.base.max_retries = Some(0);
+            stream(model, input, Some(options)).await
+        })
+    })
+}
+
+// A timeout signals the tool, then continues polling the SAME future until
+// settlement. Dropping a timed-out future cannot establish what was written.
+async fn bounded<F, Fut>(
+    signal: Option<AbortSignal>,
+    limit: Option<u64>,
+    run: F,
+) -> (Result<AgentToolResult, String>, bool)
+where
+    F: FnOnce(Option<AbortSignal>) -> Fut,
+    Fut: std::future::Future<Output = Result<AgentToolResult, String>>,
+{
+    let Some(ms) = limit else {
+        return (run(signal).await, false);
+    };
+    let upstream = signal.unwrap_or_default();
+    let local = pi_ai::AbortController::new();
+    if upstream.is_aborted() {
+        local.abort();
+    }
+    let task = run(Some(local.signal()));
+    tokio::pin!(task);
+    let expired = tokio::select! {
+        biased;
+        result = &mut task => return (result,false),
+        _ = upstream.cancelled() => false,
+        _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => true,
+    };
+    local.abort();
+    (task.await, expired)
+}
+
 /// Tool wrapper that routes executions through [`ApprovalGate`] before calling `inner.execute`.
 pub struct ApprovalGatedTool {
+    require_approval: bool,
+    journal: Option<crate::checkpoint::Journal>,
     inner: Arc<dyn AgentTool>,
     session_id: String,
     gate: ApprovalGate,
@@ -315,11 +469,31 @@ pub struct ApprovalGatedTool {
 impl ApprovalGatedTool {
     pub fn new(inner: Arc<dyn AgentTool>, session_id: String, gate: ApprovalGate) -> Self {
         Self {
+            require_approval: true,
+            journal: None,
             inner,
             session_id,
             gate,
         }
     }
+}
+
+/// One dispatch boundary shared by root, delegated and discoverable tools.
+/// Nested calls belong to the enclosing top-level effect in the run log.
+pub(crate) fn governed_tool(
+    inner: Arc<dyn AgentTool>,
+    session_id: &str,
+    gate: &ApprovalGate,
+    confirm: &[String],
+    journal: Option<crate::checkpoint::Journal>,
+) -> Arc<dyn AgentTool> {
+    Arc::new(ApprovalGatedTool {
+        require_approval: confirm.iter().any(|n| n == inner.name()),
+        inner,
+        session_id: session_id.to_owned(),
+        gate: gate.clone(),
+        journal,
+    })
 }
 
 #[async_trait]
@@ -348,6 +522,10 @@ impl AgentTool for ApprovalGatedTool {
         self.inner.output_schema()
     }
 
+    fn timeout_ms(&self) -> Option<u64> {
+        self.inner.timeout_ms()
+    }
+
     fn replay(&self) -> Option<ToolReplayPolicy> {
         self.inner.replay()
     }
@@ -367,27 +545,199 @@ impl AgentTool for ApprovalGatedTool {
         signal: Option<AbortSignal>,
         on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String> {
-        let decision = self
-            .gate
-            .check_approval(
+        let mut args = self
+            .journal
+            .as_ref()
+            .and_then(|j| j.saved_args(&tool_call_id))
+            .unwrap_or(params);
+        let parent = OUTER_EFFECT.try_with(Clone::clone).ok();
+        let nested = parent.is_some();
+        if let Some((log, id, _)) = &parent {
+            if let Err(reason) = log.child_admission(id, None) {
+                return Ok(AgentToolResult::text(reason).with_is_error(true));
+            }
+        }
+        let check = |args: &Value| {
+            self.gate.runtime.guard(&Invocation {
+                id: &tool_call_id,
+                name: self.name(),
+                args,
+                nested,
+            })
+        };
+        let denied = |reason: String| {
+            if let Some(ledger) = &self.gate.audit_ledger {
+                let _ = ledger.record(
+                    Some(self.session_id.clone()),
+                    "extension_denied",
+                    Some(self.name().into()),
+                    "blocked",
+                    Some(format!("tool_call_id={tool_call_id}")),
+                    Some("extension".into()),
+                );
+            }
+            AgentToolResult::text(reason).with_is_error(true)
+        };
+        let confirm = match check(&args) {
+            Ok(confirm) => confirm,
+            Err(reason) => return Ok(denied(reason)),
+        };
+        if self.require_approval || confirm {
+            let approval_id = uuid::Uuid::new_v4().to_string();
+            let approval = self.gate.ask(
+                &approval_id,
                 &self.session_id,
                 &tool_call_id,
                 self.inner.name(),
-                params.clone(),
+                args.clone(),
                 signal.clone(),
-            )
-            .await;
-
-        if decision.block {
-            return Err(decision
-                .reason
-                .unwrap_or_else(|| "Tool execution blocked".to_string()));
+            );
+            // Top-level approvals are not yet effects. A pause withdraws
+            // the waiter and leaves the call pending for fresh approval.
+            let decision = if let Some(log) = &self.journal {
+                tokio::select! {
+                    biased;
+                    _ = log.wait_for_interrupt() => {
+                        log.defer(&tool_call_id);
+                        self.gate.withdraw(&tool_call_id, &approval_id, "interrupted");
+                        return Err("Approval interrupted".into());
+                    }
+                    _ = log.wait_for_pause() => {
+                        log.defer(&tool_call_id);
+                        self.gate.withdraw(&tool_call_id, &approval_id, "paused");
+                        return Err("Approval deferred".into());
+                    }
+                    decision = approval => decision,
+                }
+            } else {
+                approval.await
+            };
+            if decision.block {
+                let reason = decision
+                    .reason
+                    .unwrap_or_else(|| "Tool execution blocked".to_string());
+                return Ok(AgentToolResult::text(reason).with_is_error(true));
+            }
+            if let Some(updated) = decision.args {
+                let call = pi_ai::ToolCall::new(
+                    &tool_call_id,
+                    self.inner.name(),
+                    updated
+                        .as_object()
+                        .ok_or("Approved arguments must be an object")?
+                        .clone(),
+                );
+                args = pi_ai::validate_tool_arguments(&self.inner.to_tool(), &call)
+                    .map_err(|e| e.to_string())?;
+                if let Err(reason) = check(&args) {
+                    return Ok(denied(reason));
+                }
+            }
         }
-
-        let effective_params = decision.args.unwrap_or(params);
-        self.inner
-            .execute(tool_call_id, effective_params, signal, on_update)
+        if signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+            return Err("Aborted before dispatch".into());
+        }
+        let safe = self.replay() == Some(ToolReplayPolicy::Safe);
+        let filter_args = self.gate.runtime.result_args(&args);
+        let log = self
+            .journal
+            .as_ref()
+            .or_else(|| parent.as_ref().map(|p| &p.0));
+        let delegated = nested || matches!(self.name(), "subagent" | "tool_hub");
+        let limit = log.map_or_else(
+            || self.timeout_ms(),
+            |j| j.tool_timeout(self.timeout_ms(), delegated),
+        );
+        let (mut result, timed_out) = if let Some(log) = &self.journal {
+            let Some(key) = log.intent(&tool_call_id, self.name(), args.clone(), safe)? else {
+                return Err("Dispatch deferred".into());
+            };
+            log.emit(&self.gate.runtime, "budget_update");
+            OUTER_EFFECT
+                .scope(
+                    (log.clone(), tool_call_id.clone(), key.clone()),
+                    bounded(signal, limit, |sig| {
+                        self.inner
+                            .execute_effect(&key, tool_call_id.clone(), args, sig, on_update)
+                    }),
+                )
+                .await
+        } else if let Some((log, parent_id, key)) = &parent {
+            let nested_key =
+                log.nested_intent(parent_id, key, self.name(), &tool_call_id, &args, safe)?;
+            let (result, expired) = bounded(signal, limit, |sig| {
+                self.inner
+                    .execute_effect(&nested_key, tool_call_id.clone(), args, sig, on_update)
+            })
+            .await;
+            log.nested(
+                parent_id,
+                json!({"event":"settled","key":nested_key,
+                "isError":result.as_ref().map_or(true,|r|r.is_error.unwrap_or(false))}),
+            )?;
+            (result, expired)
+        } else {
+            bounded(signal, limit, |sig| {
+                self.inner
+                    .execute(tool_call_id.clone(), args, sig, on_update)
+            })
             .await
+        };
+        if self.name() == "subagent"
+            && self
+                .journal
+                .as_ref()
+                .is_some_and(|j| j.child_limited(&tool_call_id))
+        {
+            if let Ok(child) = &mut result {
+                child.is_error = Some(true);
+                child.details["code"] = json!("CHILD_BUDGET");
+                child.content.push(pi_ai::UserContentBlock::text(
+                    "Child request limit reached. Verify any unfinished work.",
+                ));
+            }
+        }
+        if let (Ok(output), Some(args)) = (&mut result, filter_args) {
+            self.gate.runtime.filter(
+                &Invocation {
+                    id: &tool_call_id,
+                    name: self.name(),
+                    args: &args,
+                    nested,
+                },
+                output,
+            );
+        }
+        // An exception does not establish whether a write committed.
+        // Explicit tool-result errors (including denials) are ordinary model input.
+        if let Err(err) = &result {
+            let guard_denial = matches!(self.name(), "shell" | "bash" | "zsh" | "powershell")
+                && err.starts_with("[shell_guard:");
+            if !safe && !guard_denial {
+                if let Some(log) = &self.journal {
+                    log.uncertain(&tool_call_id, err.clone())?;
+                } else if let Some((log, parent_id, _)) = parent {
+                    log.uncertain(&parent_id, format!("{}: {err}", self.name()))?;
+                }
+            }
+        }
+        if timed_out {
+            let ms = limit.expect("armed tool timer");
+            let mut output = match result {
+                Ok(output) if !safe && !output.is_error.unwrap_or(false) => output,
+                _ => {
+                    AgentToolResult::text(format!("Tool timed out after {ms} ms and has stopped."))
+                        .with_is_error(true)
+                }
+            };
+            if !output.details.is_object() {
+                output.details = json!({"originalDetails":output.details});
+            }
+            output.details["code"] = json!("TOOL_TIMEOUT");
+            output.details["timeoutMs"] = json!(ms);
+            return Ok(output);
+        }
+        result
     }
 }
 

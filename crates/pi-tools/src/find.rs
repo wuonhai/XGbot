@@ -166,6 +166,14 @@ impl FindTool {
 
 #[async_trait]
 impl AgentTool for FindTool {
+    fn execution_mode(&self) -> Option<pi_agent::ToolExecutionMode> {
+        Some(pi_agent::ToolExecutionMode::Parallel)
+    }
+
+    fn replay(&self) -> Option<pi_agent::ToolReplayPolicy> {
+        Some(pi_agent::ToolReplayPolicy::Safe)
+    }
+
     fn name(&self) -> &str {
         "find"
     }

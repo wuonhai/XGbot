@@ -180,6 +180,8 @@ pub struct CliArgs {
     pub host: String,
     pub port: u16,
     pub config: ServerConfig,
+    pub memory_file: Option<PathBuf>,
+    pub memory: bool,
 }
 
 impl Default for ServerConfig {
@@ -321,6 +323,8 @@ pub fn print_cli_usage() {
            --port <PORT>             Bind port (default: 3000, env: PI_SERVER_PORT)\n\
            --cwd <DIR>               Workspace root directory (default: current dir, env: PI_CWD)\n\
            --sessions-dir <DIR>      Persisted JSONL sessions directory (default: <cwd>/.pi/sessions, env: PI_SESSIONS_DIR)\n\
+           --memory                  Enable learned workspace memory in the session directory\n\
+           --memory-file <FILE>      Opt-in UTF-8 workspace notes, relative to --cwd\n\
            --skill-dir <DIR>         Additional skill directory (repeatable)\n\
            --provider <NAME>         Default provider (default: deepseek, env: PI_PROVIDER)\n\
            --model <ID>              Default model ID (default: deepseek-flash, env: PI_MODEL)\n\
@@ -372,6 +376,8 @@ where
 
     let mut config = ServerConfig::default();
     let mut sessions_dir_explicit = false;
+    let mut memory_file = None;
+    let mut memory = false;
 
     if let Some(cwd) = env_non_empty(env, "PI_CWD") {
         config.cwd = PathBuf::from(cwd);
@@ -436,6 +442,10 @@ where
             "--sessions-dir" => {
                 config.sessions_dir = PathBuf::from(next_val(&mut iter, "--sessions-dir")?);
                 sessions_dir_explicit = true;
+            }
+            "--memory" => memory = true,
+            "--memory-file" => {
+                memory_file = Some(PathBuf::from(next_val(&mut iter, "--memory-file")?))
             }
             "--skill-dir" => {
                 config
@@ -515,5 +525,11 @@ where
         config.sessions_dir = config.cwd.join(".pi").join("sessions");
     }
 
-    Ok(Some(CliArgs { host, port, config }))
+    Ok(Some(CliArgs {
+        host,
+        port,
+        config,
+        memory_file,
+        memory,
+    }))
 }

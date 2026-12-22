@@ -1,0 +1,381 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { Conversation, canResume, readEvents } from './events.mjs'
+import { demoTurns, playback } from './demo.mjs'
+import { Timeline, pageSize } from './timeline.mjs'
+import { editPreview, groupState, registerToolRenderer, searchResult, terminalTail, toolRenderer } from './tools.mjs'
+
+const text = text => ({ type: 'text', text })
+const assistant = (...content) => ({ role: 'assistant', timestamp: 123, content })
+const tool = id => ({ type: 'toolCall', id, name: 'read', arguments: { path: id } })
+const start = id => ({ toolName: 'read', toolCallId: id, args: { path: id } })
+const result = { content: [text('ok')] }
+const cursor = { turn: 1, step: 1, attempt: 2, status: 'running' }
+
+test('POST SSE preserves fragmented UTF-8, keepalives and multiple data lines', async () => {
+  const body = new ReadableStream({
+    start(controller) {
+      const source = ': ping\r\n\r\nevent: message_update\r\ndata: {\r\ndata: "value":"回答"}\r\n\r\nevent: run_end\ndata: {}\n\n'
+      for (const byte of new TextEncoder().encode(source)) controller.enqueue(Uint8Array.of(byte))
+      controller.close()
+    },
+  })
+  const events = []
+  await readEvents(body, (...args) => events.push(args))
+  assert.deepEqual(events, [['message_update', { value: '回答' }], ['run_end', {}]])
+})
+
+test('optimistic echo, incremental snapshots and history exclude private metadata', () => {
+  const c = new Conversation()
+  c.add('user', { text: 'go' })
+  c.optimistic = true
+  c.event('run_start', cursor)
+  const user = { role: 'user', content: [text('go\n\n<system-reminder>internal</system-reminder>')] }
+  c.event('message_end', { message: user })
+  const hidden = { type: 'thinking', redacted: true, thinking: 'secret', thinkingSignature: 'secret' }
+  c.event('message_update', { message: assistant(hidden, text('a')) })
+  const final = assistant(hidden, text('abc'))
+  c.event('message_end', { message: final })
+  const restored = Conversation.restore({
+    messages: [{ role: 'system', content: 'secret' }, user, final], pending_approvals: [],
+  })
+  for (const chat of [c, restored]) {
+    assert.deepEqual(chat.rows.map(r => r.text), ['go', '', 'abc'])
+    assert.doesNotMatch(JSON.stringify(chat.rows), /secret|internal/)
+  }
+})
+
+test('a live guard warning survives step start and clears on correction or progress', () => {
+  const chat = new Conversation()
+  const loopGuard = { kind: 'repeat', tool: 'read', count: 3, period: 1 }
+  chat.event('step_start', cursor)
+  chat.event('step_end', { ...cursor, loopGuard })
+  chat.event('step_start', { ...cursor, step: 2 })
+  assert.deepEqual(chat.loopGuard, loopGuard)
+  chat.event('step_end', { ...cursor, step: 2, loopGuard: null })
+  assert.equal(chat.loopGuard, null)
+  chat.event('step_end', { ...cursor, loopGuard })
+  assert.equal(chat.loopGuard, null)
+  chat.event('step_end', { ...cursor, step: 2, loopGuard })
+  chat.event('step_start', { ...cursor, step: 3, inboxId: 123 })
+  assert.equal(chat.loopGuard, null)
+})
+
+test('intervention settles an approval and a never-started tool with durable skips', () => {
+  const chat = new Conversation()
+  const approval = { tool_call_id: 'a', tool_name: 'read', approval_id: 'old' }
+  const message = assistant(tool('a'), tool('b'))
+  chat.event('step_start', cursor)
+  chat.event('message_end', { message })
+  chat.event('approval_required', approval)
+  chat.event('approval_resolved', { ...approval, decision: 'interrupted' })
+  assert.equal(chat.calls.get('a').state, 'interrupted')
+  const messages = [message]
+  for (const id of ['a', 'b']) {
+    const skipped = { ...result, details: { skipped: 'interrupt', inboxId: 5 } }
+    chat.event('tool_execution_end', { ...start(id), isError: true, result: skipped })
+    messages.push({ role: 'toolResult', ...start(id), ...skipped, isError: true })
+  }
+  chat.queued({ id: 5, kind: 'interrupt' }, 'replan')
+  chat.event('step_start', { ...cursor, step: 2, inboxId: 5 })
+  assert.deepEqual(chat.inbox, [])
+  for (const c of [chat, Conversation.restore({ messages, pending_approvals: [], run: cursor })]) {
+    assert.deepEqual(c.rows.filter(r => r.kind === 'tool').map(r => r.state), ['skipped', 'skipped'])
+  }
+})
+
+test('a delayed approval event cannot settle a new request for the same tool', () => {
+  const chat = new Conversation()
+  const old = { tool_call_id: 'a', tool_name: 'read', approval_id: 'old' }
+  const next = { ...old, approval_id: 'new' }
+  chat.event('approval_required', old)
+  chat.event('approval_resolved', { ...old, decision: 'paused' })
+  chat.event('approval_required', next)
+  chat.event('approval_resolved', { ...old, decision: 'approve' })
+  const row = chat.calls.get('a')
+  assert.equal(row.approvalId, 'new')
+  assert.equal(row.state, 'approval')
+  chat.event('approval_resolved', { ...next, decision: 'approve' })
+  assert.equal(row.state, 'running')
+  assert.equal(row.approvalId, undefined)
+})
+
+test('retry_wait and attempt_start keep the logical step and replace empty stream placeholders', () => {
+  const chat = new Conversation()
+  chat.event('step_start', cursor)
+  chat.event('message_start', { message: assistant(text('')) })
+  chat.event('retry_wait', { ...cursor, retry: { delayMs: 500 } })
+  assert.equal(chat.run.retry.delayMs, 500)
+  chat.event('attempt_start', { ...cursor, attempt: 3 })
+  chat.event('message_end', { message: assistant(text('new')) })
+  assert.equal(chat.run.attempt, 3)
+  assert.equal(chat.run.step, 1)
+  assert.deepEqual(chat.rows.map(r => r.text), ['new'])
+})
+
+test('child dispatch updates remain separate and stale attempts are ignored', () => {
+  const chat = new Conversation()
+  const usage = { steps: 1, modelCalls: 1, toolCalls: 1 }
+  chat.event('run_start', { ...cursor, usage })
+  chat.event('budget_update', { ...cursor, usage, childUsage: { modelCalls: 2 } })
+  chat.event('budget_update', { ...cursor, attempt: 1, usage, childUsage: { modelCalls: 9 } })
+  assert.equal(chat.run.childUsage?.modelCalls, 2)
+  assert.equal(chat.run.usage.modelCalls, 1)
+})
+
+test('a pause drains live tools, leaves pending approvals resumable and ignores stale notifications', () => {
+  const chat = new Conversation()
+  chat.event('run_start', { ...cursor })
+  chat.event('message_end', { message: assistant(tool('one'), tool('two')) })
+  chat.event('tool_execution_start', start('one'))
+  chat.event('approval_required', { tool_call_id: 'two', tool_name: 'read' })
+  const usage = { steps: 1, modelCalls: 1, toolCalls: 1 }
+  chat.event('budget_update', { ...cursor, usage })
+  assert.deepEqual(chat.run.usage, usage)
+  const draining = { ...cursor, usage, pauseRequested: true }
+  chat.event('pause_requested', draining)
+  assert.equal(chat.run.pauseRequested, true)
+  assert.equal(chat.calls.get('one').state, 'running')
+  chat.event('approval_resolved', { tool_call_id: 'two', decision: 'paused' })
+  chat.event('tool_execution_end', { ...start('one'), result })
+  chat.event('run_end', { ...cursor, status: 'paused', usage })
+  chat.event('pause_requested', draining)
+  assert.equal(chat.run.status, 'paused')
+  assert.equal(canResume(chat.run), true)
+  assert.equal(canResume({ ...chat.run, needsReview: ['one'] }), false)
+  assert.equal(groupState([...chat.calls.values()]), 'paused')
+  assert.equal(chat.calls.get('one').state, 'done')
+  chat.event('run_resume', { ...cursor, attempt: 3 })
+  chat.event('pause_requested', draining)
+  assert.equal(chat.run.attempt, 3)
+})
+
+test('resuming after a final answer keeps one copy of the saved text', () => {
+  const message = { ...assistant(text('已保存')), stopReason: 'stop' }
+  const chat = Conversation.restore({ run: { ...cursor, status: 'paused' }, messages: [message], pending_approvals: [] })
+  chat.event('run_resume', { ...cursor, stepStatus: 'completed' })
+  chat.event('message_start', { message })
+  chat.event('message_end', { message })
+  assert.deepEqual(chat.rows.map(row => row.text), ['已保存'])
+})
+
+test('durable inbox handles late acknowledgements and a frozen request retry', () => {
+  const chat = new Conversation()
+  const steer = { id: 5, kind: 'steer' }
+  chat.queued(steer, 'change')
+  chat.queued(steer, 'change')
+  chat.queued({ id: 6, kind: 'follow_up' }, 'next')
+  assert.deepEqual(chat.inbox.map(item => item.message), ['change', 'next'])
+  chat.event('step_start', { ...cursor, inboxId: 5 })
+  chat.queued(steer, 'change')
+  chat.event('step_start', { ...cursor, attempt: 3, inboxId: 5 })
+  assert.deepEqual(chat.inbox.map(item => item.message), ['next'])
+  chat.event('step_start', { ...cursor, step: 2, inboxId: 6 })
+  assert.deepEqual(chat.inbox, [])
+})
+
+test('live stream snapshots and interrupted generations never share an answer row', () => {
+  const old = { turn: 1, step: 1, attempt: 1, status: 'interrupted', blocks: ['前文', '第二段'] }
+  const live = { ...old, attempt: 2, status: 'streaming', blocks: ['重写'] }
+  const session = { messages: [], pending_approvals: [], run: cursor, outputs: [old, live] }
+  const chat = Conversation.restore(session)
+  assert.deepEqual(chat.outputs, [old])
+  assert.deepEqual(chat.rows.map(r => r.text), ['重写'])
+  assert.equal(chat.rows[0].live, true)
+  const failed = { ...assistant(text('第二段')), stopReason: 'error' }
+  const retry = Conversation.restore({ ...session, messages: [failed], outputs: [old], run: { ...cursor, status: 'failed' } })
+  retry.event('run_resume', cursor)
+  retry.event('step_start', cursor)
+  retry.event('message_end', { message: assistant(text('新答案')) })
+  assert.deepEqual(retry.rows.map(r => r.text), ['新答案'])
+  assert.deepEqual(retry.outputs, [old])
+})
+
+test('concurrent calls keep identities through approval and out-of-order results', () => {
+  const c = new Conversation()
+  c.event('message_update', { message: assistant(tool('a')) })
+  c.event('message_end', { message: assistant(tool('a'), tool('b')) })
+  const [a, b] = c.rows
+  assert.equal(a.state, 'preparing')
+  for (const id of ['a', 'b']) c.event('tool_execution_start', start(id))
+  c.event('approval_required', { tool_call_id: 'a', tool_name: 'read' })
+  c.event('tool_execution_update', { ...start('b'), partialResult: result })
+  assert.equal(b.output, 'ok')
+  c.event('tool_execution_end', { ...start('b'), result, isError: true })
+  assert.equal(a.state, 'approval')
+  assert.equal(b.state, 'failed')
+  c.event('approval_resolved', { tool_call_id: 'a' })
+  assert.equal(a.state, 'running')
+  c.event('tool_execution_end', { ...start('a'), result, durationMs: 14 })
+  c.event('message_end', { message: { role: 'toolResult', ...start('a'), ...result } })
+  assert.equal(a.duration, 14)
+  assert.equal(a.state, 'done')
+  assert.equal(c.rows.length, 2)
+  c.event('step_start', { ...cursor, step: 2 })
+  c.event('message_end', { message: assistant(tool('a')) })
+  assert.equal(c.rows.length, 3)
+})
+
+test('uncertain effects block resume and a replayed answer reuses the saved call', () => {
+  const message = assistant(text('checking'), tool('a'))
+  const run = { ...cursor, status: 'interrupted', needsReview: ['a'] }
+  assert.equal(canResume(run), false)
+  const c = Conversation.restore({ messages: [message], pending_approvals: [], run })
+  assert.equal(c.rows[1].state, 'review')
+  assert.equal(canResume({ ...run, needsReview: [] }), true)
+  c.event('run_resume', cursor)
+  c.event('step_start', cursor)
+  c.event('message_start', { message })
+  c.event('message_end', { message })
+  c.event('message_end', { message: { role: 'toolResult', ...start('a'), ...result } })
+  assert.equal(c.rows[1].state, 'done')
+  assert.equal(c.rows.length, 2)
+})
+
+test('a failed partial response is superseded by the retried step', () => {
+  const c = new Conversation()
+  c.event('message_end', { message: { ...assistant(text('partial')), stopReason: 'error' } })
+  c.event('run_end', { ...cursor, status: 'failed' })
+  c.event('run_resume', cursor)
+  c.event('step_start', cursor)
+  c.event('message_end', { message: assistant(text('final')) })
+  assert.deepEqual(c.rows.map(r => r.text), ['final'])
+})
+
+test('output limit can resume without duplicating text, skipped tools or the continuation reminder', () => {
+  const message = { ...assistant(text('前半段'), tool('x')), stopReason: 'length' }
+  const skipped = { role: 'toolResult', ...start('x'), ...result, isError: true, details: { skipped: 'output_limit' } }
+  const run = { ...cursor, status: 'incomplete', endReason: 'output_limit' }
+  assert.equal(canResume(run), true)
+  for (const action of ['continue', 'regenerate']) {
+    const c = Conversation.restore({ messages: [message, skipped], pending_approvals: [], run })
+    assert.equal(c.rows[1].state, 'skipped')
+    c.event('run_resume', cursor)
+    c.event('step_start', cursor)
+    if (action === 'continue') {
+      c.event('message_start', { message })
+      c.event('message_end', { message })
+      c.event('message_end', { message: skipped })
+      c.event('step_start', { ...cursor, step: 2 })
+      c.event('message_end', { message: { role: 'user', content: '<system-reminder>Continue</system-reminder>' } })
+    }
+    c.event('message_end', { message: assistant(text('完成')) })
+    assert.deepEqual(c.rows.map(r => r.text ?? r.id), action === 'continue' ? ['前半段', 'x', '完成'] : ['完成'])
+  }
+})
+
+test('the registry has a safe fallback and accepts a local renderer', () => {
+  assert.equal(toolRenderer('__proto__').icon, 'wrench')
+  const renderer = { icon: 'file', label: 'notes' }
+  registerToolRenderer('example-notes', renderer)
+  assert.equal(toolRenderer('example-notes'), renderer)
+  for (const name of ['bash', 'powershell', 'shell', 'zsh']) assert.equal(toolRenderer(name).icon, 'terminal')
+})
+
+test('only adjacent calls in one assistant batch group, never writes or other steps', () => {
+  const c = new Conversation()
+  const edit = id => ({ ...tool(id), name: 'edit' })
+  const first = assistant(tool('a'), tool('b'), text('stop'), tool('c'), edit('d'), edit('e'), tool('f'))
+  for (const message of [first, assistant(tool('a'), tool('b'))]) {
+    c.event('step_start', cursor)
+    c.event('message_end', { message })
+  }
+  const timeline = new Timeline()
+  timeline.sync(c.rows, true)
+  assert.deepEqual(timeline.items.map(group => group.length), [2, 1, 1, 1, 1, 1, 2])
+  const [a, b] = timeline.items.at(-1)
+  c.event('approval_required', { tool_call_id: 'a', tool_name: 'read' })
+  c.event('tool_execution_end', { ...start('b'), result, isError: true })
+  assert.equal(groupState([a, b]), 'approval')
+  c.event('tool_execution_end', { ...start('a'), result })
+  assert.equal(groupState([a, b]), 'failed')
+  assert.equal(timeline.items[0][0].state, 'preparing')
+  assert.equal(c.rows.length, 9)
+})
+
+test('live and restored tool calls preserve rich results alongside text', () => {
+  const c = new Conversation()
+  const details = { diff: '-1 old\n+1 new', firstChangedLine: 1 }
+  const msg = { role: 'toolResult', ...start('a'), ...result, details }
+  const snapshot = Conversation.restore({ messages: [assistant(tool('a')), msg], pending_approvals: [] })
+  c.event('tool_execution_end', { ...start('a'), result: { ...result, details, structuredContent: { exit_code: 0 } } })
+  c.event('message_end', { message: msg })
+  assert.equal(c.rows.length, 1)
+  assert.equal(c.rows[0].structured.exit_code, 0)
+  for (const chat of [c, snapshot]) {
+    assert.equal(chat.rows[0].output, 'ok')
+    assert.deepEqual(chat.rows[0].details, details)
+  }
+})
+
+test('edit previews accept legacy arguments and multiple verified pairs only', () => {
+  const pair = { oldText: 'old', newText: 'new\nnext' }
+  assert.deepEqual(editPreview(pair), [['- old', '+ new', '+ next']])
+  assert.equal(editPreview({ edits: [pair, pair] }).length, 2)
+  assert.deepEqual(editPreview({ edits: [pair, {}] }), [])
+})
+
+test('search distinguishes hits, context, limits, empty results and failed tools', () => {
+  const row = { name: 'grep', state: 'done', output: 'C:\\src\\a.rs-9- before\nC:\\src\\a.rs:10: value:42: x\n\n[limit reached]' }
+  const parsed = searchResult(row)
+  assert.equal(parsed.limited, true)
+  assert.equal(parsed.entries[0].context, true)
+  assert.equal(parsed.entries[1].number, '10')
+  assert.equal(parsed.entries[1].text, 'value:42: x')
+  assert.equal(parsed.entries[1].path, 'C:\\src\\a.rs')
+  assert.match(parsed.summary, /1 个匹配行/)
+  assert.equal(searchResult({ ...row, state: 'failed' }), undefined)
+  assert.equal(searchResult({ ...row, output: 'No matches found' }).entries.length, 0)
+  assert.equal(searchResult({ name: 'find', state: 'done', output: 'a.rs\nb.rs' }).entries.length, 2)
+})
+
+test('terminal snapshots replace prior output, show a bounded tail and retain raw text', () => {
+  const c = new Conversation()
+  for (const output of ['first', 'first\n\x1b[32mnext\x1b[0m']) {
+    c.event('tool_execution_update', { ...start('a'), partialResult: { content: [text(output)] } })
+  }
+  assert.equal(terminalTail(c.rows[0].output), 'first\nnext')
+  assert.match(c.rows[0].output, /\x1b/)
+  assert.equal(terminalTail('line\n'.repeat(100)).split('\n').length, 12)
+})
+
+test('a reader can page through thousands of messages while streaming stays at the tail', () => {
+  const rows = Array.from({ length: 2000 }, (_, n) => ({ kind: 'text', text: String(n) }))
+  const t = new Timeline()
+  t.sync(rows, true)
+  assert.equal(t.start, 2000 - pageSize)
+  t.earlier()
+  t.earlier()
+  const window = [t.start, t.end]
+  rows.push({ kind: 'user', text: 'new' })
+  t.sync(rows, false)
+  assert.deepEqual([t.start, t.end], window)
+  assert.equal(t.items.length, 2001)
+  t.jump(30)
+  assert.equal(t.start, 0)
+  while (t.end < t.items.length) {
+    t.later()
+    assert.ok(t.end - t.start <= pageSize * 2)
+  }
+  rows.length = 20
+  t.sync(rows, true)
+  assert.deepEqual([t.start, t.end], [0, 20])
+})
+
+test('demo approval gates the terminal and leaves each tool in the trace', () => {
+  for (const decision of ['approve', 'reject']) {
+    const c = new Conversation()
+    const events = playback()
+    let next = events.next()
+    while (!next.done) {
+      const [, type, data] = next.value
+      c.event(type, data)
+      next = events.next(type === 'approval_required' ? decision : undefined)
+    }
+    const accepted = decision === 'approve'
+    assert.equal(c.rows.some(r => r.name === 'bash'), accepted)
+    assert.equal(c.rows.find(r => r.name === 'edit').state, accepted ? 'done' : 'failed')
+    assert.equal(c.run.status, 'completed')
+    assert.equal(demoTurns(c)[0].steps.flatMap(s => s.calls).length, accepted ? 6 : 5)
+  }
+})

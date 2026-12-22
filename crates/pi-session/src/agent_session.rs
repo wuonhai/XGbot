@@ -361,6 +361,15 @@ pub struct AgentSession {
 
 impl AgentSession {
     pub fn new(config: AgentSessionConfig) -> Result<Self, SessionError> {
+        Self::build(config, true)
+    }
+
+    /// The host derives reminders from its durable step receipts.
+    pub fn new_with_external_loop_guard(config: AgentSessionConfig) -> Result<Self, SessionError> {
+        Self::build(config, false)
+    }
+
+    fn build(config: AgentSessionConfig, local_reminders: bool) -> Result<Self, SessionError> {
         let static_system_prompt = config.system_prompt.clone();
 
         let initial_ctx = config.session_manager.build_session_context();
@@ -413,7 +422,7 @@ impl AgentSession {
         let stream_fn = config.stream_fn.unwrap_or_else(stream_simple_fn);
 
         // Compose external `after_tool_call` (runs FIRST, e.g. SpillPolicy) with `RepeatToolReminder` (runs SECOND).
-        let ext_after_tool = config.after_tool_call;
+        let ext_after_tool = config.after_tool_call.clone();
         let repeat_for_hook = Arc::clone(&repeat_reminder);
         let composed_after_tool: AfterToolCallHook = Arc::new(move |ctx, sig| {
             let ext = ext_after_tool.clone();
@@ -660,7 +669,11 @@ impl AgentSession {
             convert_to_llm: Some(convert_to_llm),
             stream_fn: Some(stream_fn),
             get_api_key,
-            after_tool_call: Some(composed_after_tool),
+            after_tool_call: if local_reminders {
+                Some(composed_after_tool)
+            } else {
+                config.after_tool_call
+            },
             prepare_request: Some(prepare_request),
             session_id: Some(session_id),
             ..Default::default()
@@ -1005,6 +1018,7 @@ impl AgentSession {
             // Recovery exhausted or could not shrink -> persist the overflow assistant error
             let mut sm = self.session_manager.lock().expect("session manager lock");
             sm.append_message(AgentMessage::from(err_asst))?;
+            drop(sm);
             self.sync_after_run();
             return Ok(());
         }
@@ -1060,6 +1074,23 @@ impl AgentSession {
             .reset();
         let prepared_input = self.apply_diff_gated_runtime_reminders(input.into());
         self.agent.prompt(prepared_input).await?;
+        self.handle_post_run_and_overflow().await
+    }
+
+    /// Restore an exact prepared step on a new branch. The failed suffix
+    /// remains inspectable but is never fed back to the model.
+    pub async fn resume_step(
+        &self,
+        leaf: &str,
+        messages: Vec<AgentMessage>,
+        recovery: pi_agent::StepRecovery,
+    ) -> Result<(), SessionError> {
+        self.session_manager
+            .lock()
+            .expect("session manager lock")
+            .branch(leaf)?;
+        self.agent.replace_messages(messages);
+        self.agent.resume_step(recovery).await?;
         self.handle_post_run_and_overflow().await
     }
 

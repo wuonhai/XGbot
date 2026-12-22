@@ -270,10 +270,18 @@ async fn run_loop(
         None => Vec::new(),
     };
 
-    loop {
+    'run: loop {
         let mut has_more_tool_calls = true;
 
         while has_more_tool_calls || !pending_messages.is_empty() {
+            if let Some(recorder) = &config.step_recorder {
+                let saved = config.recovery.as_ref();
+                if saved.is_none_or(|r| r.answer.is_none())
+                    && !recorder.pre_step(saved.is_some())?
+                {
+                    break 'run;
+                }
+            }
             let mut prepared_messages: Vec<AgentMessage> = Vec::new();
             if let Some(prev_turn) = last_completed_turn.take() {
                 if let Some(prepare_next) = &config.prepare_next_turn {
@@ -316,7 +324,12 @@ async fn run_loop(
                 new_messages.push(message);
             }
 
-            if let Some(prepare_req) = &config.prepare_request {
+            let mut recovery = config.recovery.take();
+            if let Some(prepare_req) = config
+                .prepare_request
+                .as_ref()
+                .filter(|_| recovery.is_none())
+            {
                 let req_ctx = PrepareRequestContext {
                     context: current_context.clone(),
                     model: config.model.clone(),
@@ -337,14 +350,34 @@ async fn run_loop(
                 }
             }
 
-            let message = stream_assistant_response(
-                current_context,
-                &config,
-                signal.clone(),
-                Arc::clone(&emit),
-                Arc::clone(&stream_function),
-            )
-            .await?;
+            let frozen = recovery.as_mut().map(|saved| {
+                config.reasoning = PiThinkingLevel::try_from(saved.thinking).ok();
+                std::mem::take(&mut saved.input)
+            });
+            let message = if let Some(saved) = recovery.as_ref().and_then(|s| s.answer.as_ref()) {
+                let message = AgentMessage::from(saved.clone());
+                emit(AgentEvent::MessageStart {
+                    message: message.clone(),
+                })
+                .await;
+                current_context.messages.push(message.clone());
+                emit(AgentEvent::MessageEnd { message }).await;
+                saved.clone()
+            } else {
+                let Some(answer) = stream_assistant_response(
+                    current_context,
+                    frozen,
+                    &config,
+                    signal.clone(),
+                    Arc::clone(&emit),
+                    Arc::clone(&stream_function),
+                )
+                .await?
+                else {
+                    break 'run;
+                };
+                answer
+            };
             new_messages.push(AgentMessage::from(message.clone()));
 
             if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
@@ -381,19 +414,16 @@ async fn run_loop(
             let mut tool_results: Vec<ToolResultMessage> = Vec::new();
             has_more_tool_calls = false;
             if !tool_calls.is_empty() {
-                let batch = if message.stop_reason == StopReason::Length {
-                    fail_tool_calls_from_truncated_message(&tool_calls, Arc::clone(&emit)).await
-                } else {
-                    execute_tool_calls(
-                        current_context,
-                        &message,
-                        &tool_calls,
-                        &config,
-                        signal.clone(),
-                        Arc::clone(&emit),
-                    )
-                    .await
-                };
+                let batch = execute_tool_calls(
+                    current_context,
+                    &message,
+                    &tool_calls,
+                    &config,
+                    recovery.as_ref(),
+                    signal.clone(),
+                    &emit,
+                )
+                .await;
                 has_more_tool_calls = !batch.terminate;
                 for result in batch.messages {
                     current_context
@@ -415,6 +445,7 @@ async fn run_loop(
                 None => None,
             };
             last_completed_turn = Some(completed);
+            let truncated = message.stop_reason == StopReason::Length;
 
             emit(AgentEvent::TurnEnd {
                 message: AgentMessage::from(message),
@@ -422,7 +453,18 @@ async fn run_loop(
             })
             .await;
 
-            if decision == Some(AgentTurnDecision::End) {
+            // Managed turns settle a truncated answer before accepting a new request.
+            // Standalone Pi loops retain their automatic retry for skipped tool calls.
+            let continuation = recovery.and_then(|saved| saved.continuation);
+            let output_limit =
+                truncated && config.step_recorder.is_some() && continuation.is_none();
+            if output_limit
+                || decision == Some(AgentTurnDecision::End)
+                || config
+                    .step_recorder
+                    .as_ref()
+                    .is_some_and(|r| r.must_pause())
+            {
                 emit(AgentEvent::AgentEnd {
                     messages: new_messages.clone(),
                 })
@@ -435,6 +477,7 @@ async fn run_loop(
                 Some(f) => f().await,
                 None => Vec::new(),
             };
+            pending_messages.extend(continuation);
             if has_more_tool_calls || !pending_messages.is_empty() {
                 explicit_continuation = false;
             }
@@ -577,22 +620,33 @@ fn declare_tool_changes(
 
 async fn stream_assistant_response(
     context: &mut AgentContext,
+    frozen: Option<pi_ai::TranscriptContext>,
     config: &AgentLoopConfig,
     signal: Option<AbortSignal>,
     emit: AgentEventSink,
     stream_function: StreamFn,
-) -> Result<AssistantMessage, PiAgentError> {
-    let mut messages = context.messages.clone();
-    if let Some(transform) = &config.transform_context {
-        messages = transform(messages, signal.clone()).await;
-    }
-
-    let llm_messages = (config.convert_to_llm)(messages).await;
-    let llm_context = normalize_context(&Context {
-        system_prompt: None,
-        messages: llm_messages,
-        tools: None,
-    });
+) -> Result<Option<AssistantMessage>, PiAgentError> {
+    let requested_thinking = config
+        .reasoning
+        .map(Into::into)
+        .unwrap_or(ThinkingLevel::Off);
+    let mut llm_context = if let Some(saved) = frozen {
+        saved
+    } else {
+        let mut messages = context.messages.clone();
+        if let Some(transform) = &config.transform_context {
+            messages = transform(messages, signal.clone()).await;
+        }
+        let mut input = normalize_context(&Context {
+            system_prompt: None,
+            messages: (config.convert_to_llm)(messages).await,
+            tools: None,
+        });
+        if let Some(recorder) = &config.step_recorder {
+            recorder.request(context, &mut input, requested_thinking)?;
+        }
+        input
+    };
 
     let resolved_api_key = match &config.get_api_key {
         Some(f) => f(config.model.provider.clone())
@@ -632,21 +686,61 @@ async fn stream_assistant_response(
         thinking_budgets: config.thinking_budgets.clone(),
     };
 
-    let response = stream_function(config.model.clone(), llm_context, Some(stream_options)).await?;
-    let requested_thinking = config
-        .reasoning
-        .map(Into::into)
-        .unwrap_or(ThinkingLevel::Off);
+    loop {
+        if let Some(recorder) = &config.step_recorder {
+            if !recorder.dispatch_model()? {
+                return Ok(None);
+            }
+        }
+        let response = stream_function(
+            config.model.clone(),
+            llm_context,
+            Some(stream_options.clone()),
+        )
+        .await?;
+        let mut final_msg = read_attempt(&response, &emit).await;
+        final_msg.thinking_level = Some(requested_thinking);
+        if let Some(recorder) = &config.step_recorder {
+            if pi_ai::is_empty_stop_response(&final_msg) {
+                final_msg.stop_reason = StopReason::Error;
+                final_msg.error_message = Some("Provider returned an empty response".into());
+            }
+            recorder.answer(&final_msg)?;
+            if final_msg.stop_reason == StopReason::Error {
+                let signal = stream_options.base.signal.clone();
+                if let Some(input) = recorder.retry_model(&final_msg, signal.clone()).await? {
+                    if !recorder.pre_step(true)? {
+                        return Ok(None);
+                    }
+                    llm_context = input;
+                    continue;
+                }
+                if signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+                    final_msg.stop_reason = StopReason::Aborted;
+                }
+            }
+        }
 
-    let mut has_partial = false;
-    let mut added_partial = false;
+        // Only the terminal attempt belongs to the conversation. Streaming
+        // snapshots are already delivered to listeners through MessageUpdate.
+        context.messages.push(AgentMessage::from(final_msg.clone()));
+        emit(AgentEvent::MessageEnd {
+            message: AgentMessage::from(final_msg.clone()),
+        })
+        .await;
+        return Ok(Some(final_msg));
+    }
+}
 
+async fn read_attempt(
+    response: &pi_ai::AssistantMessageEventStream,
+    emit: &AgentEventSink,
+) -> AssistantMessage {
+    let mut started = false;
     while let Some(event) = response.next_event().await {
         match &event {
             AssistantMessageEvent::Start { partial } => {
-                has_partial = true;
-                context.messages.push(AgentMessage::from(partial.clone()));
-                added_partial = true;
+                started = true;
                 emit(AgentEvent::MessageStart {
                     message: AgentMessage::from(partial.clone()),
                 })
@@ -661,59 +755,25 @@ async fn stream_assistant_response(
             | AssistantMessageEvent::ToolcallStart { partial, .. }
             | AssistantMessageEvent::ToolcallDelta { partial, .. }
             | AssistantMessageEvent::ToolcallEnd { partial, .. } => {
-                if has_partial {
-                    let partial_clone = partial.clone();
-                    if let Some(last) = context.messages.last_mut() {
-                        *last = AgentMessage::from(partial_clone.clone());
-                    }
+                if started {
                     emit(AgentEvent::MessageUpdate {
-                        message: AgentMessage::from(partial_clone),
+                        message: AgentMessage::from(partial.clone()),
                         assistant_message_event: event,
                     })
                     .await;
                 }
             }
-            AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. } => {
-                let mut final_msg = response.result().await;
-                final_msg.thinking_level = Some(requested_thinking);
-                if added_partial {
-                    if let Some(last) = context.messages.last_mut() {
-                        *last = AgentMessage::from(final_msg.clone());
-                    }
-                } else {
-                    context.messages.push(AgentMessage::from(final_msg.clone()));
-                    emit(AgentEvent::MessageStart {
-                        message: AgentMessage::from(final_msg.clone()),
-                    })
-                    .await;
-                }
-                emit(AgentEvent::MessageEnd {
-                    message: AgentMessage::from(final_msg.clone()),
-                })
-                .await;
-                return Ok(final_msg);
-            }
+            AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. } => break,
         }
     }
-
-    let mut final_msg = response.result().await;
-    final_msg.thinking_level = Some(requested_thinking);
-    if added_partial {
-        if let Some(last) = context.messages.last_mut() {
-            *last = AgentMessage::from(final_msg.clone());
-        }
-    } else {
-        context.messages.push(AgentMessage::from(final_msg.clone()));
+    let answer = response.result().await;
+    if !started {
         emit(AgentEvent::MessageStart {
-            message: AgentMessage::from(final_msg.clone()),
+            message: AgentMessage::from(answer.clone()),
         })
         .await;
     }
-    emit(AgentEvent::MessageEnd {
-        message: AgentMessage::from(final_msg.clone()),
-    })
-    .await;
-    Ok(final_msg)
+    answer
 }
 
 struct ExecutedToolCallBatch {
@@ -721,252 +781,199 @@ struct ExecutedToolCallBatch {
     terminate: bool,
 }
 
-async fn fail_tool_calls_from_truncated_message(
-    tool_calls: &[AgentToolCall],
-    emit: AgentEventSink,
-) -> ExecutedToolCallBatch {
-    let mut messages = Vec::with_capacity(tool_calls.len());
-    for tool_call in tool_calls {
-        emit(AgentEvent::ToolExecutionStart {
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            args: JsonValue::Object(tool_call.arguments.clone()),
-        })
-        .await;
-        let finalized = AgentToolCallOutcome {
-            tool_call: tool_call.clone(),
-            result: create_error_tool_result(format!(
-                "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
-                tool_call.name
-            )),
-            is_error: true,
-            duration_ms: None,
-        };
-        emit_tool_execution_end(&finalized, &emit).await;
-        let tool_result_msg = create_tool_result_message(&finalized);
-        emit_tool_result_message(&tool_result_msg, &emit).await;
-        messages.push(tool_result_msg);
-    }
-    ExecutedToolCallBatch {
-        messages,
-        terminate: false,
-    }
-}
+// Plan from the original call sequence, including saved results. A replayed
+// exclusive call must still separate the read groups on either side of it.
+const MAX_PARALLEL_TOOL_CALLS: usize = 4;
 
-async fn execute_tool_calls(
-    current_context: &AgentContext,
-    assistant_message: &AssistantMessage,
-    tool_calls: &[AgentToolCall],
-    config: &AgentLoopConfig,
-    signal: Option<AbortSignal>,
-    emit: AgentEventSink,
-) -> ExecutedToolCallBatch {
-    let has_sequential_tool = tool_calls.iter().any(|tc| {
-        current_context
-            .tools
-            .iter()
-            .find(|t| t.name() == tc.name)
-            .and_then(|t| t.execution_mode())
-            == Some(ToolExecutionMode::Sequential)
-    });
-    let hooks = ToolCallHooks::from_config(config);
-    if config.tool_execution == Some(ToolExecutionMode::Sequential) || has_sequential_tool {
-        execute_tool_calls_sequential(
-            current_context,
-            assistant_message,
-            tool_calls,
-            &hooks,
-            signal,
-            emit,
-        )
-        .await
-    } else {
-        execute_tool_calls_parallel(
-            current_context,
-            assistant_message,
-            tool_calls,
-            &hooks,
-            signal,
-            emit,
-        )
-        .await
-    }
-}
-
-async fn execute_tool_calls_sequential(
-    current_context: &AgentContext,
-    assistant_message: &AssistantMessage,
-    tool_calls: &[AgentToolCall],
-    hooks: &ToolCallHooks,
-    signal: Option<AbortSignal>,
-    emit: AgentEventSink,
-) -> ExecutedToolCallBatch {
-    let mut finalized_calls = Vec::with_capacity(tool_calls.len());
-    let mut messages = Vec::with_capacity(tool_calls.len());
-
-    for tool_call in tool_calls {
-        emit(AgentEvent::ToolExecutionStart {
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            args: JsonValue::Object(tool_call.arguments.clone()),
-        })
-        .await;
-
-        let preparation = prepare_tool_call(
-            current_context,
-            assistant_message,
-            tool_call,
-            hooks,
-            signal.clone(),
-            &current_context.tools,
-        )
-        .await;
-
-        let finalized = match preparation {
-            ToolPreparation::Immediate { result, is_error } => AgentToolCallOutcome {
-                tool_call: tool_call.clone(),
-                result,
-                is_error,
-                duration_ms: None,
-            },
-            ToolPreparation::Prepared(prepared) => {
-                let executed = execute_prepared_tool_call(
-                    &prepared,
-                    signal.clone(),
-                    Some(emit_tool_execution_update(tool_call.clone(), Arc::clone(&emit))),
-                )
-                .await;
-                finalize_executed_tool_call(
-                    current_context,
-                    assistant_message,
-                    &prepared,
-                    executed,
-                    hooks,
-                    signal.clone(),
-                )
-                .await
-            }
-        };
-
-        emit_tool_execution_end(&finalized, &emit).await;
-        let tool_result_msg = create_tool_result_message(&finalized);
-        emit_tool_result_message(&tool_result_msg, &emit).await;
-        finalized_calls.push(finalized);
-        messages.push(tool_result_msg);
-    }
-
-    ExecutedToolCallBatch {
-        messages,
-        terminate: should_terminate_tool_batch(&finalized_calls),
-    }
-}
-
-enum ParallelSlot {
-    Done(Box<AgentToolCallOutcome>),
+enum ToolSlot {
+    Settled(Box<ToolResultMessage>, bool),
     Run(Box<PreparedToolCall>),
 }
 
-async fn execute_tool_calls_parallel(
-    current_context: &AgentContext,
-    assistant_message: &AssistantMessage,
-    tool_calls: &[AgentToolCall],
-    hooks: &ToolCallHooks,
+async fn execute_tool_calls(
+    context: &AgentContext,
+    answer: &AssistantMessage,
+    calls: &[AgentToolCall],
+    config: &AgentLoopConfig,
+    recovery: Option<&crate::StepRecovery>,
     signal: Option<AbortSignal>,
-    emit: AgentEventSink,
+    emit: &AgentEventSink,
 ) -> ExecutedToolCallBatch {
-    let mut slots = Vec::with_capacity(tool_calls.len());
-
-    for tool_call in tool_calls {
-        emit(AgentEvent::ToolExecutionStart {
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            args: JsonValue::Object(tool_call.arguments.clone()),
-        })
-        .await;
-
-        let preparation = prepare_tool_call(
-            current_context,
-            assistant_message,
-            tool_call,
-            hooks,
-            signal.clone(),
-            &current_context.tools,
-        )
-        .await;
-
-        match preparation {
-            ToolPreparation::Immediate { result, is_error } => {
-                let finalized = AgentToolCallOutcome {
-                    tool_call: tool_call.clone(),
-                    result,
-                    is_error,
-                    duration_ms: None,
-                };
-                emit_tool_execution_end(&finalized, &emit).await;
-                slots.push(ParallelSlot::Done(Box::new(finalized)));
+    let hooks = ToolCallHooks::from_config(config);
+    let parallel = |call: &AgentToolCall| {
+        config.tool_execution != Some(ToolExecutionMode::Sequential)
+            && context
+                .tools
+                .iter()
+                .find(|tool| tool.name() == call.name)
+                .and_then(|tool| tool.execution_mode())
+                == Some(ToolExecutionMode::Parallel)
+    };
+    let mut messages = Vec::with_capacity(calls.len());
+    let mut terminate = !calls.is_empty();
+    let mut remaining = calls;
+    while !remaining.is_empty() {
+        // Only prepare the current window. An approval, an unknown effect or a
+        // journal fault cannot be overtaken by a later exclusive operation.
+        let width = remaining
+            .iter()
+            .take(MAX_PARALLEL_TOOL_CALLS)
+            .take_while(|tc| parallel(tc))
+            .count()
+            .max(1);
+        // Receipts and skipped truncated calls never need a dispatch permit.
+        let saved = |c: &AgentToolCall| recovery.is_some_and(|r| r.results.contains_key(&c.id));
+        let width =
+            if answer.stop_reason == StopReason::Length || remaining[..width].iter().all(saved) {
+                width
+            } else {
+                let allowance = config
+                    .step_recorder
+                    .as_ref()
+                    .map_or(width, |r| r.tool_window());
+                remaining[..width]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| !saved(c))
+                    .nth(allowance.min(width))
+                    .map_or(width, |(index, _)| index)
+            };
+        // A group may start with settled receipts even when no new call fits.
+        if width == 0 {
+            break;
+        }
+        let (group, rest) = remaining.split_at(width);
+        remaining = rest;
+        let mut slots = Vec::with_capacity(width);
+        for call in group {
+            if let Some((receipt, stop)) = recovery.and_then(|s| s.results.get(&call.id)) {
+                slots.push(ToolSlot::Settled(Box::new(receipt.clone()), *stop));
+                continue;
             }
-            ToolPreparation::Prepared(prepared) => {
-                slots.push(ParallelSlot::Run(Box::new(prepared)));
+            let truncated = answer.stop_reason == StopReason::Length;
+            let skip = config.step_recorder.as_ref().and_then(|r| r.skip_tool());
+            if truncated || skip.is_none() {
+                emit(AgentEvent::ToolExecutionStart {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    args: JsonValue::Object(call.arguments.clone()),
+                })
+                .await;
+            }
+            let preparation = if truncated {
+                ToolPreparation::Immediate {
+                    result: create_error_tool_result(format!(
+                        "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+                        call.name
+                    )).with_details(serde_json::json!({"skipped": "output_limit"})),
+                    is_error: true,
+                }
+            } else if let Some(result) = skip {
+                ToolPreparation::Immediate {
+                    result,
+                    is_error: true,
+                }
+            } else {
+                prepare_tool_call(
+                    context,
+                    answer,
+                    call,
+                    &hooks,
+                    signal.clone(),
+                    &context.tools,
+                )
+                .await
+            };
+            match preparation {
+                ToolPreparation::Immediate { result, is_error } => {
+                    let outcome = AgentToolCallOutcome {
+                        tool_call: call.clone(),
+                        result,
+                        is_error,
+                        duration_ms: None,
+                    };
+                    emit_tool_execution_end(&outcome, emit).await;
+                    slots.push(ToolSlot::Settled(
+                        Box::new(create_tool_result_message(&outcome)),
+                        outcome.result.terminate == Some(true),
+                    ));
+                }
+                ToolPreparation::Prepared(tool) => slots.push(ToolSlot::Run(Box::new(tool))),
             }
         }
-    }
 
-    let futures = slots.into_iter().map(|slot| {
-        let current_context = current_context.clone();
-        let assistant_message = assistant_message.clone();
-        let hooks = hooks.clone();
-        let signal = signal.clone();
-        let emit = Arc::clone(&emit);
-        async move {
-            match slot {
-                ParallelSlot::Done(finalized) => *finalized,
-                ParallelSlot::Run(prepared) => {
-                    if signal.as_ref().is_some_and(AbortSignal::is_aborted) {
-                        let finalized = AgentToolCallOutcome {
-                            tool_call: prepared.tool_call.clone(),
-                            result: create_error_tool_result("Operation aborted".to_string()),
-                            is_error: true,
-                            duration_ms: None,
-                        };
-                        emit_tool_execution_end(&finalized, &emit).await;
-                        return finalized;
+        let pending = slots.into_iter().map(|slot| async {
+            let prepared = match slot {
+                ToolSlot::Settled(message, stop) => return Some((*message, stop)),
+                ToolSlot::Run(tool) => tool,
+            };
+            let outcome = if signal.as_ref().is_some_and(AbortSignal::is_aborted) {
+                AgentToolCallOutcome {
+                    tool_call: prepared.tool_call.clone(),
+                    result: create_error_tool_result("Operation aborted".into()),
+                    is_error: true,
+                    duration_ms: None,
+                }
+            } else {
+                let executed = execute_prepared_tool_call(
+                    &prepared,
+                    signal.clone(),
+                    Some(emit_tool_execution_update(
+                        prepared.tool_call.clone(),
+                        Arc::clone(emit),
+                    )),
+                )
+                .await;
+                if let Some(recorder) = config
+                    .step_recorder
+                    .as_ref()
+                    .filter(|r| r.tool_deferred(&prepared.tool_call.id))
+                {
+                    // A pause parks the call. An interruption settles it without
+                    // invoking post-execution hooks for an effect that never ran.
+                    AgentToolCallOutcome {
+                        tool_call: prepared.tool_call.clone(),
+                        result: recorder.skip_tool()?,
+                        is_error: true,
+                        duration_ms: None,
                     }
-                    let executed = execute_prepared_tool_call(
-                        &prepared,
-                        signal.clone(),
-                        Some(emit_tool_execution_update(
-                            prepared.tool_call.clone(),
-                            Arc::clone(&emit),
-                        )),
-                    )
-                    .await;
-                    let finalized = finalize_executed_tool_call(
-                        &current_context,
-                        &assistant_message,
+                } else {
+                    finalize_executed_tool_call(
+                        context,
+                        answer,
                         &prepared,
                         executed,
                         &hooks,
-                        signal,
+                        signal.clone(),
                     )
-                    .await;
-                    emit_tool_execution_end(&finalized, &emit).await;
-                    finalized
+                    .await
                 }
-            }
+            };
+            emit_tool_execution_end(&outcome, emit).await;
+            Some((
+                create_tool_result_message(&outcome),
+                outcome.result.terminate == Some(true),
+            ))
+        });
+
+        // Completion events and durable receipts are immediate. The model sees
+        // messages in declaration order, including any replayed receipts.
+        for (message, stop) in join_all(pending).await.into_iter().flatten() {
+            emit_tool_result_message(&message, emit).await;
+            messages.push(message);
+            terminate &= stop;
         }
-    });
-
-    let ordered_finalized = join_all(futures).await;
-    let mut messages = Vec::with_capacity(ordered_finalized.len());
-    for finalized in &ordered_finalized {
-        let tool_result_msg = create_tool_result_message(finalized);
-        emit_tool_result_message(&tool_result_msg, &emit).await;
-        messages.push(tool_result_msg);
+        if config
+            .step_recorder
+            .as_ref()
+            .is_some_and(|r| r.must_pause())
+        {
+            break;
+        }
     }
-
     ExecutedToolCallBatch {
         messages,
-        terminate: should_terminate_tool_batch(&ordered_finalized),
+        terminate,
     }
 }
 
@@ -988,13 +995,6 @@ struct ExecutedToolCallOutcome {
     result: AgentToolResult,
     is_error: bool,
     duration_ms: u64,
-}
-
-fn should_terminate_tool_batch(finalized_calls: &[AgentToolCallOutcome]) -> bool {
-    !finalized_calls.is_empty()
-        && finalized_calls
-            .iter()
-            .all(|finalized| finalized.result.terminate == Some(true))
 }
 
 fn prepare_tool_call_arguments(

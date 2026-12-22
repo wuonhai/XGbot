@@ -214,12 +214,17 @@ pub fn deepseek_retry_delay_ms(attempt: u32) -> u64 {
     )
 }
 
+/// Quota/billing failures must not be retried on a generic rate-limit status.
+pub fn is_provider_limit_error(message: &str) -> bool {
+    NON_RETRYABLE_PROVIDER_LIMIT_PATTERN.is_match(message)
+}
+
 /// Classifies whether a raw provider error message represents a transient retryable error.
 pub fn is_retryable_provider_error(error_message: &str) -> bool {
     if error_message.is_empty() {
         return false;
     }
-    if NON_RETRYABLE_PROVIDER_LIMIT_PATTERN.is_match(error_message) {
+    if is_provider_limit_error(error_message) {
         return false;
     }
     RETRYABLE_PROVIDER_ERROR_PATTERN.is_match(error_message)
@@ -487,7 +492,7 @@ pub fn parse_retry_after_ms(headers: &HashMap<String, String>) -> Option<f64> {
     None
 }
 
-fn is_retryable_http_error(status: Option<u16>, headers: &HashMap<String, String>) -> bool {
+pub fn is_retryable_http_error(status: Option<u16>, headers: &HashMap<String, String>) -> bool {
     if let Some(should) = header_ci(headers, "x-should-retry") {
         if should.eq_ignore_ascii_case("true") {
             return true;

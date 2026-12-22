@@ -300,12 +300,19 @@ pub trait AgentTool: Send + Sync {
         None
     }
 
+    /// Optional cooperative execution limit. The host waits for the tool to
+    /// settle after signalling cancellation, even if the deadline has passed.
+    fn timeout_ms(&self) -> Option<u64> {
+        None
+    }
+
     /// Optional recovery policy for durable effects.
     fn replay(&self) -> Option<ToolReplayPolicy> {
         None
     }
 
-    /// Optional per-tool execution mode override (`sequential` vs `parallel`).
+    /// Only an explicit Parallel permits overlap with adjacent parallel calls.
+    /// A missing mode is exclusive. Replay safety is a separate contract.
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
         None
     }
@@ -323,6 +330,20 @@ pub trait AgentTool: Send + Sync {
         signal: Option<AbortSignal>,
         on_update: Option<AgentToolUpdateCallback>,
     ) -> Result<AgentToolResult, String>;
+
+    /// Hosts with a durable call journal supply a stable key scoped to this
+    /// session, turn, step and call. External systems that support idempotency
+    /// can accept it unchanged. The model-facing call id remains unmodified.
+    async fn execute_effect(
+        &self,
+        _effect_key: &str,
+        tool_call_id: String,
+        params: JsonValue,
+        signal: Option<AbortSignal>,
+        on_update: Option<AgentToolUpdateCallback>,
+    ) -> Result<AgentToolResult, String> {
+        self.execute(tool_call_id, params, signal, on_update).await
+    }
 
     /// Convert to a model-facing [`pi_ai::Tool`] declaration (stripping runtime-only metadata).
     fn to_tool(&self) -> Tool {
@@ -654,9 +675,86 @@ pub type AfterToolCallHook = Arc<
 >;
 pub type MissingToolErrorFn = Arc<dyn Fn(&AgentToolCall) -> Option<String> + Send + Sync>;
 
+/// Delivery boundaries already polled by the agent loop.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxKind {
+    Interrupt,
+    Steer,
+    FollowUp,
+}
+
+/// Fail closed at model boundaries. Implementations must commit the request before
+/// returning and commit a completed answer before any tool is dispatched.
+pub trait StepRecorder: Send + Sync {
+    /// Before preparing a new step or retrying its frozen input. Never on answer replay.
+    fn pre_step(&self, _retry: bool) -> Result<bool, PiAgentError> {
+        Ok(true)
+    }
+    /// Final admission immediately before invoking the provider.
+    fn dispatch_model(&self) -> Result<bool, PiAgentError> {
+        Ok(true)
+    }
+    /// After a failed answer is durable, the host may admit a new attempt
+    /// and return the original frozen input. No new step or inbox poll.
+    fn retry_model<'a>(
+        &'a self,
+        _answer: &'a AssistantMessage,
+        _signal: Option<AbortSignal>,
+    ) -> BoxFuture<'a, Result<Option<TranscriptContext>, PiAgentError>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// Limit the next group of unsatisfied calls. Zero leaves it pending.
+    fn tool_window(&self) -> usize {
+        usize::MAX
+    }
+    /// Settle unstarted calls with a durable synthetic receipt when directed by the host.
+    fn skip_tool(&self) -> Option<AgentToolResult> {
+        None
+    }
+    /// The host parked a call while awaiting approval, before execution.
+    fn tool_deferred(&self, _id: &str) -> bool {
+        false
+    }
+
+    /// Claim one durable message. Only a committed request consumes it.
+    fn claim_inbox(&self, _kind: InboxKind) -> Option<AgentMessage> {
+        None
+    }
+
+    /// Finalize and persist exactly the transcript passed to the provider adapter.
+    /// Request-only additions must not mutate the continuing conversation.
+    fn request(
+        &self,
+        context: &AgentContext,
+        input: &mut TranscriptContext,
+        thinking: ThinkingLevel,
+    ) -> Result<(), PiAgentError>;
+    fn answer(&self, answer: &AssistantMessage) -> Result<(), PiAgentError>;
+
+    /// Pause between tool groups or before the next request if effects are uncertain.
+    fn must_pause(&self) -> bool {
+        false
+    }
+}
+
+/// A single previously prepared model request. Completed calls are projected
+/// back into the conversation without executing tools or running hooks again.
+#[derive(Clone, Default)]
+pub struct StepRecovery {
+    pub input: TranscriptContext,
+    pub thinking: ThinkingLevel,
+    pub answer: Option<AssistantMessage>,
+    /// Already accepted continuation of a truncated answer, for the next step only.
+    pub continuation: Option<AgentMessage>,
+    pub results: std::collections::HashMap<String, (ToolResultMessage, bool)>,
+}
+
 /// Configuration for the low-level agent loop (`agent_loop`, `agent_loop_continue`, `run_agent_loop`, `run_agent_loop_continue`).
 #[derive(Clone)]
 pub struct AgentLoopConfig {
+    pub step_recorder: Option<Arc<dyn StepRecorder>>,
+    pub recovery: Option<StepRecovery>,
     pub model: Model,
     pub convert_to_llm: ConvertToLlmFn,
     pub transform_context: Option<TransformContextFn>,
@@ -699,6 +797,8 @@ pub struct AgentLoopConfig {
 impl AgentLoopConfig {
     pub fn new(model: Model, convert_to_llm: ConvertToLlmFn) -> Self {
         Self {
+            step_recorder: None,
+            recovery: None,
             model,
             convert_to_llm,
             transform_context: None,

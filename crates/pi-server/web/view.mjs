@@ -1,0 +1,384 @@
+import { $, el, icon, button } from './dom.mjs'
+import { active } from './events.mjs'
+import { Timeline } from './timeline.mjs'
+import { groupState, toolBody, toolRenderer } from './tools.mjs'
+
+let toastTimer
+export function toast(message) {
+  const node = $('#toast')
+  node.textContent = message
+  node.hidden = false
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => node.hidden = true, 3500)
+}
+
+function copy(text) {
+  const node = button('', async () => {
+    try {
+      await navigator.clipboard.writeText(text)
+      node.replaceChildren(icon('check'))
+      setTimeout(() => node.replaceChildren(icon('copy')), 1400)
+    } catch { toast('无法访问剪贴板，请选中文本复制') }
+  }, 'icon', 'copy')
+  node.title = '复制'
+  node.setAttribute('aria-label', '复制')
+  return node
+}
+
+// Small text-only Markdown subset. No raw HTML, image requests or dynamic markup.
+function inline(parent, text) {
+  const tokens = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/gi
+  let last = 0
+  for (const m of text.matchAll(tokens)) {
+    parent.append(text.slice(last, m.index))
+    const node = el(m[1] ? 'code' : m[2] ? 'strong' : 'a', '', m[1] || m[2] || m[3])
+    if (m[4]) {
+      node.href = m[4]
+      node.target = '_blank'
+      node.rel = 'noopener noreferrer'
+    }
+    parent.append(node)
+    last = m.index + m[0].length
+  }
+  parent.append(text.slice(last))
+}
+
+function markdown(text) {
+  const out = document.createDocumentFragment()
+  for (const [i, chunk] of text.split('```').entries()) {
+    if (i % 2) {
+      const source = chunk.replace(/^[\w.+#-]*\n/, '').trimEnd()
+      const pre = el('pre', 'source')
+      pre.append(copy(source), el('code', '', source))
+      out.append(pre)
+      continue
+    }
+    let group
+    for (const line of chunk.split('\n')) {
+      if (!line.trim()) { group = null; continue }
+      const list = /^\s*(?:([-+*])|\d+\.)\s+/.exec(line)
+      const heading = /^#{1,6} +/.exec(line)
+      if (list) {
+        const kind = list[1] ? 'ul' : 'ol'
+        if (group?.localName !== kind) out.append(group = el(kind))
+        const item = el('li')
+        inline(item, line.slice(list[0].length))
+        group.append(item)
+      } else if (heading) {
+        const h = el('h3')
+        inline(h, line.slice(heading[0].length))
+        out.append(h)
+        group = null
+      } else {
+        if (group?.localName !== 'p') out.append(group = el('p'))
+        else group.append(el('br'))
+        inline(group, line)
+      }
+    }
+  }
+  return out
+}
+
+const phase = {
+  skipped: '已跳过',
+  preparing: '准备中', running: '执行中', approval: '等待审批', done: '已完成',
+  paused: '待恢复', failed: '失败', interrupted: '已中断', review: '待核实',
+}
+
+function groupLabel(members, renderer, state) {
+  if (renderer.group === '读取') {
+    const paths = new Set(members.map(r => r.args?.path).filter(Boolean))
+    if (state === 'done' && paths.size === members.length) return '已读取 ' + paths.size + ' 个文件'
+  }
+  return members.length + ' 次' + renderer.group
+}
+
+// Shared shell for a single call, thinking block or group. Body creation is
+// deferred until expanded. The parent never makes decisions for its children.
+function disclosure(node, decide, child = false) {
+  const head = el('button', 'line')
+  const glyph = el('span', 'glyph')
+  const label = el('span', 'label')
+  const summary = el('span', 'summary')
+  const status = el('span', 'phase')
+  const detail = el('div', 'detail')
+  const content = el('div')
+  const box = el('div', 'inner')
+  detail.append(content)
+  head.append(glyph, label, summary, status, icon('chevron'))
+  node.append(head, detail)
+  let manual, members, last, description, dirty, children = []
+  function expand() {
+    const row = members[0]
+    const state = node.dataset.state
+    const group = members.length > 1
+    const force = state === 'approval'
+    const running = group ? members.some(r => r.state === 'running') : state === 'running'
+    const open = force || (manual ?? ((!child && running) || ['failed', 'review'].includes(state)))
+    head.setAttribute('aria-expanded', Boolean(open))
+    detail.inert = !open
+    node.classList.toggle('open', Boolean(open))
+    if (!open) {
+      // A collapsed group must not retain a now resolved approval control.
+      box.querySelectorAll('.actions').forEach(actions => actions.remove())
+      return
+    }
+    if (!box.parentNode) content.append(box)
+    if (group) {
+      if (!children.length) box.replaceChildren()
+      box.classList.add('batch')
+      for (const [i, member] of members.entries()) {
+        if (!children[i]) {
+          const part = el('div', 'tool member')
+          box.append(part)
+          children.push(disclosure(part, decide, true))
+        }
+        children[i]([member])
+      }
+      return
+    }
+    if (!dirty) return
+    dirty = false
+    if (row.kind === 'thinking') {
+      box.textContent = row.text
+      return
+    }
+    const rawOpen = box.querySelector('.raw')?.open
+    box.replaceChildren(toolBody(row, toolRenderer(row.name), description))
+    if (rawOpen && box.querySelector('.raw')) box.querySelector('.raw').open = true
+    if (force) {
+      const actions = el('div', 'actions')
+      for (const [action, name] of [['reject', '拒绝'], ['approve', '允许本次']]) {
+        const b = button(name, () => decide(row, action), action)
+        b.disabled = Boolean(row.pending)
+        actions.append(b)
+      }
+      box.append(actions)
+    }
+    const output = box.querySelector('.terminal-view .output')
+    if (output) output.scrollTop = output.scrollHeight
+  }
+  head.onclick = () => {
+    manual = !node.classList.contains('open')
+    expand()
+  }
+  return rows => {
+    members = rows
+    const row = rows[0]
+    const thinking = row.kind === 'thinking'
+    const group = rows.length > 1
+    const state = group ? groupState(rows) : thinking ? (row.live ? 'running' : 'done') : row.state
+    const key = [state, row.text]
+    for (const r of rows) key.push(r.state, r.name, r.output, r.pending, r.duration, r.args, r.details, r.structured)
+    if (last?.length === key.length && last.every((v, i) => v === key[i])) return
+    last = key
+    dirty = true
+    node.dataset.state = state
+    if (thinking) {
+      glyph.replaceChildren(icon('atom'))
+      label.textContent = row.live ? '思考中' : '思考'
+      summary.textContent = row.text ? '·  ' + row.text : '·  未提供可展示的内容'
+      head.disabled = !row.text
+    } else {
+      const renderer = toolRenderer(row.name)
+      const args = row.args || {}
+      glyph.replaceChildren(icon(renderer.icon || 'wrench'))
+      label.textContent = renderer.label || row.name || '准备工具'
+      const target = args.pattern || args.path || args.command || args.query || args.url || row.name
+      if (group) {
+        label.textContent = groupLabel(rows, renderer, state)
+        const done = rows.filter(r => !active(r.state) && r.state !== 'paused').length
+        summary.textContent = done < rows.length ? done + ' / ' + rows.length
+          : rows.slice(0, 2).map(r => r.args?.pattern || String(r.args?.path || '').split(/[\\/]/).pop())
+            .filter(Boolean).join('、') + (rows.length > 2 ? ' 等' : '')
+      } else {
+        description = renderer.describe?.(row)
+        summary.textContent = description?.summary ? target + ' · ' + description.summary : target
+      }
+      head.title = [row.name, summary.textContent, phase[state]].join(' · ')
+      status.textContent = !group && state === 'done' && row.duration != null
+        ? (row.duration < 1000 ? row.duration + ' ms' : (row.duration / 1000).toFixed(1) + ' s') : phase[state]
+      if (state === 'done') status.append(icon('check'))
+      if (state === 'failed') status.append(icon('alert'))
+    }
+    expand()
+  }
+}
+
+function messageView(node, row) {
+  const user = row.kind === 'user'
+  const body = el('div', user ? 'bubble' : 'markdown')
+  const meta = el('div', 'meta')
+  node.append(body, meta)
+  let last
+  return () => {
+    if (last?.text === row.text && last?.live === row.live) return
+    last = { text: row.text, live: row.live }
+    if (user) body.textContent = row.text
+    else body.replaceChildren(markdown(row.text))
+    node.classList.toggle('streaming', !!row.live)
+    meta.replaceChildren()
+    if (!row.live) {
+      const time = row.time ? new Date(row.time).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
+      meta.append(copy(row.text), time)
+    }
+  }
+}
+
+// Keep keyed disclosures across stream updates and page changes. An explicit
+// scroll anchor prevents growth at the other end from moving the reader.
+export function transcript(root, scroll, decide) {
+  const older = $('#older'), newer = $('#newer')
+  const views = new Map()
+  let session, timeline = new Timeline()
+  function draw() {
+    const items = timeline.items.slice(timeline.start, timeline.end)
+    const visible = new Set(items.map(item => item[0]))
+    for (const [row, view] of views) {
+      if (!visible.has(row)) {
+        view.node.remove()
+        views.delete(row)
+      }
+    }
+    let next = root.firstChild
+    for (const rows of items) {
+      const row = rows[0]
+      if (!views.has(row)) {
+        const node = el('article', row.kind)
+        const update = ['tool', 'thinking'].includes(row.kind)
+          ? disclosure(node, decide) : messageView(node, row)
+        views.set(row, { node, update })
+      }
+      const { node, update } = views.get(row)
+      if (node !== next) root.insertBefore(node, next)
+      else next = next.nextSibling
+      node.hidden = (row.kind === 'text' && !row.text) || (row.kind === 'thinking' && !row.text && !row.live)
+      update(rows)
+    }
+    older.hidden = timeline.start === 0
+    newer.hidden = timeline.end === timeline.items.length
+  }
+
+  function page(up) {
+    if (up ? older.hidden : newer.hidden) return
+    const top = scroll.getBoundingClientRect().top
+    const anchor = Array.from(root.children).find(n => !n.hidden && n.getBoundingClientRect().bottom > top)
+      || root.lastElementChild
+    const y = anchor?.getBoundingClientRect().top
+    if (up) timeline.earlier()
+    else timeline.later()
+    draw()
+    if (anchor?.isConnected) scroll.scrollTop += anchor.getBoundingClientRect().top - y
+  }
+  older.onclick = () => page(true)
+  newer.onclick = () => page(false)
+  return {
+    sync(s, follow) {
+      if (s !== session) {
+        session = s
+        timeline = new Timeline()
+      }
+      timeline.sync(s.chat.rows, follow)
+      draw()
+    },
+    questions() {
+      return timeline.items.flatMap(([r], index) => r.kind === 'user' ? [{ text: r.text, index }] : [])
+    },
+    jump(index) {
+      timeline.jump(index)
+      draw()
+      views.get(timeline.items[index]?.[0])?.node.scrollIntoView({ block: 'start' })
+    },
+    onScroll() {
+      if (scroll.scrollTop < 150 && !older.hidden) page(true)
+      else if (scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 150 && !newer.hidden) page(false)
+    },
+    get atEnd() { return newer.hidden },
+  }
+}
+
+const states = {
+  incomplete: '达到输出上限', truncated: '已截断', skipped: '已跳过',
+  paused: '已暂停', running: '运行中', failed: '失败', completed: '已完成', interrupted: '中断', aborted: '已停止',
+  requesting: '请求模型', tools_pending: '调用工具', needs_review: '待核实',
+  retryable: '可重试', pending: '准备中', recorded: '结果已记录',
+}
+
+function attempt(output, open = false) {
+  const { turn, step, attempt, status, blocks } = output
+  const label = status === 'recorded' ? '回答已保存，等待恢复' : (states[status] || '已中断') + ' · 部分回答'
+  const node = el('details', 'attempt')
+  node.open = open
+  node.append(el('summary', '', `第 ${turn} 轮 · 步骤 ${step} · 第 ${attempt} 次生成 · ${label}`))
+  for (const text of blocks) node.append(el('div', 'fragment', text))
+  return node
+}
+
+let previousQueue, previousOutputs, previousTurn, previousGuard
+export function showRecovery(chat) {
+  if (previousGuard !== chat.loopGuard) {
+    previousGuard = chat.loopGuard
+    const status = $('#loopGuard')
+    status.hidden = !chat.loopGuard
+    status.textContent = chat.loopGuard ? guardLabel(chat.loopGuard) : ''
+  }
+  if (previousQueue !== chat.inbox) {
+    previousQueue = chat.inbox
+    const root = $('#queued')
+    root.hidden = !chat.inbox.length
+    root.replaceChildren(...chat.inbox.map(item => {
+      const row = el('div')
+      row.title = item.message
+      row.append(el('span', '', item.kind === 'interrupt' ? '优先调整' : item.kind === 'steer' ? '下一步' : '完成后'), item.message)
+      return row
+    }))
+  }
+  const turn = chat.run?.turn
+  if (previousOutputs === chat.outputs && previousTurn === turn) return
+  previousOutputs = chat.outputs
+  previousTurn = turn
+  const root = $('#attempts')
+  const attempts = chat.outputs.filter(output => output.turn === turn)
+  root.hidden = !attempts.length
+  root.replaceChildren(...attempts.map(o => attempt(o, o.step === chat.run.step && o.attempt === chat.run.attempt)))
+}
+
+export function usageLabel({ usage, budget, childUsage }) {
+  const count = (n, cap) => cap == null ? n : n + '/' + cap
+  return '步骤 ' + count(usage.steps, budget?.maxSteps)
+    + ' · 模型 ' + count(usage.modelCalls, budget?.maxModelCalls)
+    + ' · 工具 ' + count(usage.toolCalls, budget?.maxToolCalls)
+    + (childUsage?.modelCalls ? ' · 子模型 ' + childUsage.modelCalls : '')
+}
+
+export function guardLabel({ kind, count, tool }) {
+  const pattern = { batch: '整批重复', alternating: '交替调用', error: '重复报错', poll: '轮询结果未变', repeat: '重复调用' }
+  return (pattern[kind] || '重复调用') + ' · 连续 ' + count + (kind === 'batch' ? ' 批' : ' 次') + '没有新结果，最后调用了 ' + tool
+}
+
+export function showTrace(turns, outputs = []) {
+  const root = $('#trace')
+  root.replaceChildren()
+  if (!turns.length) root.append(el('p', 'empty', '发出消息后，可以在这里查看每一轮的执行步骤。'))
+  for (const turn of turns) {
+    const h = el('h3', '', '第 ' + turn.turn + ' 轮')
+    h.append(el('span', 'tag', states[turn.status]))
+    root.append(h)
+    if (turn.usage) root.append(el('p', 'usage', usageLabel(turn)))
+    for (const step of turn.steps) {
+      const node = el('div', 'step')
+      const label = el('strong', '', '步骤 ' + step.step)
+      node.append(label, el('span', '', '第 ' + step.attempt + ' 次尝试'), el('span', 'stepState', states[step.status]))
+      if (step.loopGuard) node.append(el('div', 'guard', guardLabel(step.loopGuard)))
+      for (const call of step.calls) {
+        const line = el('div', 'call')
+        line.append(icon('wrench'), el('code', '', call.name), el('span', '', call.skipped === 'interrupt' ? '用户干预，已跳过' : call.skipped === 'abort' ? '已停止，跳过' : call.childLimited ? '子任务达到上限' : states[call.state]))
+        node.append(line)
+      }
+      for (const o of outputs) {
+        if (o.turn === turn.turn && o.step === step.step) node.append(attempt(o))
+      }
+      root.append(node)
+    }
+  }
+}

@@ -38,7 +38,10 @@ impl Drop for TestServer {
 }
 
 async fn spawn_test_server(config: ServerConfig) -> TestServer {
-    let state = AppState::new(config);
+    spawn_state(AppState::new(config)).await
+}
+
+async fn spawn_state(state: AppState) -> TestServer {
     let app = build_router(state);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -120,6 +123,7 @@ fn base_config(cwd: PathBuf, sessions_dir: PathBuf, model: Model) -> ServerConfi
 
 struct RecordingTool {
     name: String,
+    parallel: bool,
     calls: Arc<Mutex<Vec<Value>>>,
     count: Arc<AtomicUsize>,
     started: Option<Arc<Notify>>,
@@ -133,6 +137,7 @@ impl RecordingTool {
         (
             Self {
                 name: name.to_string(),
+                parallel: false,
                 calls: Arc::clone(&calls),
                 count: Arc::clone(&count),
                 started: None,
@@ -152,6 +157,10 @@ impl RecordingTool {
 
 #[async_trait]
 impl AgentTool for RecordingTool {
+    fn execution_mode(&self) -> Option<pi_agent::ToolExecutionMode> {
+        self.parallel.then_some(pi_agent::ToolExecutionMode::Parallel)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -308,6 +317,49 @@ async fn test_1_health_tools_skills_and_cors() {
     assert!(skills["diagnostics"].is_array());
 
     faux.unregister();
+}
+
+#[tokio::test]
+async fn embedded_chat_assets_are_served_with_strict_content_types() {
+    let dir = tempdir().unwrap();
+    let faux = register_faux_provider(RegisterFauxProviderOptions::default());
+    let config = base_config(
+        dir.path().to_path_buf(),
+        dir.path().join("sessions"),
+        faux.get_model(),
+    );
+    let server = spawn_test_server(config).await;
+    for (path, expected) in [
+        ("/", "text/html"),
+        ("/ui/app.mjs", "text/javascript"),
+        ("/ui/demo.mjs", "text/javascript"),
+        ("/ui/events.mjs", "text/javascript"),
+        ("/ui/view.mjs", "text/javascript"),
+        ("/ui/dom.mjs", "text/javascript"),
+        ("/ui/tools.mjs", "text/javascript"),
+        ("/ui/timeline.mjs", "text/javascript"),
+        ("/ui/style.css", "text/css"),
+        ("/ui/mark.svg", "image/svg+xml"),
+    ] {
+        let response = server
+            .client
+            .get(format!("{}{path}", server.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert_eq!(
+            response.headers()["content-type"],
+            format!("{expected}; charset=utf-8")
+        );
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        let body = response.text().await.unwrap();
+        assert!(!body.is_empty());
+        if path == "/" {
+            assert!(body.contains("/ui/app.mjs"));
+            assert!(body.contains("/ui/style.css"));
+        }
+    }
 }
 
 // =========================================================================
@@ -922,6 +974,7 @@ async fn test_6_hitl_approval_gate_approve_reject_and_abort() {
                     .client
                     .post(format!("{}/sessions/{}/confirm", server.base_url, sid))
                     .json(&json!({
+                        "approval_id": data["approval_id"],
                         "tool_call_id": tc_id,
                         "decision": "approve",
                         "updated_args": { "target": "safe_acct" }
@@ -978,6 +1031,7 @@ async fn test_6_hitl_approval_gate_approve_reject_and_abort() {
                     .client
                     .post(format!("{}/sessions/{}/confirm", server.base_url, sid))
                     .json(&json!({
+                        "approval_id": data["approval_id"],
                         "tool_call_id": tc_id,
                         "decision": "reject",
                         "reason": "Too risky"
@@ -1142,6 +1196,7 @@ async fn test_8_approval_gate_before_tool_call_hook() {
         assert_eq!(ev.event_type(), "approval_required");
         assert!(gate_resolver.resolve(
             "tc-1",
+            ev.to_json_value()["approval_id"].as_str().unwrap(),
             ApprovalDecision::Approve {
                 updated_args: Some(json!({ "cmd": "echo safe" })),
             },
@@ -3125,7 +3180,7 @@ async fn test_27_audit_ledger_records_governance_events_and_detects_tampering() 
                 let c = server
                     .client
                     .post(format!("{}/sessions/{}/confirm", server.base_url, sid))
-                    .json(&json!({ "tool_call_id": tc_id, "decision": "approve" }))
+                    .json(&json!({ "tool_call_id": tc_id, "approval_id": data["approval_id"], "decision": "approve" }))
                     .send()
                     .await
                     .unwrap();
@@ -3166,6 +3221,7 @@ async fn test_27_audit_ledger_records_governance_events_and_detects_tampering() 
                     .client
                     .post(format!("{}/sessions/{}/confirm", server.base_url, sid))
                     .json(&json!({
+                        "approval_id": data["approval_id"],
                         "tool_call_id": tc_id,
                         "decision": "reject",
                         "reason": "Policy violation"
@@ -3524,3 +3580,30 @@ async fn test_30_parent_thinking_level_propagates_to_document_subagent() {
 
     faux.unregister();
 }
+
+#[path = "support/memory.rs"]
+mod memory;
+
+#[path = "support/context.rs"]
+mod context;
+
+#[path = "support/extensions.rs"]
+mod extensions;
+
+#[path = "support/recovery.rs"]
+mod recovery;
+
+#[path = "support/delivery.rs"]
+mod delivery;
+
+#[path = "support/budget.rs"]
+mod budget;
+
+#[path = "support/guard.rs"]
+mod guard;
+
+#[path = "support/consistency.rs"]
+mod consistency;
+
+#[path = "support/retry.rs"]
+mod retry;
