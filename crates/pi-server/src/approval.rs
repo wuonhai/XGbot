@@ -389,39 +389,206 @@ tokio::task_local! {
     static OUTER_EFFECT: (crate::checkpoint::Journal,String,String);
 }
 
+const MAX_CHILD_AUTO_RETRIES: usize = 2;
+
 /// Child model dispatches run in the existing outer effect scope. Only the
 /// parent is recoverable, so no independent session or replay log is needed.
+/// Transient pre-output failures (429/503/network/empty stop) retry up to
+/// [`MAX_CHILD_AUTO_RETRIES`] times while strictly honoring `maxChildModelCalls`,
+/// `deadlineMs`, and `AbortSignal`.
 pub(crate) fn child_stream(runtime: ExtensionRuntime) -> pi_agent::StreamFn {
     let stream = pi_agent::stream_simple_fn();
     Arc::new(move |model, mut input, options| {
         let stream = stream.clone();
         let runtime = runtime.clone();
         Box::pin(async move {
-            let mut options = options.unwrap_or_default();
-            if options
-                .base
-                .signal
-                .as_ref()
-                .is_some_and(AbortSignal::is_aborted)
-            {
+            let options = options.unwrap_or_default();
+            let signal = options.base.signal.clone().unwrap_or_default();
+            if signal.is_aborted() {
                 return Err(pi_agent::PiAgentError::InvalidState("Child stopped".into()));
             }
-            let last = OUTER_EFFECT
-                .try_with(|(log, id, key)| {
-                    let last = log.child_admission(id, Some(key))?;
-                    log.emit(&runtime, "budget_update");
-                    Ok::<_, String>(last)
-                })
-                .map_err(|_| pi_agent::PiAgentError::InvalidState("No parent effect".into()))?
+            let (log, parent_id, effect_key) = OUTER_EFFECT
+                .try_with(Clone::clone)
+                .map_err(|_| pi_agent::PiAgentError::InvalidState("No parent effect".into()))?;
+            let mut last = log
+                .child_admission(&parent_id, Some(&effect_key))
                 .map_err(pi_agent::PiAgentError::Stream)?;
+            log.emit(&runtime, "budget_update");
             if last {
                 input.messages.push(pi_ai::Message::User(pi_ai::UserMessage::text(
                     "<system-reminder>This is the final child request. Return a handoff with completed work, evidence and unfinished items. No more tools are available.</system-reminder>",
                     pi_ai::now_millis(),
                 )));
             }
-            options.base.max_retries = Some(0);
-            stream(model, input, Some(options)).await
+
+            let out = pi_ai::create_assistant_message_event_stream();
+            let out_task = out.clone();
+            tokio::spawn(async move {
+                let mut attempt = 0usize;
+                loop {
+                    let hint = Arc::new(Mutex::new(crate::checkpoint::ResponseHint::default()));
+                    let mut attempt_opts = options.clone();
+                    attempt_opts.base.max_retries = Some(0);
+                    let prev_cb = attempt_opts.base.on_response.take();
+                    let hint_cb = Arc::clone(&hint);
+                    attempt_opts.base.on_response = Some(Arc::new(move |resp, m| {
+                        *hint_cb.lock().expect("child response hint lock") =
+                            crate::checkpoint::ResponseHint::from(&resp);
+                        if let Some(cb) = &prev_cb {
+                            cb(resp, m);
+                        }
+                    }));
+
+                    let inner = match stream(model.clone(), input.clone(), Some(attempt_opts)).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let msg = pi_ai::AssistantMessage {
+                                content: Vec::new(),
+                                api: model.api.clone(),
+                                provider: model.provider.clone(),
+                                model: model.id.clone(),
+                                response_model: None,
+                                response_id: None,
+                                provider_thinking_level: None,
+                                thinking_level: None,
+                                diagnostics: None,
+                                usage: Default::default(),
+                                stop_reason: pi_ai::StopReason::Error,
+                                deferred: None,
+                                error_message: Some(err.to_string()),
+                                raw_stop_reason: None,
+                                end_turn: None,
+                                timestamp: pi_ai::now_millis(),
+                                duration_ms: None,
+                            };
+                            out_task.push(pi_ai::AssistantMessageEvent::Start {
+                                partial: msg.clone(),
+                            });
+                            out_task.push(pi_ai::AssistantMessageEvent::Error {
+                                reason: pi_ai::StopReason::Error,
+                                error: msg.clone(),
+                            });
+                            out_task.end(Some(msg));
+                            return;
+                        }
+                    };
+
+                    let mut held_start: Option<pi_ai::AssistantMessageEvent> = None;
+                    let mut emitted_content = false;
+                    while let Some(ev) = inner.next_event().await {
+                        match ev {
+                            pi_ai::AssistantMessageEvent::Start { .. } => {
+                                held_start = Some(ev);
+                            }
+                            pi_ai::AssistantMessageEvent::Done { .. }
+                            | pi_ai::AssistantMessageEvent::Error { .. } => break,
+                            other => {
+                                if let Some(s) = held_start.take() {
+                                    out_task.push(s);
+                                }
+                                emitted_content = true;
+                                out_task.push(other);
+                            }
+                        }
+                    }
+
+                    let mut final_msg = inner.result().await;
+                    if pi_ai::is_empty_stop_response(&final_msg) {
+                        final_msg.stop_reason = pi_ai::StopReason::Error;
+                        final_msg.error_message =
+                            Some("Provider returned an empty response".into());
+                    }
+
+                    let response_hint = *hint.lock().expect("child response hint lock");
+                    let transient = final_msg.stop_reason == pi_ai::StopReason::Error
+                        && !emitted_content
+                        && final_msg.content.is_empty()
+                        && !signal.is_aborted()
+                        && !pi_ai::is_context_overflow(&final_msg, None)
+                        && !pi_ai::retry::is_provider_limit_error(
+                            final_msg.error_message.as_deref().unwrap_or_default(),
+                        )
+                        && response_hint
+                            .retryable
+                            .unwrap_or_else(|| pi_ai::is_retryable_assistant_error(&final_msg));
+
+                    let delay_ms = response_hint.delay_ms.unwrap_or_else(|| {
+                        pi_ai::deepseek_retry_delay_ms(attempt as u32 + 1)
+                    });
+
+                    let can_retry = attempt < MAX_CHILD_AUTO_RETRIES
+                        && transient
+                        && delay_ms <= pi_ai::retry::DEFAULT_MAX_AGENT_RETRY_DELAY_MS;
+
+                    if can_retry {
+                        if let Some(deadline_ms) = log.child_retry_deadline(&parent_id) {
+                            let sleep_ms = match deadline_ms {
+                                Some(end) => {
+                                    let rem = end.saturating_sub(pi_ai::now_millis());
+                                    if rem == 0 {
+                                        None
+                                    } else {
+                                        Some(delay_ms.min(rem))
+                                    }
+                                }
+                                None => Some(delay_ms),
+                            };
+                            if let Some(ms) = sleep_ms {
+                                let aborted = tokio::select! {
+                                    biased;
+                                    _ = signal.cancelled() => true,
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => false,
+                                };
+                                if !aborted && !signal.is_aborted() {
+                                    if let Ok(next_last) =
+                                        log.child_admission(&parent_id, Some(&effect_key))
+                                    {
+                                        log.emit(&runtime, "budget_update");
+                                        if next_last && !last {
+                                            last = true;
+                                            input.messages.push(pi_ai::Message::User(
+                                                pi_ai::UserMessage::text(
+                                                    "<system-reminder>This is the final child request. Return a handoff with completed work, evidence and unfinished items. No more tools are available.</system-reminder>",
+                                                    pi_ai::now_millis(),
+                                                ),
+                                            ));
+                                        }
+                                        attempt += 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !emitted_content {
+                        out_task.push(held_start.unwrap_or_else(|| {
+                            pi_ai::AssistantMessageEvent::Start {
+                                partial: final_msg.clone(),
+                            }
+                        }));
+                    }
+                    let reason = final_msg.stop_reason;
+                    if matches!(
+                        reason,
+                        pi_ai::StopReason::Error | pi_ai::StopReason::Aborted
+                    ) {
+                        out_task.push(pi_ai::AssistantMessageEvent::Error {
+                            reason,
+                            error: final_msg.clone(),
+                        });
+                    } else {
+                        out_task.push(pi_ai::AssistantMessageEvent::Done {
+                            reason,
+                            message: final_msg.clone(),
+                        });
+                    }
+                    out_task.end(Some(final_msg));
+                    return;
+                }
+            });
+
+            Ok(out)
         })
     })
 }
@@ -528,6 +695,10 @@ impl AgentTool for ApprovalGatedTool {
 
     fn replay(&self) -> Option<ToolReplayPolicy> {
         self.inner.replay()
+    }
+
+    fn is_pre_effect_error(&self, err: &str) -> bool {
+        self.inner.is_pre_effect_error(err)
     }
 
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
@@ -708,12 +879,11 @@ impl AgentTool for ApprovalGatedTool {
                 output,
             );
         }
-        // An exception does not establish whether a write committed.
+        // An exception does not establish whether a write committed, unless the
+        // tool explicitly classifies it as a deterministic pre-effect error.
         // Explicit tool-result errors (including denials) are ordinary model input.
         if let Err(err) = &result {
-            let guard_denial = matches!(self.name(), "shell" | "bash" | "zsh" | "powershell")
-                && err.starts_with("[shell_guard:");
-            if !safe && !guard_denial {
+            if !safe && !self.is_pre_effect_error(err) {
                 if let Some(log) = &self.journal {
                     log.uncertain(&tool_call_id, err.clone())?;
                 } else if let Some((log, parent_id, _)) = parent {

@@ -105,6 +105,7 @@ fn base_config(cwd: PathBuf, sessions_dir: PathBuf, model: Model) -> ServerConfi
         default_system_prompt: "You are a helpful test assistant.".to_string(),
         tools_mode: ToolsMode::ReadOnly,
         confirm_tools: Vec::new(),
+        cors_origins: Vec::new(),
         api_key: Some("test-key".to_string()),
         cache_retention: Some(CacheRetention::Short),
         default_thinking_level: ThinkingLevel::Off,
@@ -238,13 +239,15 @@ async fn test_1_health_tools_skills_and_cors() {
     cfg.skill_dirs = vec![skills_root];
     cfg.tools_mode = ToolsMode::ReadOnly;
     cfg.confirm_tools = vec!["read".to_string()];
+    cfg.cors_origins = vec!["https://trusted.example".to_string()];
 
     let server = spawn_test_server(cfg).await;
 
-    // CORS preflight
+    // CORS preflight for opted-in origin
     let opt_resp = server
         .client
         .request(reqwest::Method::OPTIONS, format!("{}/health", server.base_url))
+        .header("Origin", "https://trusted.example")
         .send()
         .await
         .unwrap();
@@ -254,13 +257,14 @@ async fn test_1_health_tools_skills_and_cors() {
             .headers()
             .get("access-control-allow-origin")
             .and_then(|v| v.to_str().ok()),
-        Some("*")
+        Some("https://trusted.example")
     );
 
-    // GET /health
+    // GET /health with opted-in origin echoes origin + Vary: Origin
     let health_resp = server
         .client
         .get(format!("{}/health", server.base_url))
+        .header("Origin", "https://trusted.example")
         .send()
         .await
         .unwrap();
@@ -270,7 +274,14 @@ async fn test_1_health_tools_skills_and_cors() {
             .headers()
             .get("access-control-allow-origin")
             .and_then(|v| v.to_str().ok()),
-        Some("*")
+        Some("https://trusted.example")
+    );
+    assert!(
+        health_resp
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("origin"))
     );
     let health: Value = health_resp.json().await.unwrap();
     assert_eq!(health["status"], "ok");
@@ -3607,3 +3618,6 @@ mod consistency;
 
 #[path = "support/retry.rs"]
 mod retry;
+
+#[path = "support/hardening.rs"]
+mod hardening;

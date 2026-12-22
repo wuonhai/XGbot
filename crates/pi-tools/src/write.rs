@@ -88,6 +88,10 @@ impl AgentTool for WriteTool {
         })
     }
 
+    fn is_pre_effect_error(&self, err: &str) -> bool {
+        err.starts_with("Missing required string parameter ")
+    }
+
     async fn execute(
         &self,
         _tool_call_id: String,

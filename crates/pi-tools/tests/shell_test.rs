@@ -651,3 +651,17 @@ async fn shell_guard_prevents_spawn_supports_custom_guard_and_disable_flag() {
         .unwrap();
     assert_eq!(unguarded_spawns.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn shell_classifies_pre_spawn_vs_mid_execution_errors() {
+    let tmp = TempDir::new().unwrap();
+    let shell = ShellTool::new(tmp.path(), ShellKind::platform_default());
+    assert!(shell.is_pre_effect_error("[shell_guard:rm-root] Blocked destructive command: ..."));
+    assert!(shell.is_pre_effect_error("Working directory does not exist: /missing"));
+    assert!(shell.is_pre_effect_error("Failed to spawn shell: not found"));
+    assert!(shell.is_pre_effect_error("Missing required string parameter `command`"));
+    // Mid-execution interruptions remain uncertain (false)
+    assert!(!shell.is_pre_effect_error("Command aborted"));
+    assert!(!shell.is_pre_effect_error("Command timed out after 120 seconds"));
+    assert!(!shell.is_pre_effect_error("Command terminated without an exit code"));
+}

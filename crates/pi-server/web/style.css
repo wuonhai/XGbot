@@ -243,6 +243,19 @@ dialog h2 { font-size: 16px; overflow-wrap: anywhere }
 dialog input { border-radius: 8px; border: 1px solid var(--line); padding: 8px; width: 100%; margin-bottom: 10px }
 .option { width: 100%; justify-content: space-between }
 .option .check { color: var(--blue) }
+.sessionRow { display: flex; align-items: center; gap: 2px }
+.sessionRow .session { flex: 1; min-width: 0 }
+.sessionDel { flex: none; width: 28px; height: 28px; opacity: 0; color: var(--muted) }
+.sessionRow:hover .sessionDel, .sessionRow:focus-within .sessionDel { opacity: 1 }
+.sessionDel:hover { color: #c0392b }
+.memoryList, .reconcileForm { display: flex; flex-direction: column; gap: 10px }
+.memoryCard, .reconcileItem { border: 1px solid var(--line); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 6px }
+.memoryHead { display: flex; justify-content: space-between; align-items: baseline; gap: 8px }
+.memoryHead small { color: var(--muted); font-size: 12px }
+.reconcileForm p, .confirmDelete p { font-size: 13px; color: var(--muted); margin-bottom: 6px }
+.reconcileItem select { border-radius: 8px; border: 1px solid var(--line); padding: 7px 8px; width: 100%; background: white }
+.reconcileForm > button { margin: 4px 0 0 auto; background: var(--blue); color: white; padding: 0 14px }
+.actions .danger, .actions .danger:hover:not(:disabled) { color: #b42318; border-color: #f3c4c0; background: #fff5f5 }
 details { padding: 8px; overflow-wrap: anywhere }
 summary { cursor: pointer }
 details .tag { margin-left: 10px }

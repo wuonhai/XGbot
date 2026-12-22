@@ -311,6 +311,14 @@ pub trait AgentTool: Send + Sync {
         None
     }
 
+    /// Returns `true` when an execution error string proves the tool failed
+    /// deterministically before mutating any external state. Hosts with a durable
+    /// run log treat such errors as ordinary model-visible failures rather than
+    /// uncertain side effects (`needs_review`).
+    fn is_pre_effect_error(&self, _err: &str) -> bool {
+        false
+    }
+
     /// Only an explicit Parallel permits overlap with adjacent parallel calls.
     /// A missing mode is exclusive. Replay safety is a separate contract.
     fn execution_mode(&self) -> Option<ToolExecutionMode> {

@@ -1,4 +1,4 @@
-import { Conversation, canResume, readEvents, userText, active } from './events.mjs'
+import { Conversation, buildResolutions, canReconcile, canResume, readEvents, userText, active } from './events.mjs'
 import { $, el, button, icon } from './dom.mjs'
 import { toast, transcript, showTrace, showRecovery, usageLabel, guardLabel } from './view.mjs'
 import { title, playback, demoTurns } from './demo.mjs'
@@ -24,14 +24,21 @@ const nameOf = s => s.name || userText(s.firstMessage || '').slice(0, 38) || '�
 const blocked = ({ run, inbox }) => ['failed', 'interrupted', 'incomplete', 'paused'].includes(run?.status)
   || !!run?.needsReview?.length || (run?.status === 'aborted' && inbox.length > 0)
 
-async function request(url, body, key) {
-  const response = await fetch(url, body === undefined ? {} : {
-    method: 'POST', body: JSON.stringify(body),
-    headers: { 'Content-Type': 'application/json', ...(key && { 'Idempotency-Key': key }) },
-  })
+async function request(url, body, key, method) {
+  const init = method || body !== undefined ? {
+    method: method || 'POST',
+    ...(body !== undefined && { body: JSON.stringify(body) }),
+    headers: {
+      ...(body !== undefined && { 'Content-Type': 'application/json' }),
+      ...(key && { 'Idempotency-Key': key }),
+    },
+  } : {}
+  const response = await fetch(url, init)
   if (!response.ok) {
     const data = await response.json().catch(() => ({}))
-    throw Error(data.error || '请求失败 ' + response.status)
+    const err = Error(data.error || '请求失败 ' + response.status)
+    err.status = response.status
+    throw err
   }
   return response.headers.get('Content-Type')?.includes('text/event-stream') ? response.body : response.json()
 }
@@ -72,7 +79,30 @@ $('#folder').onclick = () => {
   $('#folder').ariaExpanded = String(!list.hidden)
 }
 
-function sessionList(root, query = '') {
+function confirmDeleteSession(item) {
+  const name = nameOf(item)
+  const box = el('div', 'confirmDelete')
+  box.append(el('p', '', `确定永久删除会话「${name}」及其执行日志？此操作不可撤销。`))
+  const actions = el('div', 'actions')
+  actions.append(
+    button('取消', () => dialog.close()),
+    button('删除会话', async () => {
+      try {
+        await request('/sessions/' + encodeURIComponent(item.id), undefined, undefined, 'DELETE')
+        drafts.delete(item.id)
+        pending.delete(item.id)
+        dialog.close()
+        if (current?.id === item.id) start()
+        await refresh()
+        toast('会话已删除')
+      } catch (e) { toast(e.message) }
+    }, 'danger'),
+  )
+  box.append(actions)
+  modal('删除会话', box)
+}
+
+function sessionList(root, query = '', allowDelete = root.id === 'sessions') {
   root.replaceChildren()
   for (const item of sessions) {
     const name = nameOf(item)
@@ -84,7 +114,15 @@ function sessionList(root, query = '') {
     b.append(el('span', '', name), el('small', '', pending.has(item.id) ? '运行中' : label))
     b.classList.toggle('selected', item.id === current?.id)
     b.title = name
-    root.append(b)
+    if (allowDelete) {
+      const row = el('div', 'sessionRow')
+      const del = button('', e => { e.stopPropagation(); confirmDeleteSession(item) }, 'icon sessionDel', 'trash')
+      del.ariaLabel = del.title = '删除会话'
+      row.append(b, del)
+      root.append(row)
+    } else {
+      root.append(b)
+    }
   }
   if (!root.childElementCount) root.append(el('div', 'empty', query ? '没有匹配的会话' : '暂无会话'))
 }
@@ -118,6 +156,62 @@ $('#tools').onclick = () => {
   if (!tools.length) list.textContent = '服务端未列出可用工具'
   modal('服务端工具', list)
 }
+async function openMemories() {
+  const search = el('input')
+  search.type = 'search'
+  search.placeholder = '按关键词检索长期记忆'
+  const list = el('div', 'memoryList')
+  async function load(q = '') {
+    list.replaceChildren(el('p', 'empty', '加载中…'))
+    try {
+      const items = await request('/memories?q=' + encodeURIComponent(q) + '&limit=50')
+      list.replaceChildren()
+      if (!items.length) {
+        list.append(el('p', 'empty', q ? '没有匹配的记忆条目' : '暂无长期记忆（可在对话中发送「记住：键=值」）'))
+        return
+      }
+      for (const item of items) {
+        const card = el('div', 'memoryCard')
+        const head = el('div', 'memoryHead')
+        head.append(el('strong', '', item.key), el('small', '', `${item.source} · v${item.revision}`))
+        const val = el('input')
+        val.value = item.value
+        val.maxLength = 300
+        const actions = el('div', 'actions')
+        actions.append(
+          button('保存修改', async () => {
+            const next = val.value.trim()
+            if (!next) return toast('记忆内容不能为空')
+            try {
+              await request('/memories/' + encodeURIComponent(item.key), { revision: item.revision, value: next }, undefined, 'PUT')
+              toast('记忆已更新')
+              await load(search.value.trim())
+            } catch (e) { toast(e.message) }
+          }),
+          button('遗忘', async () => {
+            try {
+              await request('/memories/' + encodeURIComponent(item.key), { revision: item.revision }, undefined, 'DELETE')
+              toast('已移除记忆')
+              await load(search.value.trim())
+            } catch (e) { toast(e.message) }
+          }, 'danger'),
+        )
+        card.append(head, val, actions)
+        list.append(card)
+      }
+    } catch (e) {
+      list.replaceChildren(el('p', 'empty', e.status === 404 ? '当前未启用长期记忆（启动 pi-server 时附加 --memory 开启）' : e.message))
+    }
+  }
+  let timer
+  search.oninput = () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => load(search.value.trim()), 180)
+  }
+  modal('长期记忆', search, list)
+  await load()
+}
+$('#memories').onclick = openMemories
 $('#outline').onclick = () => {
   const list = el('div')
   const prompts = render.questions()
@@ -260,7 +354,7 @@ function paint() {
   const truncated = run?.status === 'incomplete'
   const partial = run?.status === 'failed' && run.stopReason === 'error'
     && chat.outputs.some(o => o.turn === run.turn && o.step === run.step && o.attempt === run.attempt && o.status === 'failed')
-  const reason = review ? '工具结果待核实，请先检查轨迹并通过恢复接口确认副作用。'
+  const reason = review ? '工具结果待核实，请先核实外部副作用后再恢复继续。'
     : truncated ? '回答已达到输出上限。可以接着写，或用相同输入重新生成这一步。'
     : run?.status === 'paused' ? pauseLabel(run)
     : run?.status === 'aborted' ? '已停止生成' : '任务中断'
@@ -270,6 +364,7 @@ function paint() {
   $('#resume').hidden = demo || !canResume(run)
   $('#resume').lastChild.textContent = truncated ? '继续生成' : partial ? '重新生成这一步'
     : run?.endReason === 'budget_exhausted' ? '追加预算并继续' : '从断点继续'
+  $('#reconcile').hidden = demo || !canReconcile(run)
   $('#regenerate').hidden = demo || !truncated || !canResume(run)
   controls()
 }
@@ -437,7 +532,7 @@ async function stop(s) {
 
 // A session can keep running while another tab in the sidebar is selected.
 // Reconnect by reading state, never by resending a prompt or an approval.
-async function run(s, message, action, extension) {
+async function run(s, message, action, extension, resolutions) {
   pending.set(s.id, s)
   s.busy = true
   const { turn, step, attempt } = s.chat.run || {}
@@ -453,7 +548,11 @@ async function run(s, message, action, extension) {
   try {
     const body = message
       ? await request(path(s) + '/prompt', { message, budget: absoluteBudget(s.budget) }, crypto.randomUUID())
-      : await request(path(s) + '/resume', { turn, step, attempt, action, extendBudget: absoluteBudget(extension) })
+      : await request(path(s) + '/resume', {
+          turn, step, attempt, action,
+          extendBudget: absoluteBudget(extension),
+          ...(resolutions?.length && { resolutions }),
+        })
     if (message) s.budget = undefined
     await readEvents(body, (event, data) => receive(s, event, data))
     if (!s.chat.ended) throw Error(s.chat.error || '连接中断，正在同步会话')
@@ -606,6 +705,60 @@ $('#resume').onclick = async () => {
   if (cursor.endReason === 'budget_exhausted') return budgetForm(current, true)
   run(current, null, cursor.status === 'incomplete' ? 'continue' : undefined)
 }
+function reconcileForm(s) {
+  const cursor = s.chat.run
+  const ids = cursor?.needsReview || []
+  if (!ids.length) return
+  const form = el('form', 'reconcileForm')
+  form.append(el('p', '', '以下工具调用发生异常且无法自动判断是否写入外部系统，请逐项核实后提交恢复：'))
+  const controlsById = new Map()
+  for (const id of ids) {
+    const call = s.chat.calls.get(id)
+    const card = el('div', 'reconcileItem')
+    card.append(el('strong', '', `${call?.name || '工具'} · ${id}`))
+    const select = el('select')
+    for (const [val, label] of [
+      ['completed', '外部已完成（补录结果）'],
+      ['failed', '外部已失败（补录错误）'],
+      ['not_executed', '确认未执行（允许重新执行）'],
+    ]) {
+      const opt = el('option', '', label)
+      opt.value = val
+      select.append(opt)
+    }
+    const resultInput = el('input')
+    resultInput.placeholder = '填写已核实的外部结果或失败说明'
+    const syncField = () => {
+      const none = select.value === 'not_executed'
+      resultInput.disabled = none
+      resultInput.required = !none
+      if (none) resultInput.value = ''
+    }
+    select.onchange = syncField
+    syncField()
+    controlsById.set(id, { select, resultInput })
+    card.append(select, resultInput)
+    form.append(card)
+  }
+  form.append(el('button', '', '提交核实并继续'))
+  form.onsubmit = e => {
+    e.preventDefault()
+    if (current !== s || s.busy || cursor !== s.chat.run) return dialog.close()
+    try {
+      const choices = Object.fromEntries(
+        ids.map(id => {
+          const { select, resultInput } = controlsById.get(id)
+          return [id, { outcome: select.value, result: resultInput.value }]
+        }),
+      )
+      const resolutions = buildResolutions(ids, choices)
+      dialog.close()
+      run(s, null, undefined, undefined, resolutions)
+    } catch (err) { toast(err.message) }
+  }
+  modal('核实工具副作用', form)
+}
+$('#reconcile').onclick = () => reconcileForm(current)
 $('#regenerate').onclick = () => {
   if (!current.busy && current.chat.run?.status === 'incomplete' && canResume(current.chat.run)) {
     run(current, null, 'regenerate')

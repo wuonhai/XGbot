@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { Conversation, canResume, readEvents } from './events.mjs'
+import { Conversation, buildResolutions, canReconcile, canResume, readEvents } from './events.mjs'
 import { demoTurns, playback } from './demo.mjs'
 import { Timeline, pageSize } from './timeline.mjs'
 import { editPreview, groupState, registerToolRenderer, searchResult, terminalTail, toolRenderer } from './tools.mjs'
@@ -378,4 +378,26 @@ test('demo approval gates the terminal and leaves each tool in the trace', () =>
     assert.equal(c.run.status, 'completed')
     assert.equal(demoTurns(c)[0].steps.flatMap(s => s.calls).length, accepted ? 6 : 5)
   }
+})
+
+test('reconcile helpers validate needsReview decisions and shape resume payloads', () => {
+  assert.equal(canReconcile({ status: 'failed', needsReview: ['c1'] }), true)
+  assert.equal(canReconcile({ status: 'interrupted', needsReview: ['c1', 'c2'] }), true)
+  assert.equal(canReconcile({ status: 'running', needsReview: ['c1'] }), false)
+  assert.equal(canReconcile({ status: 'failed', needsReview: [] }), false)
+  assert.deepEqual(
+    buildResolutions(['c1', 'c2', 'c3'], {
+      c1: { outcome: 'completed', result: '  receipt #42  ' },
+      c2: { outcome: 'failed', result: 'timeout on bank API' },
+      c3: { outcome: 'not_executed', result: '' },
+    }),
+    [
+      { toolCallId: 'c1', outcome: 'completed', result: 'receipt #42' },
+      { toolCallId: 'c2', outcome: 'failed', result: 'timeout on bank API' },
+      { toolCallId: 'c3', outcome: 'not_executed' },
+    ],
+  )
+  assert.throws(() => buildResolutions(['c1'], { c1: { outcome: 'completed', result: '   ' } }))
+  assert.throws(() => buildResolutions(['c1'], { c1: { outcome: 'failed', result: '' } }))
+  assert.throws(() => buildResolutions(['c1'], { c1: { outcome: 'bogus', result: 'ok' } }))
 })

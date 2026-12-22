@@ -540,7 +540,13 @@ impl AppState {
             managed.approval_gate.cancel_all();
             managed.session.abort();
             managed.session.wait_for_idle().await;
-            if let Some(path) = managed.session.session_file() {
+            let session_file = managed.session.session_file();
+            let spill_dir = managed.spill_dir.clone();
+            // Explicitly drop the managed session (and its locked Journal file
+            // handle) BEFORE unlinking `.runs` so Windows NTFS does not leave
+            // the path in a delete-pending state.
+            drop(managed);
+            if let Some(path) = session_file {
                 if path.exists() {
                     SessionManager::delete_session(&path)?;
                     if log_path(&path).exists() {
@@ -548,8 +554,8 @@ impl AppState {
                     }
                 }
             }
-            if managed.spill_dir.exists() {
-                let _ = fs::remove_dir_all(&managed.spill_dir);
+            if spill_dir.exists() {
+                let _ = fs::remove_dir_all(&spill_dir);
             }
             let _ = self.audit_ledger.record(
                 Some(id.to_string()),
@@ -567,7 +573,9 @@ impl AppState {
             .into_iter()
             .find(|s| s.id == id)
             .ok_or_else(|| ServerError::NotFound(format!("Session '{id}' not found")))?;
-        let _journal = Journal::open(&summary.path)?;
+        // Verify no other process holds the journal lock, then release our handle
+        // before removing the `.runs` file on Windows.
+        drop(Journal::open(&summary.path)?);
         SessionManager::delete_session(&summary.path)?;
         fs::remove_file(log_path(&summary.path)).map_err(pi_session::SessionError::Io)?;
         let spill_dir = std::env::temp_dir().join("pi-server-spill").join(id);

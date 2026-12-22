@@ -32,6 +32,8 @@ const glyphs = {
   check: 'm5 12 4.5 4.5L19 7',
   alert: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v6m0 3v.5',
   wrench: 'M21 6l-4 4-3-3 4-4a6 6 0 0 0-8 7l-7 7a3 3 0 0 0 4 4l7-7a6 6 0 0 0 7-8',
+  trash: 'M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6',
+  memory: 'M6 4h12q2 0 2 2v14l-8-4-8 4V6q0-2 2-2z',
 }
 export function icon(name) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')

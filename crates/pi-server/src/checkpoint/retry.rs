@@ -7,10 +7,10 @@ use std::time::Duration;
 const MAX_AUTO_RETRIES: usize = 2;
 
 #[derive(Default, Clone, Copy)]
-pub(super) struct ResponseHint {
-    status: Option<u16>,
-    delay_ms: Option<u64>,
-    retryable: Option<bool>,
+pub(crate) struct ResponseHint {
+    pub(crate) status: Option<u16>,
+    pub(crate) delay_ms: Option<u64>,
+    pub(crate) retryable: Option<bool>,
 }
 
 impl From<&ProviderResponse> for ResponseHint {

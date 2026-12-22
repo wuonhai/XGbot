@@ -99,7 +99,7 @@ Invoke-RestMethod "$session/inbox"
 
 会话快照和步骤快照中的 `outputs` 按 `turn`、`step` 和 `attempt` 隔离。每项的 `blocks` 是按顺序排列的正文块，流式草稿的 `seq` 为最近一次正文变化的日志序号。运行中显示 `streaming`，其余尝试独立标记为 `interrupted`、`failed` 或 `aborted`。选择重新生成后，先前达到上限的正文单独标记为 `truncated`。若完整回答已写入日志、会话树尚未保存就退出，会话快照可返回 `recorded` 供检查。恢复时复用已保存的完整回答。
 
-服务端可以恢复已持久化的最新正文。断线时可能有部分文本已经落盘但尚未到达浏览器。日志不记录浏览器的实际阅读位置，也不重放每个 token 的显示时序。每次正文变化都需要同步磁盘，高频输出时会增加 I/O。请按会话数据的敏感程度保护和备份日志。
+服务端可以恢复已持久化的最新正文。断线时可能有部分文本已经落盘但尚未到达浏览器。日志不记录浏览器的实际阅读位置，也不重放每个 token 的显示时序。流式草稿会立即写入文件（进程退出时由操作系统保留），同时按 250ms / 4 KiB 合并 `sync_data()` 以降低高频输出 I/O；所有恢复边界记录（如 `Prepared`、`Answer`、`Intent`、`Result`、`End`）仍逐条同步落盘。请按会话数据的敏感程度保护和备份日志。
 
 消息投递参考 [OMP 的领取与释放机制](https://github.com/can1357/oh-my-pi/blob/4428cb0c569f19507cea63d0390d4e2ba7706771/packages/agent/src/types.ts#L45-L74)和 [DSH 的收件箱投影](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/core/agent-loop/src/inbox.ts#L91-L121)。尝试分离参考 [DSH 对中断输出的处理](https://github.com/deepseek-ai/deepseek-harness/blob/9e7a0955611d0ce6ad198b8b750cbb90ee1d120b/packages/core/agent-loop/src/agent.ts#L480-L515)。
 

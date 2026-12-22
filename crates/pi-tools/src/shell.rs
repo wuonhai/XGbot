@@ -1432,6 +1432,13 @@ impl AgentTool for ShellTool {
         })
     }
 
+    fn is_pre_effect_error(&self, err: &str) -> bool {
+        err.starts_with("[shell_guard:")
+            || err.starts_with("Working directory does not exist:")
+            || err.starts_with("Missing required string parameter ")
+            || err.starts_with("Failed to spawn shell:")
+    }
+
     async fn execute(
         &self,
         _tool_call_id: String,

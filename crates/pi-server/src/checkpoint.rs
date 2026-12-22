@@ -20,6 +20,7 @@ use pi_ai::{
 };
 use pi_session::{session_convert_to_llm, SessionManager};
 pub use retry::RequestError;
+pub(crate) use retry::ResponseHint;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -735,16 +736,36 @@ impl History {
         self.turns.last()?.steps.last()
     }
 }
+// Display-only streaming draft patches are written immediately to the OS file
+// (surviving process exit and visible to live snapshots) while coalescing
+// `sync_data()` flushes so high-throughput streams avoid per-token fsync stalls.
+// Every durability boundary (`Begin`, `Prepared`, `ModelDispatch`, `Answer`,
+// `Intent`, `Result`, `Uncertain`, `End`, etc.) still flushes synchronously.
+const OUTPUT_SYNC_INTERVAL_MS: u64 = 250;
+const OUTPUT_SYNC_BYTES: usize = 4096;
+
 struct Store {
     response: retry::ResponseHint,
     deferred: HashSet<String>,
     file: File,
     h: History,
     fault: Option<String>,
+    last_output_sync: Option<std::time::Instant>,
+    unsynced_output_bytes: usize,
+    #[cfg(test)]
+    sync_count: u64,
 }
 impl Store {
     // On an I/O failure no subsequent tool or model call is allowed in this process.
     fn append(&mut self, record: Record) -> Result<(), String> {
+        self.append_inner(record, true)
+    }
+
+    fn append_output(&mut self, attempt: u32, patch: output::Patch) -> Result<(), String> {
+        self.append_inner(Record::Output { attempt, patch }, false)
+    }
+
+    fn append_inner(&mut self, record: Record, force_sync: bool) -> Result<(), String> {
         if let Some(f) = &self.fault {
             return Err(f.clone());
         }
@@ -755,12 +776,35 @@ impl Store {
         };
         let mut bytes = serde_json::to_vec(&line).map_err(|e| e.to_string())?;
         bytes.push(b'\n');
+        let written_len = bytes.len();
+        let should_sync = force_sync
+            || self.unsynced_output_bytes.saturating_add(written_len) >= OUTPUT_SYNC_BYTES
+            || self.last_output_sync.is_none_or(|t| {
+                t.elapsed() >= std::time::Duration::from_millis(OUTPUT_SYNC_INTERVAL_MS)
+            });
         let result = self
             .file
             .write_all(&bytes)
-            .and_then(|_| self.file.sync_data())
+            .and_then(|_| {
+                if should_sync {
+                    self.file.sync_data()?;
+                }
+                Ok(())
+            })
             .map_err(|e| e.to_string())
             .and_then(|_| self.h.apply(line));
+        if result.is_ok() {
+            if should_sync {
+                self.unsynced_output_bytes = 0;
+                self.last_output_sync = Some(std::time::Instant::now());
+                #[cfg(test)]
+                {
+                    self.sync_count += 1;
+                }
+            } else {
+                self.unsynced_output_bytes = self.unsynced_output_bytes.saturating_add(written_len);
+            }
+        }
         if let Err(e) = &result {
             self.fault = Some(e.clone())
         }
@@ -834,7 +878,15 @@ impl Journal {
             file,
             h,
             fault: None,
+            last_output_sync: None,
+            unsynced_output_bytes: 0,
+            #[cfg(test)]
+            sync_count: 0,
         }))))
+    }
+    #[cfg(test)]
+    pub(crate) fn sync_count(&self) -> u64 {
+        self.lock().sync_count
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
         self.0.lock().expect("checkpoint lock")

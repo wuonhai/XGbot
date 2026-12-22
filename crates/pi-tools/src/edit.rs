@@ -864,6 +864,23 @@ impl AgentTool for EditTool {
         Ok(normalize_edit_arguments(args))
     }
 
+    fn is_pre_effect_error(&self, err: &str) -> bool {
+        err.starts_with("Missing required string parameter ")
+            || err.starts_with("Edit tool input is invalid.")
+            || err.starts_with("Could not edit file:")
+            || err.starts_with("Failed to read file ")
+            || (err.starts_with("File ") && err.contains(" is not valid UTF-8:"))
+            || err.starts_with("oldText must not be empty in ")
+            || (err.starts_with("edits[") && err.contains("].oldText must not be empty in "))
+            || err.starts_with("Could not find the exact text in ")
+            || err.starts_with("Could not find edits[")
+            || (err.starts_with("Found ") && err.contains(" occurrences of "))
+            || (err.starts_with("edits[") && err.contains(" overlap in "))
+            || err == "Replacement range is outside the base content."
+            || err == "Cannot preserve unchanged lines because the base content has a different line count."
+            || err.starts_with("No changes made to ")
+    }
+
     async fn execute(
         &self,
         _tool_call_id: String,

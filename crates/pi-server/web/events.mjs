@@ -26,6 +26,21 @@ export const userText = content => plain(content).replace(/\n\n<system-reminder>
 export const active = state => ['preparing', 'running', 'approval'].includes(state)
 export const canResume = run => ['failed', 'interrupted', 'aborted', 'incomplete', 'paused'].includes(run?.status)
   && !run.needsReview?.length
+export const canReconcile = run => ['failed', 'interrupted', 'aborted', 'paused'].includes(run?.status)
+  && Boolean(run.needsReview?.length)
+export function buildResolutions(ids, choices) {
+  return ids.map(toolCallId => {
+    const entry = choices?.[toolCallId] || {}
+    const outcome = entry.outcome
+    if (!['completed', 'failed', 'not_executed'].includes(outcome)) {
+      throw Error(`无效的核实结果: ${toolCallId}`)
+    }
+    if (outcome === 'not_executed') return { toolCallId, outcome }
+    const result = String(entry.result ?? '').trim()
+    if (!result) throw Error(`请为 ${toolCallId} 填写已核实的外部结果`)
+    return { toolCallId, outcome, result }
+  })
+}
 
 // A message_update is a full snapshot. Reuse a block by index while it streams,
 // and its tool by ID through execution, approval and the persisted toolResult.

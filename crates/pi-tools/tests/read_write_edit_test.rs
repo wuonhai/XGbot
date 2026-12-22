@@ -641,3 +641,28 @@ fn toolset_constructors_expose_expected_tools() {
         ]
     );
 }
+
+#[test]
+fn edit_and_write_classify_pre_effect_vs_uncertain_errors() {
+    use pi_agent::AgentTool;
+    let tmp = TempDir::new().unwrap();
+    let edit = pi_tools::EditTool::new(tmp.path());
+    assert!(edit.is_pre_effect_error(
+        "Could not find the exact text in foo.rs. The old text must match exactly."
+    ));
+    assert!(edit.is_pre_effect_error("Could not edit file: foo.rs. File not found."));
+    assert!(edit.is_pre_effect_error(
+        "Found 3 occurrences of the text in foo.rs. The text must be unique."
+    ));
+    assert!(edit.is_pre_effect_error("No changes made to foo.rs."));
+    assert!(edit.is_pre_effect_error("Edit tool input is invalid. edits must contain at least one replacement."));
+    // Post-write or abort errors MUST remain uncertain (false)
+    assert!(!edit.is_pre_effect_error("Failed to write file foo.rs: disk full"));
+    assert!(!edit.is_pre_effect_error("Operation aborted"));
+
+    let write = pi_tools::WriteTool::new(tmp.path());
+    assert!(write.is_pre_effect_error("Missing required string parameter `path`"));
+    assert!(!write.is_pre_effect_error("Failed to write file foo.rs: disk full"));
+    assert!(!write.is_pre_effect_error("Failed to create directory sub: access denied"));
+    assert!(!write.is_pre_effect_error("Operation aborted"));
+}

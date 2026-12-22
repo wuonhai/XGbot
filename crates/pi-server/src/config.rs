@@ -162,6 +162,7 @@ pub struct ServerConfig {
     pub default_system_prompt: String,
     pub tools_mode: ToolsMode,
     pub confirm_tools: Vec<String>,
+    pub cors_origins: Vec<String>,
     pub api_key: Option<String>,
     pub cache_retention: Option<CacheRetention>,
     pub default_thinking_level: ThinkingLevel,
@@ -198,6 +199,7 @@ impl Default for ServerConfig {
                     .to_string(),
             tools_mode: ToolsMode::All,
             confirm_tools: Vec::new(),
+            cors_origins: Vec::new(),
             api_key: None,
             cache_retention: Some(CacheRetention::Short),
             default_thinking_level: ThinkingLevel::High,
@@ -338,6 +340,7 @@ pub fn print_cli_usage() {
            --enable-web-tools        Enable DeepSeek web_search & web_fetch when API key is ready (env: PI_ENABLE_WEB_TOOLS=1|true)\n\
            --web-tools-base-url <URL> Override DeepSeek web tools base URL (default: https://api.deepseek.com/v1/tools, env: PI_WEB_TOOLS_BASE_URL)\n\
            --confirm-tool <NAME>     Tool requiring HITL approval (repeatable or comma-separated)\n\
+           --cors-origin <ORIGIN>    Allowed cross-origin browser Origin (repeatable or comma-separated; default: same-origin only; env: PI_CORS_ORIGINS)\n\
            --api-key <KEY>           Explicit provider API key (optional; defaults to env lookup)\n\
            -h, --help                Show this help message"
     );
@@ -402,6 +405,15 @@ where
             .web_tools_config
             .get_or_insert_with(WebToolsConfig::default);
         web_cfg.base_url = web_base;
+    }
+
+    if let Some(raw_cors) = env_non_empty(env, "PI_CORS_ORIGINS") {
+        for part in raw_cors.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                config.cors_origins.push(trimmed.to_string());
+            }
+        }
     }
 
     let mut provider_override = env_non_empty(env, "PI_PROVIDER");
@@ -497,6 +509,15 @@ where
                     let trimmed = part.trim();
                     if !trimmed.is_empty() {
                         config.confirm_tools.push(trimmed.to_string());
+                    }
+                }
+            }
+            "--cors-origin" => {
+                let raw = next_val(&mut iter, "--cors-origin")?;
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        config.cors_origins.push(trimmed.to_string());
                     }
                 }
             }

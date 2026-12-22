@@ -154,7 +154,7 @@ impl Journal {
             .get(&attempt)
             .map_or(&[][..], |d| d.blocks.as_slice());
         if let Some(patch) = Patch::between(old, &visible(message)) {
-            s.append(Record::Output { attempt, patch })?;
+            s.append_output(attempt, patch)?;
         }
         Ok(())
     }
@@ -215,5 +215,91 @@ mod tests {
             assert_eq!(draft.blocks, *blocks);
             assert!(Patch::between(&draft.blocks, blocks).is_none());
         }
+    }
+
+    #[test]
+    fn rapid_streaming_deltas_coalesce_fsyncs_without_losing_output_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = dir.path().join("stream_sync.jsonl");
+        let journal = Journal::open(&session_path).unwrap();
+        journal
+            .initialize(Settings {
+                session_id: "s-sync".into(),
+                model: crate::default_deepseek_anthropic_model(),
+                thinking: ThinkingLevel::Off,
+                system_prompt: String::new(),
+                confirm_tools: vec![],
+                web: false,
+                extensions: vec![],
+                compaction: Some(pi_session::CompactionSettings::default()),
+            })
+            .unwrap();
+        {
+            let mut s = journal.lock();
+            s.append(Record::Begin {
+                guard_version: loop_guard::VERSION,
+                budget: RunBudget::default(),
+                prompt: "hi".into(),
+                user_bytes: Some(2),
+                memory: None,
+                leaf: None,
+                key: None,
+            })
+            .unwrap();
+            s.append(Record::Request {
+                leaf: "leaf-1".into(),
+                keep: 0,
+                tail: vec![],
+            })
+            .unwrap();
+        }
+        let make_msg = |text: String, ts: u64| AssistantMessage {
+            content: vec![ContentBlock::text(text)],
+            api: "anthropic-messages".into(),
+            provider: "deepseek".into(),
+            model: "deepseek-flash".into(),
+            response_model: None,
+            response_id: None,
+            provider_thinking_level: None,
+            thinking_level: None,
+            diagnostics: None,
+            usage: Default::default(),
+            stop_reason: StopReason::Stop,
+            deferred: None,
+            error_message: None,
+            raw_stop_reason: None,
+            end_turn: None,
+            timestamp: ts,
+            duration_ms: None,
+        };
+        let syncs_before_stream = journal.sync_count();
+        let mut accumulated = String::new();
+        for i in 0..60 {
+            accumulated.push_str(if i % 2 == 0 { "你" } else { "好" });
+            let msg = make_msg(accumulated.clone(), 1);
+            journal.record_output(&msg).unwrap();
+        }
+        let syncs_after_stream = journal.sync_count();
+        let stream_syncs = syncs_after_stream - syncs_before_stream;
+        assert!(
+            stream_syncs <= 4,
+            "60 rapid small deltas should coalesce sync_data() calls, got {stream_syncs}"
+        );
+        // Reopening must recover every single streamed character intact.
+        drop(journal);
+        let reopened = Journal::open(&session_path).unwrap();
+        let outputs = reopened.outputs(&[]);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0]["status"], "interrupted");
+        assert_eq!(outputs[0]["blocks"], json!([accumulated]));
+        // Recording a durability boundary (`Answer`) must immediately sync_data().
+        let before_answer = reopened.sync_count();
+        reopened
+            .lock()
+            .append(Record::Answer {
+                message: Box::new(make_msg(accumulated, 2)),
+            })
+            .unwrap();
+        assert_eq!(reopened.sync_count(), before_answer + 1);
     }
 }

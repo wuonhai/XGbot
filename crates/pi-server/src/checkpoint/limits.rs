@@ -119,4 +119,30 @@ impl Journal {
             .and_then(|st| st.calls.get(parent))
             .is_some_and(|c| c.child_limited)
     }
+
+    /// Non-charging pre-check used before sleeping for a transient child retry.
+    /// Returns `Some(deadline_ms)` only if the parent turn and child budget still
+    /// allow another dispatch; returns `None` if already stopped, expired, or capped.
+    pub fn child_retry_deadline(&self, parent: &str) -> Option<Option<u64>> {
+        let s = self.lock();
+        let t = s.h.turns.last()?;
+        if t.control.aborted || t.status != Status::Running {
+            return None;
+        }
+        let budget = t.control.budget;
+        if budget.deadline_ms.is_some_and(|ms| now_millis() >= ms) {
+            return None;
+        }
+        let call = s.h.step()?.calls.get(parent)?;
+        if !call.started || call.result.is_some() || call.uncertainty.is_some() {
+            return None;
+        }
+        if budget
+            .max_child_model_calls
+            .is_some_and(|limit| call.child_model_calls >= limit)
+        {
+            return None;
+        }
+        Some(budget.deadline_ms)
+    }
 }

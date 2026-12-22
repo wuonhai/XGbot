@@ -131,35 +131,95 @@ pub struct ConfirmRequest {
     pub reason: Option<String>,
 }
 
-async fn cors_middleware(req: Request, next: Next) -> Response {
-    if req.method() == Method::OPTIONS {
-        let mut resp = StatusCode::NO_CONTENT.into_response();
-        apply_cors_headers(&mut resp);
-        return resp;
-    }
-    let mut resp = next.run(req).await;
-    apply_cors_headers(&mut resp);
-    resp
+fn is_same_origin(origin: &str, host: Option<&str>) -> bool {
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let rest = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"));
+    let Some(authority) = rest else {
+        return false;
+    };
+    // Reject paths, query strings, fragments, or userinfo in Origin.
+    !authority.contains(['/', '?', '#', '@']) && authority.eq_ignore_ascii_case(host)
 }
 
-fn apply_cors_headers(resp: &mut Response) {
+fn allowed_cors_origin(origin: &str, allowed: &[String]) -> Option<HeaderValue> {
+    if allowed.iter().any(|item| item == "*") {
+        return Some(HeaderValue::from_static("*"));
+    }
+    if allowed
+        .iter()
+        .any(|item| item.trim().eq_ignore_ascii_case(origin))
+    {
+        return HeaderValue::from_str(origin).ok();
+    }
+    None
+}
+
+async fn cors_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let allowed = &state.config().cors_origins;
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    if let Some(ref origin_val) = origin {
+        if is_same_origin(origin_val, host.as_deref()) {
+            if req.method() == Method::OPTIONS {
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            return next.run(req).await;
+        }
+        if let Some(acao) = allowed_cors_origin(origin_val, allowed) {
+            if req.method() == Method::OPTIONS {
+                let mut resp = StatusCode::NO_CONTENT.into_response();
+                apply_cors_headers(&mut resp, acao);
+                return resp;
+            }
+            let mut resp = next.run(req).await;
+            apply_cors_headers(&mut resp, acao);
+            return resp;
+        }
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Cross-origin request blocked" })),
+        )
+            .into_response();
+    }
+
+    if req.method() == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    next.run(req).await
+}
+
+fn apply_cors_headers(resp: &mut Response, origin: HeaderValue) {
     let headers = resp.headers_mut();
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
         HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("*"),
+        HeaderValue::from_static("Content-Type, Idempotency-Key, Authorization"),
     );
+    headers.append(header::VARY, HeaderValue::from_static("Origin"));
 }
 
 /// Build the chat UI and Pi HTTP/SSE API.
 pub fn build_router(state: AppState) -> Router {
+    let cors_state = state.clone();
     Router::new()
         .merge(crate::web::routes())
         .route("/health", get(get_health))
@@ -192,7 +252,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}/pause", post(pause_session))
         .route("/sessions/{id}/confirm", post(confirm_tool_call))
         .with_state(state)
-        .layer(middleware::from_fn(cors_middleware))
+        .layer(middleware::from_fn_with_state(cors_state, cors_middleware))
 }
 
 async fn get_health(State(state): State<AppState>) -> Json<Value> {
