@@ -401,3 +401,44 @@ test('reconcile helpers validate needsReview decisions and shape resume payloads
   assert.throws(() => buildResolutions(['c1'], { c1: { outcome: 'failed', result: '' } }))
   assert.throws(() => buildResolutions(['c1'], { c1: { outcome: 'bogus', result: 'ok' } }))
 })
+
+test('Conversation attaches stable (turn, step, attempt) scopes on live stream and restore', () => {
+  const live = new Conversation()
+  live.event('step_start', { turn: 2, step: 3, attempt: 1, status: 'running' })
+  live.event('message_end', { message: assistant(text('hello ui')) })
+  assert.deepEqual(live.rows[0].scope, { turn: 2, step: 3, attempt: 1 })
+
+  const restored = Conversation.restore({
+    messages: [assistant(text('hello ui'))],
+    answerScopes: [{ turn: 2, step: 3, attempt: 1, timestamp: 123 }],
+    pending_approvals: [],
+    run: { turn: 2, step: 3, attempt: 1, status: 'completed' },
+  })
+  assert.deepEqual(restored.rows[0].scope, { turn: 2, step: 3, attempt: 1 })
+})
+
+test('polling keeps the original text row across drafts and final delivery but not a regenerated answer', () => {
+  const poll = (blocks, attempt = 1) => ({ messages: [], pending_approvals: [], is_streaming: true,
+    outputs: [{ status: 'streaming', turn: 1, step: 1, attempt, blocks }] })
+  const a = Conversation.restore(poll(['card']))
+  const b = Conversation.restore(poll(['card and text']), a)
+  assert.equal(b.rows[0], a.rows[0])
+  assert.equal(b.rows[0].text, 'card and text')
+  const c = Conversation.restore({ messages: [assistant(text('card and text'))], pending_approvals: [],
+    answerScopes: [{turn:1,step:1,attempt:1,timestamp:123}] }, b)
+  assert.equal(c.rows[0], a.rows[0])
+  assert.equal(c.rows[0].live, false)
+  const retry = Conversation.restore(poll(['card'], 2), c)
+  assert.notEqual(retry.rows[0], c.rows[0])
+})
+
+test('a poll replaces earlier tool rows even when the focused last answer row was reused', () => {
+  const timeline = new Timeline()
+  const card = { kind:'text', text:'plan' }
+  const call = { kind:'tool', name:'read', status:'running' }
+  timeline.sync([call, card], true)
+  const done = { ...call, status:'completed' }
+  timeline.sync([done, card], true)
+  assert.equal(timeline.items[0][0], done)
+  assert.equal(timeline.items[1][0], card)
+})

@@ -119,6 +119,8 @@ fn base_config(cwd: PathBuf, sessions_dir: PathBuf, model: Model) -> ServerConfi
         enable_web_tools: false,
         web_tools_config: None,
         discoverable_tools: pi_tools::DiscoverableToolRegistry::new(),
+        config_path: None,
+        providers_file: Default::default(),
     }
 }
 
@@ -351,6 +353,18 @@ async fn embedded_chat_assets_are_served_with_strict_content_types() {
         ("/ui/timeline.mjs", "text/javascript"),
         ("/ui/style.css", "text/css"),
         ("/ui/mark.svg", "image/svg+xml"),
+        ("/ui/ui/parser.mjs", "text/javascript"),
+        ("/ui/ui/eval.mjs", "text/javascript"),
+        ("/ui/ui/state.mjs", "text/javascript"),
+        ("/ui/ui/actions.mjs", "text/javascript"),
+        ("/ui/ui/registry.mjs", "text/javascript"),
+        ("/ui/ui/renderer.mjs", "text/javascript"),
+        ("/ui/ui/components/layout.mjs", "text/javascript"),
+        ("/ui/ui/components/display.mjs", "text/javascript"),
+        ("/ui/ui/components/data.mjs", "text/javascript"),
+        ("/ui/ui/components/inputs.mjs", "text/javascript"),
+        ("/ui/ui/components/organize.mjs", "text/javascript"),
+        ("/ui/ui/components/actions.mjs", "text/javascript"),
     ] {
         let response = server
             .client
@@ -3621,3 +3635,9 @@ mod retry;
 
 #[path = "support/hardening.rs"]
 mod hardening;
+
+#[path = "support/intelligent_ui.rs"]
+mod intelligent_ui;
+
+#[path = "support/providers.rs"]
+mod providers;

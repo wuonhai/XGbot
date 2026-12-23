@@ -22,7 +22,9 @@ use crate::approval::{ApprovalDecision, ServerEvent};
 use crate::checkpoint::{ResumeRequest, Start};
 use crate::config::apply_model_overrides;
 use crate::error::ServerError;
+use crate::providers::{SetActiveProviderRequest, UpsertProviderRequest};
 use crate::state::{AppState, ManagedSession};
+use crate::ui_state::UpdateUiStateRequest;
 
 /// Metadata for an active tool returned by `GET /tools`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,6 +59,8 @@ pub struct CreateSessionRequest {
     pub confirm_tools: Option<Vec<String>>,
     #[serde(default, alias = "enableWebTools")]
     pub enable_web_tools: Option<bool>,
+    #[serde(default, alias = "enableUi")]
+    pub enable_ui: Option<bool>,
     #[serde(default, alias = "thinkingLevel")]
     pub thinking_level: Option<ThinkingLevel>,
 }
@@ -223,6 +227,13 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .merge(crate::web::routes())
         .route("/health", get(get_health))
+        .route("/providers", get(get_providers))
+        .route("/providers/active", axum::routing::put(set_active_provider))
+        .route("/providers/reload", post(reload_providers))
+        .route(
+            "/providers/{id}",
+            axum::routing::put(upsert_provider).delete(delete_provider),
+        )
         .route("/tools", get(get_tools))
         .route("/extensions", get(get_extensions))
         .route("/memories", get(memories))
@@ -238,6 +249,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/tree", get(get_session_tree))
         .route("/sessions/{id}/context", get(get_context))
+        .route(
+            "/sessions/{id}/ui-state",
+            get(get_ui_state)
+                .put(update_ui_state)
+                .delete(reset_unavailable_ui_state),
+        )
         .route("/sessions/{id}/branch", post(branch_session))
         .route("/sessions/{id}/compact", post(compact_session))
         .route("/sessions/{id}/prompt", post(prompt_session))
@@ -257,22 +274,64 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn get_health(State(state): State<AppState>) -> Json<Value> {
     let cfg = state.config();
-    let tools_count = cfg.build_base_tools().len();
+    let active_model = state.active_model();
+    let snap = state.providers().snapshot();
+    let tools_count = state.build_base_tools().len();
     let skills_count = state.skills_result().skills.len();
-    let web_tools_enabled = cfg.web_tools_active(None);
+    let web_tools_enabled = state.web_tools_active(None);
+    let web_tools_ready = state.web_tools_ready();
+    let memory_enabled = state.memory().is_ok();
     Json(json!({
         "status": "ok",
-        "provider": cfg.default_model.provider,
-        "model": cfg.default_model.id,
-        "api": cfg.default_model.api,
-        "base_url": cfg.default_model.base_url,
-        "context_window": cfg.default_model.context_window,
-        "max_tokens": cfg.default_model.max_tokens,
+        "provider": active_model.provider,
+        "model": active_model.id,
+        "api": active_model.api,
+        "base_url": active_model.base_url,
+        "context_window": active_model.context_window,
+        "max_tokens": active_model.max_tokens,
         "thinking_level": cfg.default_thinking_level,
+        "active_provider_id": snap.active_id,
+        "config_path": snap.config_path,
         "tools_count": tools_count,
         "skills_count": skills_count,
         "web_tools_enabled": web_tools_enabled,
+        "web_tools_ready": web_tools_ready,
+        "memory_enabled": memory_enabled,
     }))
+}
+
+async fn get_providers(State(state): State<AppState>) -> Json<Value> {
+    Json(serde_json::to_value(state.providers().snapshot()).unwrap_or(Value::Null))
+}
+
+async fn set_active_provider(
+    State(state): State<AppState>,
+    Json(req): Json<SetActiveProviderRequest>,
+) -> Result<Json<Value>, ServerError> {
+    let snap = state.providers().set_active(&req.id)?;
+    Ok(Json(serde_json::to_value(snap).unwrap_or(Value::Null)))
+}
+
+async fn upsert_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpsertProviderRequest>,
+) -> Result<Json<Value>, ServerError> {
+    let snap = state.providers().upsert(&id, req)?;
+    Ok(Json(serde_json::to_value(snap).unwrap_or(Value::Null)))
+}
+
+async fn delete_provider(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let snap = state.providers().delete(&id)?;
+    Ok(Json(serde_json::to_value(snap).unwrap_or(Value::Null)))
+}
+
+async fn reload_providers(State(state): State<AppState>) -> Result<Json<Value>, ServerError> {
+    let snap = state.providers().reload()?;
+    Ok(Json(serde_json::to_value(snap).unwrap_or(Value::Null)))
 }
 
 #[derive(Deserialize)]
@@ -334,7 +393,7 @@ async fn get_extensions(State(state): State<AppState>) -> Json<Vec<crate::Extens
 async fn get_tools(State(state): State<AppState>) -> Json<Vec<ToolInfo>> {
     let cfg = state.config();
     let confirm_set: HashSet<&str> = cfg.confirm_tools.iter().map(String::as_str).collect();
-    let tools = cfg
+    let tools = state
         .build_base_tools()
         .into_iter()
         .map(|t| ToolInfo {
@@ -377,8 +436,9 @@ async fn complete_turn(
     Json(req): Json<CompleteRequest>,
 ) -> Result<Json<AssistantMessage>, ServerError> {
     let cfg = state.config();
+    let active_default = state.active_model();
     let model = apply_model_overrides(
-        &cfg.default_model,
+        &active_default,
         req.provider,
         req.model,
         req.api,
@@ -394,7 +454,7 @@ async fn complete_turn(
     };
 
     let mut opts = SimpleStreamOptions::default();
-    opts.base.api_key = cfg.resolve_api_key(&model.provider);
+    opts.base.api_key = state.resolve_api_key(&model.provider, Some(&model.base_url));
     opts.base.cache_retention = cfg.cache_retention;
     opts.base.temperature = req.temperature;
     opts.base.max_tokens = req.max_tokens.map(u64::from);
@@ -431,6 +491,8 @@ async fn create_session(
             "provider": agent_state.model.provider,
             "api": agent_state.model.api,
             "thinkingLevel": agent_state.thinking_level,
+            "enableUi": managed.enable_ui,
+            "enableWebTools": managed.enable_web_tools,
             "session_file": session_file,
         })),
     ))
@@ -452,7 +514,12 @@ async fn get_session(
         "leaf_id": managed.session.leaf_id(),
         "is_streaming": agent_state.is_streaming,
         "thinkingLevel": agent_state.thinking_level,
+        "enableUi": managed.enable_ui,
+        "enableWebTools": managed.enable_web_tools,
         "messages": agent_state.messages,
+        "answerScopes": managed.journal.answer_scopes(),
+        "uiState": managed.ui_state.snapshot(),
+        "uiStateUnavailable": managed.ui_state.is_unavailable(),
         "pending_approvals": managed.approval_gate.list_pending(),
         "run":managed.journal.cursor(),
         "inbox": inbox,
@@ -478,6 +545,37 @@ async fn delete_session(
 ) -> Result<Json<Value>, ServerError> {
     state.delete_session(&id).await?;
     Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+async fn get_ui_state(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let managed = state.get_or_open_session(&id).await?;
+    Ok(Json(managed.ui_state.snapshot()))
+}
+
+async fn reset_unavailable_ui_state(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ServerError> {
+    let managed = state.get_or_open_session(&id).await?;
+    managed.ui_state.reset_unavailable()?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn update_ui_state(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateUiStateRequest>,
+) -> Result<Json<Value>, ServerError> {
+    let managed = state.get_or_open_session(&id).await?;
+    if !managed.enable_ui {
+        return Err(ServerError::BadRequest(
+            "Interactive UI is disabled for this session".into(),
+        ));
+    }
+    Ok(Json(managed.ui_state.update(req)?))
 }
 
 async fn get_context(

@@ -158,6 +158,7 @@ def _build_confirm_payload(
 
     if action == "reject":
         return {
+            "approval_id": approval_data["approval_id"],
             "tool_call_id": tool_call_id,
             "decision": "reject",
             "reason": reject_reason or "Tool execution rejected by user",
@@ -174,12 +175,14 @@ def _build_confirm_payload(
             reps = updated_args_replace if isinstance(updated_args_replace, list) else [updated_args_replace]
             new_args = _apply_arg_replacements(new_args, reps)
         return {
+            "approval_id": approval_data["approval_id"],
             "tool_call_id": tool_call_id,
             "decision": "approve",
             "updated_args": new_args,
         }
 
     return {
+        "approval_id": approval_data["approval_id"],
         "tool_call_id": tool_call_id,
         "decision": "approve",
     }
@@ -241,6 +244,7 @@ def _stream_prompt_turn(
             updated_args_replace=updated_args_replace,
         )
         record = {
+            "approval_id": approval_info.get("approval_id"),
             "tool_call_id": approval_info.get("tool_call_id"),
             "tool_name": approval_info.get("tool_name"),
             "args": approval_info.get("args"),
@@ -493,6 +497,8 @@ def _call_api_once(prompt: str, options: dict[str, Any], context: dict[str, Any]
             cmd.extend(["--api", str(cfg["api"])])
         if cfg.get("base_url"):
             cmd.extend(["--base-url", str(cfg["base_url"])])
+        if cfg.get("thinking_level"):
+            cmd.extend(["--thinking", str(cfg["thinking_level"])])
         if confirm_tools:
             cmd.extend(["--confirm-tool", ",".join(confirm_tools)])
         if has_skills:

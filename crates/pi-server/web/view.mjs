@@ -2,22 +2,70 @@ import { $, el, icon, button } from './dom.mjs'
 import { active } from './events.mjs'
 import { Timeline } from './timeline.mjs'
 import { groupState, toolBody, toolRenderer } from './tools.mjs'
+import { createRichBodyRenderer } from './ui/renderer.mjs'
 
 let toastTimer
-export function toast(message) {
+export function dismissToast() {
+  clearTimeout(toastTimer)
   const node = $('#toast')
-  node.textContent = message
+  if (!node) return
+  node.hidden = true
+  node.replaceChildren()
+}
+export function toast(message, undo = null) {
+  const node = $('#toast')
+  if (!node) return
+  node.replaceChildren(el('span', 'toast-msg', message))
+  if (undo) node.append(button('撤销', () => { dismissToast(); undo() }))
   node.hidden = false
   clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => node.hidden = true, 3500)
+  toastTimer = setTimeout(dismissToast, undo ? 6500 : 3500)
+}
+
+const httpErrorHints = {
+  401: '密钥无效或未配置',
+  402: '账户余额不足',
+  403: '无访问权限',
+  404: '模型或接口不存在',
+  429: '请求过于频繁，请稍后重试',
+  500: '上游服务内部错误',
+  502: '上游网关错误',
+  503: '上游服务暂不可用',
+  504: '上游响应超时',
+}
+
+export function formatError(raw) {
+  const text = String(raw ?? '').trim()
+  if (!text) return ''
+  const match = /^(?:HTTP\s+|API\s+error\s*\(?|Error\s*\(?)?(\d{3})\)?(?:\s+[^:{]+)?(?::|\s+)\s*(\{[\s\S]*\})$/i.exec(text)
+  if (match) {
+    try {
+      const code = Number(match[1])
+      const parsed = JSON.parse(match[2])
+      const msg = parsed?.error?.message || parsed?.message || (typeof parsed?.error === 'string' ? parsed.error : '')
+      if (msg) {
+        const hint = httpErrorHints[code]
+        return `HTTP ${code}${hint ? `（${hint}）` : ''} · ${String(msg).trim()}`
+      }
+    } catch { /* Fall through to raw text. */ }
+  }
+  return text
 }
 
 function copy(text) {
+  let resetTimer
   const node = button('', async () => {
     try {
       await navigator.clipboard.writeText(text)
+      node.classList.add('copied')
+      node.title = '已复制'
       node.replaceChildren(icon('check'))
-      setTimeout(() => node.replaceChildren(icon('copy')), 1400)
+      clearTimeout(resetTimer)
+      resetTimer = setTimeout(() => {
+        node.classList.remove('copied')
+        node.title = '复制'
+        node.replaceChildren(icon('copy'))
+      }, 1400)
     } catch { toast('无法访问剪贴板，请选中文本复制') }
   }, 'icon', 'copy')
   node.title = '复制'
@@ -25,56 +73,186 @@ function copy(text) {
   return node
 }
 
-// Small text-only Markdown subset. No raw HTML, image requests or dynamic markup.
+// Safe text-only Markdown renderer. No raw HTML, image requests, or javascript: links.
 function inline(parent, text) {
-  const tokens = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/gi
+  const tokens = /`([^`\n]+)`|\*\*([^*\n]+?)\*\*|(?<!\w)__([^_\n]+?)__(?!\w)|~~([^~\n]+?)~~|\*([^\s*](?:[^*\n]*?[^\s*])?)\*|\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/gi
   let last = 0
   for (const m of text.matchAll(tokens)) {
-    parent.append(text.slice(last, m.index))
-    const node = el(m[1] ? 'code' : m[2] ? 'strong' : 'a', '', m[1] || m[2] || m[3])
-    if (m[4]) {
-      node.href = m[4]
+    if (m.index > last) parent.append(text.slice(last, m.index))
+    let node
+    if (m[1] != null) node = el('code', '', m[1])
+    else if (m[2] != null || m[3] != null) node = el('strong', '', m[2] ?? m[3])
+    else if (m[4] != null) node = el('del', '', m[4])
+    else if (m[5] != null) node = el('em', '', m[5])
+    else {
+      node = el('a', '', m[6])
+      node.href = m[7]
       node.target = '_blank'
       node.rel = 'noopener noreferrer'
     }
     parent.append(node)
     last = m.index + m[0].length
   }
-  parent.append(text.slice(last))
+  if (last < text.length) parent.append(text.slice(last))
 }
 
-function markdown(text) {
+function splitTableCells(line) {
+  let trimmed = line.trim()
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1)
+  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1)
+  return trimmed.split('|').map(c => c.trim())
+}
+
+function parseTableAlign(line) {
+  const trimmed = line.trim()
+  if (!trimmed.includes('|')) return null
+  const cells = splitTableCells(trimmed)
+  if (!cells.length || cells.some(c => !/^:?-+:?$/.test(c))) return null
+  return cells.map(c => c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : 'left')
+}
+
+function renderCodeBlock(lang, source) {
+  const wrap = el('div', 'source')
+  const head = el('div', 'code-head')
+  head.append(el('span', 'code-lang', lang || 'text'), copy(source))
+  const pre = el('pre')
+  pre.append(el('code', '', source))
+  wrap.append(head, pre)
+  return wrap
+}
+
+export function markdown(text) {
   const out = document.createDocumentFragment()
-  for (const [i, chunk] of text.split('```').entries()) {
-    if (i % 2) {
-      const source = chunk.replace(/^[\w.+#-]*\n/, '').trimEnd()
-      const pre = el('pre', 'source')
-      pre.append(copy(source), el('code', '', source))
-      out.append(pre)
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n')
+  let para = null
+  let quote = null
+  const listStack = []
+  const flushFlow = () => { para = null; quote = null; listStack.length = 0 }
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]
+    const trimmed = raw.trim()
+
+    // Fenced code blocks (supports 3+ backticks or tildes cleanly)
+    const openFence = /^(`{3,}|~{3,})(.*)$/.exec(trimmed)
+    if (openFence) {
+      flushFlow()
+      const marker = openFence[1]
+      const lang = openFence[2].trim().split(/\s+/)[0] || ''
+      const body = []
+      for (i++; i < lines.length; i++) {
+        const closeLine = lines[i].trim()
+        if (closeLine.length >= marker.length && closeLine[0] === marker[0] && /^(`+|~+)$/.test(closeLine)) break
+        body.push(lines[i])
+      }
+      out.append(renderCodeBlock(lang, body.join('\n').trimEnd()))
       continue
     }
-    let group
-    for (const line of chunk.split('\n')) {
-      if (!line.trim()) { group = null; continue }
-      const list = /^\s*(?:([-+*])|\d+\.)\s+/.exec(line)
-      const heading = /^#{1,6} +/.exec(line)
-      if (list) {
-        const kind = list[1] ? 'ul' : 'ol'
-        if (group?.localName !== kind) out.append(group = el(kind))
-        const item = el('li')
-        inline(item, line.slice(list[0].length))
-        group.append(item)
-      } else if (heading) {
-        const h = el('h3')
-        inline(h, line.slice(heading[0].length))
-        out.append(h)
-        group = null
-      } else {
-        if (group?.localName !== 'p') out.append(group = el('p'))
-        else group.append(el('br'))
-        inline(group, line)
+
+    if (!trimmed) { flushFlow(); continue }
+
+    // GFM tables: header row + delimiter row + body rows
+    if (raw.includes('|') && i + 1 < lines.length) {
+      const aligns = parseTableAlign(lines[i + 1])
+      if (aligns) {
+        flushFlow()
+        const headers = splitTableCells(raw)
+        const wrap = el('div', 'md-table-wrap')
+        const table = el('table', 'md-table')
+        const thead = el('thead')
+        const hr = el('tr')
+        for (let c = 0; c < aligns.length; c++) {
+          const th = el('th')
+          if (aligns[c] !== 'left') th.style.textAlign = aligns[c]
+          inline(th, headers[c] ?? '')
+          hr.append(th)
+        }
+        thead.append(hr)
+        const tbody = el('tbody')
+        for (i += 2; i < lines.length; i++) {
+          const rowLine = lines[i].trim()
+          if (!rowLine || !rowLine.includes('|')) { i--; break }
+          const cells = splitTableCells(rowLine)
+          const tr = el('tr')
+          for (let c = 0; c < aligns.length; c++) {
+            const td = el('td')
+            if (aligns[c] !== 'left') td.style.textAlign = aligns[c]
+            inline(td, cells[c] ?? '')
+            tr.append(td)
+          }
+          tbody.append(tr)
+        }
+        table.append(thead, tbody)
+        wrap.append(table)
+        out.append(wrap)
+        continue
       }
     }
+
+    // Horizontal rule
+    if (/^(?:[-*_]\s*){3,}$/.test(trimmed)) {
+      flushFlow()
+      out.append(el('hr'))
+      continue
+    }
+
+    // Headings (# -> h2, ## -> h3, ###+ -> h4)
+    const heading = /^(#{1,6})\s+(.*)$/.exec(trimmed)
+    if (heading) {
+      flushFlow()
+      const tag = heading[1].length === 1 ? 'h2' : heading[1].length === 2 ? 'h3' : 'h4'
+      const h = el(tag)
+      inline(h, heading[2])
+      out.append(h)
+      continue
+    }
+
+    // Blockquotes
+    const bq = /^\s*>\s?(.*)$/.exec(raw)
+    if (bq) {
+      para = null
+      listStack.length = 0
+      if (!quote) out.append(quote = el('blockquote'))
+      else quote.append(el('br'))
+      inline(quote, bq[1])
+      continue
+    }
+    quote = null
+
+    // Ordered & unordered lists with nesting & start preservation
+    const list = /^(\s*)(?:([-+*])|(\d+)\.)\s+(.*)$/.exec(raw)
+    if (list) {
+      para = null
+      const indent = list[1].replace(/\t/g, '  ').length
+      const kind = list[2] ? 'ul' : 'ol'
+      const startNum = list[3] ? Number(list[3]) : 1
+      while (listStack.length && indent < listStack.at(-1).indent) listStack.pop()
+      if (listStack.length && indent > listStack.at(-1).indent && listStack.at(-1).lastLi) {
+        const nested = el(kind)
+        if (kind === 'ol' && startNum !== 1) nested.start = startNum
+        listStack.at(-1).lastLi.append(nested)
+        listStack.push({ indent, kind, list: nested, lastLi: null })
+      } else {
+        if (listStack.length && listStack.at(-1).kind !== kind) listStack.pop()
+        if (!listStack.length) {
+          const rootList = el(kind)
+          if (kind === 'ol' && startNum !== 1) rootList.start = startNum
+          out.append(rootList)
+          listStack.push({ indent, kind, list: rootList, lastLi: null })
+        }
+      }
+      const item = el('li')
+      inline(item, list[4])
+      listStack.at(-1).list.append(item)
+      listStack.at(-1).lastLi = item
+      continue
+    }
+    listStack.length = 0
+
+    // Paragraph
+    if (!para) out.append(para = el('p'))
+    else para.append(el('br'))
+    inline(para, raw)
   }
   return out
 }
@@ -184,7 +362,8 @@ function disclosure(node, decide, child = false) {
       const args = row.args || {}
       glyph.replaceChildren(icon(renderer.icon || 'wrench'))
       label.textContent = renderer.label || row.name || '准备工具'
-      const target = args.pattern || args.path || args.command || args.query || args.url || row.name
+      const queryTarget = Array.isArray(args.queries) ? args.queries.join('；') : args.query
+      const target = args.pattern || args.path || args.command || queryTarget || args.url || row.name
       if (group) {
         label.textContent = groupLabel(rows, renderer, state)
         const done = rows.filter(r => !active(r.state) && r.state !== 'paused').length
@@ -205,16 +384,26 @@ function disclosure(node, decide, child = false) {
   }
 }
 
-function messageView(node, row) {
+function messageView(node, row, uiHost) {
   const user = row.kind === 'user'
   const body = el('div', user ? 'bubble' : 'markdown')
   const meta = el('div', 'meta')
   node.append(body, meta)
+  const rich = !user && uiHost
+    ? createRichBodyRenderer(body, {
+        store: uiHost.store,
+        registry: uiHost.registry,
+        renderMarkdown: markdown,
+        onDraft: uiHost.onDraft,
+      })
+    : null
   let last
-  return () => {
-    if (last?.text === row.text && last?.live === row.live) return
-    last = { text: row.text, live: row.live }
+  const update = () => {
+    const scopeKey = row.scope ? `${row.scope.turn}:${row.scope.step}:${row.scope.attempt}` : ''
+    if (last?.text === row.text && last?.live === row.live && last?.scopeKey === scopeKey) return
+    last = { text: row.text, live: row.live, scopeKey }
     if (user) body.textContent = row.text
+    else if (rich) rich.update(row.text, row.scope, !!row.live)
     else body.replaceChildren(markdown(row.text))
     node.classList.toggle('streaming', !!row.live)
     meta.replaceChildren()
@@ -223,11 +412,13 @@ function messageView(node, row) {
       meta.append(copy(row.text), time)
     }
   }
+  update.destroy = () => rich?.destroy()
+  return update
 }
 
 // Keep keyed disclosures across stream updates and page changes. An explicit
 // scroll anchor prevents growth at the other end from moving the reader.
-export function transcript(root, scroll, decide) {
+export function transcript(root, scroll, decide, uiContext = null) {
   const older = $('#older'), newer = $('#newer')
   const views = new Map()
   let session, timeline = new Timeline()
@@ -236,18 +427,22 @@ export function transcript(root, scroll, decide) {
     const visible = new Set(items.map(item => item[0]))
     for (const [row, view] of views) {
       if (!visible.has(row)) {
+        view.destroy?.()
         view.node.remove()
         views.delete(row)
       }
     }
     let next = root.firstChild
+    const host = uiContext && session?.uiStore && (session.enableUi || session.demo)
+      ? { store: session.uiStore, registry: uiContext.registry, onDraft: uiContext.onDraft }
+      : null
     for (const rows of items) {
       const row = rows[0]
       if (!views.has(row)) {
         const node = el('article', row.kind)
         const update = ['tool', 'thinking'].includes(row.kind)
-          ? disclosure(node, decide) : messageView(node, row)
-        views.set(row, { node, update })
+          ? disclosure(node, decide) : messageView(node, row, host)
+        views.set(row, { node, update, destroy: update.destroy })
       }
       const { node, update } = views.get(row)
       if (node !== next) root.insertBefore(node, next)

@@ -1,4 +1,8 @@
 /target
+/xgbot
+/xgbot.exe
+.pi/
+.xgbot/
 **/*.rs.bk
 *.pdb
 *.sqlite

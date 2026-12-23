@@ -91,7 +91,7 @@ export class Conversation {
     row.pending = false
   }
 
-  message(message, final) {
+  message(message, final, explicitScope = null) {
     if (message.role === 'user' && final) {
       const text = userText(message.content)
       if (!this.optimistic && !/^<system-reminder>[\s\S]*<\/system-reminder>$/.test(text)) {
@@ -111,12 +111,16 @@ export class Conversation {
       if (saved) return
       this.calls.clear()
     }
+    const scope = explicitScope || (this.run
+      ? { turn: this.run.turn || 0, step: this.run.step || 0, attempt: this.run.answerAttempt || this.run.attempt || 1 }
+      : null)
     this.answerStart ??= this.rows.length
     for (const [i, block] of blocks.entries()) {
       if (block.type === 'toolCall' && block.id) {
         this.call(block.id, block.name, block.arguments)
       } else if (block.type === 'thinking' || block.type === 'text') {
-        const row = this.blocks[i] ??= this.add(block.type, { time: message.timestamp })
+        const row = this.blocks[i] ??= this.add(block.type, { time: message.timestamp, scope })
+        if (scope && !row.scope) row.scope = scope
         row.text = block.redacted ? '' : block[block.type]
         row.live = !final && i === blocks.length - 1
       }
@@ -236,24 +240,63 @@ export class Conversation {
     }
   }
 
-  static restore(session) {
+  static restore(session, previous) {
     const chat = new Conversation()
     chat.run = session.run
     chat.inbox = session.inbox || []
     chat.outputs = (session.outputs || []).filter(o => o.status !== 'streaming')
+    const scopes = Array.isArray(session.answerScopes) ? session.answerScopes : []
+    let scopeCursor = 0
     for (const m of session.messages) {
       if (m.role === 'assistant' || m.role === 'user') chat.calls.clear()
       // A failed stream has a separate text-only attempt. Keep its error
       // metadata without displaying the same fragment as a completed answer.
       const failed = m.role === 'assistant' && ['error', 'aborted'].includes(m.stopReason)
-      chat.message(failed && chat.outputs.length ? { ...m, content: [] } : m, true)
+      let explicitScope = null
+      if (m.role === 'assistant' && !failed && scopeCursor < scopes.length) {
+        // Match by exact timestamp when available, otherwise advance sequentially.
+        let matchIdx = -1
+        for (let k = scopeCursor; k < scopes.length; k++) {
+          if (scopes[k].timestamp === m.timestamp) { matchIdx = k; break }
+        }
+        const chosen = matchIdx >= 0 ? scopes[matchIdx] : scopes[scopeCursor]
+        scopeCursor = matchIdx >= 0 ? matchIdx + 1 : scopeCursor + 1
+        explicitScope = { turn: chosen.turn, step: chosen.step, attempt: chosen.attempt }
+      }
+      chat.message(failed && chat.outputs.length ? { ...m, content: [] } : m, true, explicitScope)
     }
     for (const output of session.outputs || []) {
       if (output.status !== 'streaming') continue
-      chat.blocks = output.blocks.map(text => chat.add('text', { text, live: true }))
+      const scope = { turn: output.turn, step: output.step, attempt: output.attempt }
+      chat.blocks = output.blocks.map(text => chat.add('text', { text, live: true, scope }))
     }
     for (const p of session.pending_approvals) chat.event('approval_required', p)
     if (session.run?.status !== 'running' && !session.is_streaming) chat.finish(session.run)
+    // A poll rebuilds the transcript, but a mounted input belongs to the same
+    // answer even when its streaming draft just became a committed message.
+    if (previous) {
+      const index = rows => {
+        const map = new Map()
+        for (const row of rows) {
+          if (row.kind !== 'text' || !row.scope) continue
+          const { turn, step, attempt } = row.scope
+          const key = [turn, step, attempt].join(':')
+          if (!map.has(key)) map.set(key, [])
+          map.get(key).push(row)
+        }
+        return map
+      }
+      const old = index(previous.rows)
+      const reused = new Map()
+      for (const [key, rows] of index(chat.rows)) {
+        const prior = old.get(key)
+        if (prior) rows.forEach((row, i) => {
+          if (prior[i]) reused.set(row, Object.assign(prior[i], row))
+        })
+      }
+      chat.rows = chat.rows.map(row => reused.get(row) || row)
+      chat.blocks = chat.blocks.map(row => reused.get(row) || row)
+    }
     if (chat.run?.status !== 'failed') chat.error = ''
     return chat
   }

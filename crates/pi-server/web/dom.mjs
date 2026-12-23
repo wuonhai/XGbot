@@ -34,6 +34,9 @@ const glyphs = {
   wrench: 'M21 6l-4 4-3-3 4-4a6 6 0 0 0-8 7l-7 7a3 3 0 0 0 4 4l7-7a6 6 0 0 0 7-8',
   trash: 'M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6',
   memory: 'M6 4h12q2 0 2 2v14l-8-4-8 4V6q0-2 2-2z',
+  key: 'M15 7a4 4 0 1 0-3.5 3.97L4 18.5V21h3v-2h2v-2h2.03A4 4 0 0 0 15 7',
+  globe: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10',
+  settings: 'M4 7h4m4 0h8M4 17h10m4 0h2M8 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M14 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
 }
 export function icon(name) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')

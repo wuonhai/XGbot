@@ -11,7 +11,8 @@ export class Timeline {
 
   sync(rows, follow) {
     const wasLatest = this.end === this.items.length
-    if (this.seen && (this.last !== rows[this.seen - 1] || this.lastName !== this.last.name)) {
+    // A restored snapshot may reuse the final answer while replacing earlier tools.
+    if (this.seen && (this.rows !== rows || this.last !== rows[this.seen - 1] || this.lastName !== this.last.name)) {
       this.items = []
       this.seen = 0
     }
@@ -20,6 +21,7 @@ export class Timeline {
       if (canGroup(rows[this.seen - 1], row)) this.items.at(-1).push(row)
       else this.items.push([row])
     }
+    this.rows = rows
     this.last = rows.at(-1)
     this.lastName = this.last?.name
     if (follow || !this.end || this.end > this.items.length) this.latest()

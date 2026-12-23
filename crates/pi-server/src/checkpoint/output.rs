@@ -230,6 +230,7 @@ mod tests {
                 system_prompt: String::new(),
                 confirm_tools: vec![],
                 web: false,
+                enable_ui: false,
                 extensions: vec![],
                 compaction: Some(pi_session::CompactionSettings::default()),
             })

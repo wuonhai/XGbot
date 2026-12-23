@@ -18,6 +18,10 @@ use pi_tools::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::providers::{
+    project_config_path, ProviderProfile, XgbotConfigFile, CONFIG_DIR_NAME, CONFIG_FILE_NAME,
+};
+
 /// Active toolset selection mode for `pi-server`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -173,6 +177,10 @@ pub struct ServerConfig {
     pub enable_web_tools: bool,
     pub web_tools_config: Option<WebToolsConfig>,
     pub discoverable_tools: DiscoverableToolRegistry,
+    /// Optional path to Codex-style `.xgbot/config.toml` for provider & key hot-switching.
+    pub config_path: Option<PathBuf>,
+    /// Loaded `.xgbot/config.toml` contents (kept empty by default for test isolation).
+    pub providers_file: XgbotConfigFile,
 }
 
 /// Parsed CLI configuration for the `pi-server` binary.
@@ -210,6 +218,8 @@ impl Default for ServerConfig {
             enable_web_tools: false,
             web_tools_config: None,
             discoverable_tools: DiscoverableToolRegistry::new(),
+            config_path: None,
+            providers_file: XgbotConfigFile::default(),
         }
     }
 }
@@ -324,6 +334,7 @@ pub fn print_cli_usage() {
            --host <ADDR>             Bind host (default: 127.0.0.1, env: PI_SERVER_HOST)\n\
            --port <PORT>             Bind port (default: 3000, env: PI_SERVER_PORT)\n\
            --cwd <DIR>               Workspace root directory (default: current dir, env: PI_CWD)\n\
+           --config <FILE>           Path to .xgbot/config.toml (default: <cwd>/.xgbot/config.toml or ~/.xgbot/config.toml, env: XGBOT_CONFIG)\n\
            --sessions-dir <DIR>      Persisted JSONL sessions directory (default: <cwd>/.pi/sessions, env: PI_SESSIONS_DIR)\n\
            --memory                  Enable learned workspace memory in the session directory\n\
            --memory-file <FILE>      Opt-in UTF-8 workspace notes, relative to --cwd\n\
@@ -379,6 +390,7 @@ where
 
     let mut config = ServerConfig::default();
     let mut sessions_dir_explicit = false;
+    let mut explicit_config_path = env_non_empty(env, "XGBOT_CONFIG").map(PathBuf::from);
     let mut memory_file = None;
     let mut memory = false;
 
@@ -451,6 +463,7 @@ where
                     .map_err(|_| format!("invalid port '{raw}'"))?;
             }
             "--cwd" => config.cwd = PathBuf::from(next_val(&mut iter, "--cwd")?),
+            "--config" => explicit_config_path = Some(PathBuf::from(next_val(&mut iter, "--config")?)),
             "--sessions-dir" => {
                 config.sessions_dir = PathBuf::from(next_val(&mut iter, "--sessions-dir")?);
                 sessions_dir_explicit = true;
@@ -524,6 +537,55 @@ where
             "--api-key" => config.api_key = Some(next_val(&mut iter, "--api-key")?),
             other => return Err(format!("unknown argument '{other}' (use --help)")),
         }
+    }
+
+    // Discover `.xgbot/config.toml` from explicit `--config`/`XGBOT_CONFIG`,
+    // project-local `<cwd>/.xgbot/config.toml`, or `~/.xgbot/config.toml` (via passed `env`).
+    let resolved_config_path = explicit_config_path.or_else(|| {
+        let local = project_config_path(&config.cwd);
+        if local.is_file() {
+            return Some(local);
+        }
+        env_non_empty(env, "USERPROFILE")
+            .or_else(|| env_non_empty(env, "HOME"))
+            .map(|h| PathBuf::from(h).join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME))
+    });
+    if let Some(ref cfg_path) = resolved_config_path {
+        if let Some(loaded) = XgbotConfigFile::load(cfg_path)? {
+            if let Some((id, active_profile)) = loaded.active_profile() {
+                config.default_model = active_profile.to_model(id, &config.default_model);
+                if config.api_key.is_none() {
+                    config.api_key = active_profile.resolve_key_with(id, |k| env.get(k).cloned());
+                }
+            }
+            if thinking_override.is_none() {
+                if let Some(level) = loaded.parsed_thinking()? {
+                    thinking_override = Some(level);
+                }
+            }
+            config.providers_file = loaded;
+        } else if !config.providers_file.model_providers.contains_key("deepseek") {
+            let mut seeded = XgbotConfigFile {
+                model_provider: Some("deepseek".to_string()),
+                ..Default::default()
+            };
+            seeded.model_providers.insert(
+                "deepseek".to_string(),
+                ProviderProfile {
+                    name: Some("DeepSeek 官方".to_string()),
+                    provider: Some(known_provider::DEEPSEEK.to_string()),
+                    api: Some(known_api::ANTHROPIC_MESSAGES.to_string()),
+                    base_url: Some(DEEPSEEK_ANTHROPIC_BASE_URL.to_string()),
+                    model: Some(DEEPSEEK_ANTHROPIC_DEFAULT_MODEL.to_string()),
+                    env_key: Some("DEEPSEEK_API_KEY".to_string()),
+                    api_key: None,
+                    context_window: Some(400_000),
+                    max_tokens: Some(128_000),
+                },
+            );
+            config.providers_file = seeded;
+        }
+        config.config_path = Some(cfg_path.clone());
     }
 
     config.default_model = apply_model_overrides(

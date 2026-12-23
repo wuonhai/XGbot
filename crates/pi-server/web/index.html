@@ -20,6 +20,8 @@
       <button id="search" data-icon="search">搜索会话</button>
       <button id="tools" data-icon="blocks">工具列表 <span id="count"></span></button>
       <button id="memories" data-icon="memory">长期记忆</button>
+      <button id="providers" data-icon="key">模型与密钥</button>
+      <button id="settings" data-icon="settings">设置</button>
       <button id="demo" data-icon="play">工具调用演示</button>
     </nav>
     <div class="section-label">工作区<button id="refresh" class="icon" aria-label="刷新会话" data-icon="refresh"></button></div>
@@ -79,8 +81,11 @@
         <div class="controls">
           <button type="button" id="attach" class="icon" aria-label="插入文本文件内容" data-icon="plus"></button>
           <input type="file" id="file" hidden accept="text/*,.md,.json,.rs,.toml,.js,.ts,.py,.csv,.log">
-          <button type="button" id="permissions" data-icon="shield" aria-label="工具审批设置">
-            <span>写入前确认</span><i data-icon="chevron"></i>
+          <button type="button" id="webMode" class="webToggle" data-icon="globe" role="switch" aria-checked="true" aria-label="联网搜索">
+            <span>联网搜索</span><i class="switchTrack" aria-hidden="true"></i>
+          </button>
+          <button type="button" id="uiMode" data-icon="alert" aria-label="恢复交互状态" hidden>
+            <span>交互状态异常</span>
           </button>
           <button type="button" id="model" aria-label="模型与思考强度">
             <span></span><small></small><i data-icon="chevron"></i>

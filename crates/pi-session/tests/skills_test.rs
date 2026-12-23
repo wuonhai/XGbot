@@ -248,3 +248,27 @@ fn invalid_yaml_and_gitignore_are_handled_gracefully() {
         .iter()
         .any(|d| d.kind == DiagnosticKind::Warning && d.message.contains("start or end with a hyphen")));
 }
+
+#[test]
+fn load_skills_discovers_xgbot_and_project_skills_directories_by_default() {
+    let root = tempdir().unwrap();
+    write_file(
+        &root.path().join(".xgbot/skills/custom-ops/SKILL.md"),
+        "---\nname: custom-ops\ndescription: Workspace .xgbot skill.\n---\nBody.\n",
+    );
+    write_file(
+        &root.path().join("skills/finance-bookkeeping/SKILL.md"),
+        "---\nname: finance-bookkeeping\ndescription: Project skills dir bookkeeping skill.\n---\nBody.\n",
+    );
+
+    let res = load_skills(&LoadSkillsOptions {
+        cwd: root.path().to_path_buf(),
+        agent_dir: None,
+        skill_paths: Vec::new(),
+        include_defaults: true,
+    });
+
+    assert!(find_skill(&res.skills, "custom-ops").is_some());
+    assert!(find_skill(&res.skills, "finance-bookkeeping").is_some());
+    assert_eq!(res.skills.len(), 2);
+}

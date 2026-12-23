@@ -52,6 +52,66 @@ pub(crate) fn routes() -> Router<AppState> {
             "image/svg+xml",
             include_str!("../web/mark.svg"),
         ),
+        (
+            "/ui/ui/parser.mjs",
+            "text/javascript",
+            include_str!("../web/ui/parser.mjs"),
+        ),
+        (
+            "/ui/ui/eval.mjs",
+            "text/javascript",
+            include_str!("../web/ui/eval.mjs"),
+        ),
+        (
+            "/ui/ui/state.mjs",
+            "text/javascript",
+            include_str!("../web/ui/state.mjs"),
+        ),
+        (
+            "/ui/ui/actions.mjs",
+            "text/javascript",
+            include_str!("../web/ui/actions.mjs"),
+        ),
+        (
+            "/ui/ui/registry.mjs",
+            "text/javascript",
+            include_str!("../web/ui/registry.mjs"),
+        ),
+        (
+            "/ui/ui/renderer.mjs",
+            "text/javascript",
+            include_str!("../web/ui/renderer.mjs"),
+        ),
+        (
+            "/ui/ui/components/layout.mjs",
+            "text/javascript",
+            include_str!("../web/ui/components/layout.mjs"),
+        ),
+        (
+            "/ui/ui/components/display.mjs",
+            "text/javascript",
+            include_str!("../web/ui/components/display.mjs"),
+        ),
+        (
+            "/ui/ui/components/data.mjs",
+            "text/javascript",
+            include_str!("../web/ui/components/data.mjs"),
+        ),
+        (
+            "/ui/ui/components/inputs.mjs",
+            "text/javascript",
+            include_str!("../web/ui/components/inputs.mjs"),
+        ),
+        (
+            "/ui/ui/components/organize.mjs",
+            "text/javascript",
+            include_str!("../web/ui/components/organize.mjs"),
+        ),
+        (
+            "/ui/ui/components/actions.mjs",
+            "text/javascript",
+            include_str!("../web/ui/components/actions.mjs"),
+        ),
     ] {
         router = router.route(path, get(move || async move {
             ([

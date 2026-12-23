@@ -157,7 +157,8 @@ registerToolRenderer('edit', { icon: 'edit', label: '编辑文件', body: editBo
 registerToolRenderer('write', { icon: 'edit', label: '写入文件' })
 registerToolRenderer('ls', { icon: 'folder', label: '列出目录' })
 registerToolRenderer('current_time', { icon: 'meter', label: '查询时间' })
-registerToolRenderer('web_search', { icon: 'search', label: '搜索网页' })
+registerToolRenderer('web_search', { icon: 'globe', label: '搜索网页' })
+registerToolRenderer('web_fetch', { icon: 'globe', label: '抓取网页' })
 for (const name of ['grep', 'find']) {
   registerToolRenderer(name, {
     icon: 'search', label: name === 'grep' ? '搜索内容' : '查找文件',

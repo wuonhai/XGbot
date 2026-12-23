@@ -365,6 +365,10 @@ impl Agent {
         self.inner.lock().expect("agent state lock").step_recorder = Some(recorder);
     }
 
+    pub fn set_get_api_key(&self, get_api_key: Option<GetApiKeyFn>) {
+        self.inner.lock().expect("agent state lock").get_api_key = get_api_key;
+    }
+
     pub fn set_tools(&self, tools: Vec<Arc<dyn AgentTool>>) {
         self.inner.lock().expect("agent state lock").tools = tools;
     }

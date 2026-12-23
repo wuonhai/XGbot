@@ -1,5 +1,5 @@
 # XGbot 28-Case Golden Agent Eval Suite (Promptfoo Master Config)
-# Runs against compiled `target/debug/pi-server.exe` + DeepSeek official `/responses` (`deepseek-chat`).
+# Runs against compiled `target/debug/pi-server.exe` default (`deepseek-flash`, Anthropic Messages 400K/128K, thinking=high).
 
 description: "XGbot 28-Case Golden Agent Eval Suite (BFCL + Terminal-Bench + Tau-Bench)"
 
@@ -8,13 +8,14 @@ prompts:
 
 providers:
   - id: "file://provider_pi_server.py"
-    label: "pi-server (deepseek-chat /responses)"
+    label: "pi-server (deepseek-flash high /anthropic)"
     config:
       server_bin: "target/debug/pi-server.exe"
       provider: "deepseek"
-      model: "deepseek-chat"
-      api: "openai-responses"
-      base_url: "https://api.deepseek.com"
+      model: "deepseek-flash"
+      api: "anthropic-messages"
+      base_url: "https://api.deepseek.com/anthropic"
+      thinking_level: "high"
       tools_mode: "all"
 
 evaluateOptions:

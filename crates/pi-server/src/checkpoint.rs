@@ -38,6 +38,8 @@ pub(crate) struct Settings {
     pub confirm_tools: Vec<String>,
     pub web: bool,
     #[serde(default)]
+    pub enable_ui: bool,
+    #[serde(default)]
     pub extensions: Vec<crate::ExtensionInfo>,
     #[serde(default)]
     pub compaction: Option<pi_session::CompactionSettings>,
@@ -297,6 +299,8 @@ struct Step {
     keep: usize,
     tail: Vec<AgentMessage>,
     answer: Option<AssistantMessage>,
+    // Derived from the original Answer on replay, independent of later tool retries.
+    answer_attempt: u32,
     calls: BTreeMap<String, Call>,
     failures: Vec<FailedAttempt>,
     attempt: u32,
@@ -401,6 +405,7 @@ impl Turn {
             "stopReason": stop,
             "step": self.steps.len(),
             "attempt": step.map_or(self.attempts, |s| s.attempt),
+            "answerAttempt": step.filter(|s| s.answer.is_some()).map(|s| s.answer_attempt),
             "status": self.status,
             "stepStatus": step.map(Step::status),
             "inboxId": step.and_then(|s|s.inbox_id),
@@ -670,6 +675,7 @@ impl History {
                                         }
                                     }
                                     step.abandoned = turn.control.aborted;
+                                    step.answer_attempt = step.attempt;
                                     step.answer = Some(*message);
                                 }
                             }
@@ -926,6 +932,26 @@ impl Journal {
             "turn": s.h.turns.len(), "step": turn.steps.len(), "attempt": step.attempt,
             "context": step.input.as_ref().map(|i| &i.report)
         })
+    }
+
+    /// Stable `(turn, step, attempt, timestamp)` scopes for every committed
+    /// assistant answer so clients restore attempt-isolated UI state cleanly.
+    pub fn answer_scopes(&self) -> Vec<Value> {
+        let s = self.lock();
+        let mut scopes = Vec::new();
+        for (i, turn) in s.h.turns.iter().enumerate() {
+            for (j, step) in turn.steps.iter().enumerate() {
+                if let Some(answer) = &step.answer {
+                    scopes.push(json!({
+                        "turn": i + 1,
+                        "step": j + 1,
+                        "attempt": step.answer_attempt,
+                        "timestamp": answer.timestamp,
+                    }));
+                }
+            }
+        }
+        scopes
     }
 
     pub fn turns(&self) -> Value {

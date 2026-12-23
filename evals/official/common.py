@@ -64,9 +64,10 @@ class PiServerClient:
         self,
         server_bin: Path = DEFAULT_SERVER_BIN,
         provider: str = "deepseek",
-        model: str = "deepseek-chat",
+        model: str = "deepseek-flash",
         api: str | None = None,
         base_url: str | None = None,
+        thinking_level: str | None = None,
         tools_mode: str = "none",
     ) -> None:
         self.server_bin = server_bin
@@ -75,6 +76,7 @@ class PiServerClient:
         self.api = api or "anthropic-messages"
         self._explicit_api = api
         self.base_url_upstream = base_url
+        self.thinking_level = thinking_level
         self.tools_mode = tools_mode
         self._tmp_root: Path | None = None
         self._proc: subprocess.Popen[bytes] | None = None
@@ -118,6 +120,8 @@ class PiServerClient:
             cmd.extend(["--api", self._explicit_api])
         if self.base_url_upstream:
             cmd.extend(["--base-url", self.base_url_upstream])
+        if self.thinking_level:
+            cmd.extend(["--thinking", self.thinking_level])
         env = os.environ.copy()
         env["DEEPSEEK_API_KEY"] = api_key
 

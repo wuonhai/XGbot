@@ -541,6 +541,14 @@ pub fn load_skills(options: &LoadSkillsOptions) -> LoadSkillsResult {
             add_result(load_skills_from_dir(agent_dir.join("skills"), "user"));
         }
         add_result(load_skills_from_dir(
+            options.cwd.join(".xgbot").join("skills"),
+            "project",
+        ));
+        add_result(load_skills_from_dir(
+            options.cwd.join("skills"),
+            "project",
+        ));
+        add_result(load_skills_from_dir(
             options.cwd.join(".pi").join("skills"),
             "project",
         ));

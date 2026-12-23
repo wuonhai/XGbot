@@ -478,9 +478,10 @@ def _run_agent_sse(
     sessions_dir: Path,
     instruction_text: str,
     path_note: str,
-    model: str,
+    model: str = "deepseek-flash",
     api: str | None = None,
     upstream_base_url: str | None = None,
+    thinking_level: str | None = None,
     timeout_s: float = 2400.0,
 ) -> dict[str, Any]:
     api_key = resolve_deepseek_api_key()
@@ -514,6 +515,8 @@ def _run_agent_sse(
         cmd.extend(["--api", api])
     if upstream_base_url:
         cmd.extend(["--base-url", upstream_base_url])
+    if thinking_level:
+        cmd.extend(["--thinking", thinking_level])
 
     env = os.environ.copy()
     env["DEEPSEEK_API_KEY"] = api_key
@@ -573,8 +576,8 @@ def _run_agent_sse(
     try:
         health_info = _wait_health(base_url, proc, timeout_s=20.0)
         print(
-            f"[fle]     pi-server /health: api={health_info.get('api')}, "
-            f"base_url={health_info.get('base_url')}, "
+            f"[fle]     pi-server /health: model={health_info.get('model')}, api={health_info.get('api')}, "
+            f"thinking={health_info.get('thinking_level')}, base_url={health_info.get('base_url')}, "
             f"context_window={health_info.get('context_window')}, "
             f"max_tokens={health_info.get('max_tokens')}, "
             f"tools_count={health_info.get('tools_count')}, "
@@ -1039,6 +1042,7 @@ def _run_single_task(
     timeout_s: float,
     api: str | None = None,
     upstream_base_url: str | None = None,
+    thinking_level: str | None = None,
 ) -> dict[str, Any]:
     task_dir = CACHE_DIR / "public_tasks" / task_name
     if not task_dir.exists():
@@ -1070,6 +1074,7 @@ def _run_single_task(
             model=model,
             api=api,
             upstream_base_url=upstream_base_url,
+            thinking_level=thinking_level,
             timeout_s=timeout_s,
         )
         comb = agent_stats["combined"]
@@ -1087,7 +1092,7 @@ def _run_single_task(
         for idx_sa, sr in enumerate(sa_runs, 1):
             print(
                 f"[fle]       subagent[{idx_sa}]: preset={sr.get('preset')} mode={sr.get('mode')} "
-                f"model={sr.get('modelId')} turns={sr.get('turns')} tools={sr.get('toolCalls')} "
+                f"model={sr.get('modelId')} thinking={sr.get('thinkingLevel')} turns={sr.get('turns')} tools={sr.get('toolCalls')} "
                 f"in={sr.get('inputTokens')} cr={sr.get('cacheReadTokens')} out={sr.get('outputTokens')} "
                 f"cost=${float(sr.get('costUsd') or 0.0):.5f} err={sr.get('isError')}",
                 flush=True,
@@ -1118,13 +1123,14 @@ def _run_single_task(
 
 def run_fle(
     tasks: list[str],
-    model: str = "deepseek-chat",
+    model: str = "deepseek-flash",
     judge_model: str = "deepseek-chat",
     concurrency: int = 1,
     timeout_s: float = 600.0,
     output_path: Path | None = None,
     api: str | None = None,
     upstream_base_url: str | None = None,
+    thinking_level: str | None = None,
 ) -> dict[str, Any]:
     # Ensure all requested tasks are fetched before spawning workers
     missing = [t for t in tasks if not (CACHE_DIR / "public_tasks" / t).exists()]
@@ -1136,7 +1142,7 @@ def run_fle(
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
         futs = {
-            pool.submit(_run_single_task, t, model, judge_model, timeout_s, api, upstream_base_url): t
+            pool.submit(_run_single_task, t, model, judge_model, timeout_s, api, upstream_base_url, thinking_level): t
             for t in tasks
         }
         for fut in concurrent.futures.as_completed(futs):
@@ -1204,7 +1210,8 @@ def run_fle(
 
     report = {
         "benchmark": "Finance-Last-Exam-v1.0",
-        "model": model,
+        "model": (ordered[0]["agent"].get("health") or {}).get("model", model) if ordered else model,
+        "thinking_level": (ordered[0]["agent"].get("health") or {}).get("thinking_level", thinking_level) if ordered else thinking_level,
         "api": api_label,
         "context_window": win_label,
         "judge_model": judge_model,
@@ -1237,16 +1244,17 @@ def main() -> int:
         default="lite4",
         help="Comma-separated FLE task names, 'lite4' (default), or 'all10'",
     )
-    parser.add_argument("--model", default="deepseek-chat", help="Agent model ID (default: deepseek-chat)")
+    parser.add_argument("--model", default="deepseek-flash", help="Agent model ID (default: deepseek-flash)")
     parser.add_argument("--api", default=None, help="Optional API override (default: pi-server default anthropic-messages)")
+    parser.add_argument("--thinking", default=None, help="Optional thinking level override (default: pi-server default high)")
     parser.add_argument("--base-url", default=None, help="Optional upstream base URL override")
     parser.add_argument("--judge-model", default="deepseek-chat", help="Rubric judge model ID (default: deepseek-chat)")
     parser.add_argument("--concurrency", type=int, default=1, help="Concurrent FLE tasks (default: 1)")
     parser.add_argument("--timeout", type=float, default=2400.0, help="Per-task SSE timeout in seconds (default: 2400)")
     parser.add_argument(
         "--output",
-        default=str(RESULTS_DIR / "fle_official_v4_delegated.json"),
-        help="Output JSON path (default: evals/.results/fle_official_v4_delegated.json)",
+        default=str(RESULTS_DIR / "fle_official_v5_flash.json"),
+        help="Output JSON path (default: evals/.results/fle_official_v5_flash.json)",
     )
     args = parser.parse_args()
 
@@ -1269,6 +1277,7 @@ def main() -> int:
         output_path=Path(args.output),
         api=args.api,
         upstream_base_url=args.base_url,
+        thinking_level=args.thinking,
     )
     return 0
 

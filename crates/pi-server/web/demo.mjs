@@ -65,9 +65,44 @@ export function* playback() {
   }
   cursor.step++
   yield [250, 'step_start', { ...cursor }]
+  const uiSpec = JSON.stringify({
+    version: 1,
+    id: 'timeout-rollout',
+    title: '灰度批处理与超时模拟',
+    children: [
+      {
+        type: 'grid',
+        columns: 2,
+        children: [
+          { type: 'metric', label: '当前每批服务数', value: '$batchSize', unit: '个' },
+          { type: 'metric', label: '总发布批次数', value: { op: 'ceilDiv', args: [48, '$batchSize'] }, unit: '批', trend: 'neutral', caption: '共 48 个客户端实例' },
+        ],
+      },
+      { type: 'slider', id: 'batchSize', label: '每批灰度实例数', min: 4, max: 16, step: 1, value: 8, unit: ' 个' },
+      { type: 'select', id: 'strategy', label: '失败回滚策略', options: ['自动回滚', '暂停人工确认'], value: '自动回滚', variant: 'segmented' },
+      {
+        type: 'row',
+        children: [
+          {
+            type: 'button',
+            label: '按此参数填入下一步指令',
+            variant: 'primary',
+            action: {
+              type: 'fill_prompt',
+              template: '请按每批 {{batchSize}} 个实例（共 {{batches}} 批）、策略「{{strategy}}」生成灰度发布清单。',
+              vars: { batches: { op: 'ceilDiv', args: [48, '$batchSize'] } },
+            },
+          },
+          { type: 'button', label: '恢复默认', variant: 'ghost', action: { type: 'reset_state' } },
+        ],
+      },
+    ],
+  })
   const answer = rejected ? '已取消修改。超时设置仍为 **15 秒**，没有执行测试。'
-    : '已将 `src/config.rs` 中的默认请求超时改为 **30 秒**。两项客户端测试均已通过。'
-  for (let n = 2; n < answer.length; n += 2) yield [43, 'message_update', message(content(answer.slice(0, n)))]
+    : '已将 `src/config.rs` 中的默认请求超时改为 **30 秒**。两项客户端测试均已通过。\n\n你可以在下方直接拖动滑块模拟灰度发布批次（后续文字继续流式输出时，你的调整会保持不变）：\n\n```xg-ui\n'
+      + uiSpec
+      + '\n```\n\n确认批次参数后，点击按钮即可把结果填入输入框，审核无误再发送给 Agent 执行。'
+  for (let n = 6; n < answer.length; n += 18) yield [28, 'message_update', message(content(answer.slice(0, n)))]
   yield [0, 'message_end', message(content(answer))]
   yield [0, 'run_end', { ...cursor, status: 'completed' }]
 }

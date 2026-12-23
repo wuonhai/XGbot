@@ -243,13 +243,14 @@ bunx promptfoo view
 
 ### Official Open-Source Benchmark Integrations (`evals/official/`)
 
-In addition to the 28-case Promptfoo regression suite, `evals/official/` integrates three real open-source benchmarks executed directly through our Rust `pi-server` binary (`POST /complete` -> `pi-ai` and `POST /sessions` SSE):
+In addition to the 28-case Promptfoo regression suite, `evals/official/` integrates five real open-source benchmarks executed directly through our Rust `pi-server` binary (`POST /complete` -> `pi-ai` and `POST /sessions` SSE):
 
 | Benchmark | Directory | Official Dataset Size | Execution Path |
 | --- | --- | ---: | --- |
 | **Official Gorilla BFCL v4** | `evals/official/bfcl/` | **1,240 tasks** (`simple_python` 400, `multiple` 200, `parallel` 200, `parallel_multiple` 200, `irrelevance` 240) | `pi-server.exe` `POST /complete` (`pi-ai`) + official `possible_answer/` AST grader |
 | **Official Sierra τ-bench** | `evals/official/tau_bench/` | **165 test tasks** (`retail` 115, `airline` 50) | `pi-server.exe` `POST /complete` (`pi-ai`, both Agent & User Simulator) + official `tau-bench` `env.calculate_reward()` |
-| **Official Finance Last Exam (FLE v1.0)** | `evals/official/fle/` | **10 Harbor 1.4 tasks** (`lite4` lightweight 4-task bundle ~1.4 MB, or `all10` ~1.07 GB via sparse-checkout) | `pi-server.exe` (`POST /sessions` SSE + all 7 Rust native tools incl. Git Bash `bash` + offline `fle-venv` Office/PDF libs) + anti-self-report disk artifact extraction + official atomic rubric & hard red-line gate judging (`POST /complete`) |
+| **Official Finance Last Exam (FLE v1.0)** | `evals/official/fle/` | **10 Harbor 1.4 tasks** (`lite4` lightweight 4-task bundle ~1.4 MB, or `all10` ~1.07 GB via sparse-checkout) | `pi-server.exe` (`POST /sessions` SSE + all Rust native tools incl. Git Bash `bash` + offline `fle-venv` Office/PDF libs) + anti-self-report disk artifact extraction + official atomic rubric & hard red-line gate judging (`POST /complete`) |
+| **Official MemoryAgentBench (ICLR 2026)** | `evals/official/memory_agent_bench/` | **4 competencies / 13 Table-3 sub-datasets** (`AR`, `TTL`, `LRU`, `CR/SF`, 2,071 QAs) + `memory.rs` live probe | `pi-server.exe` (`long_context` 4,096-tok chunked prefix via `POST /complete`, `agentic` episodic workspace via `POST /sessions` + `--memory`, and 10-check `workspace_memory_probe`) |
 | **Official Terminal-Bench** | `evals/official/terminal_bench/` | Docker task suite (`terminal-bench-core`) | `PiServerTerminalBenchAgent` (`BaseAgent`) running Linux `pi-server` (`POST /sessions` + SSE `bash` tool) inside each container |
 
 ```powershell
@@ -265,29 +266,72 @@ python evals/official/tau_bench/run_tau_bench.py --env airline --limit 2
 
 # 3. Official Finance Last Exam (FLE v1.0, sparse-fetches into evals/.cache/fle/ + Office/PDF/formualizer fle-venv)
 python evals/official/fle/download_fle.py --tasks lite4
-python evals/official/fle/run_fle.py --tasks cn-redemption-shock-long,samsonite-china-survey-long --concurrency 1 --timeout 2400 --output evals/.results/fle_official_v4_delegated.json
+python evals/official/fle/run_fle.py --tasks cn-redemption-shock-long,samsonite-china-survey-long --model deepseek-flash --concurrency 1 --timeout 2400 --output evals/.results/fle_official_v5_flash.json
 python evals/official/fle/run_fle.py --tasks lite4 --concurrency 1
 
-# 4. Official Terminal-Bench (requires Docker Desktop + Linux pi-server binary; see evals/official/terminal_bench/README.md)
+# 4. Official MemoryAgentBench (ICLR 2026, caches repo + 4 HF Parquets into evals/.cache/memory_agent_bench/)
+python evals/official/memory_agent_bench/download_mab.py
+python evals/official/memory_agent_bench/run_mab.py --mode memory_probe       # 10-check live probe of pi-server --memory
+python evals/official/memory_agent_bench/run_mab.py --mode all --concurrency 6 --output evals/.results/memory_agent_bench.json
+
+# 5. Official Terminal-Bench (requires Docker Desktop + Linux pi-server binary; see evals/official/terminal_bench/README.md)
 ```
 
-#### Official FLE v1.0 Long-Task Scorecard: v1 vs. v2 vs. v3 vs. v4 + Official FLE Leaderboard
+#### Cross-Suite Live Benchmark Scorecard: Before (`deepseek-chat`) vs. Latest (`deepseek-flash` `high` + DSH Upgrades)
 
-Measured live with `deepseek-chat` parent + `document` subagent (`deepseek-reasoner` in v4) against `target/debug/pi-server.exe` (`--concurrency 1`, anti-self-report disk artifact inspection + strict official atomic rubric & hard red-line gate judge):
+All 4 live suites ran against compiled `target/debug/pi-server.exe` with zero Rust/API transport failures (`Terminal-Bench` Docker suite awaits Docker Desktop daemon on host):
+
+| Benchmark Suite | Scale | Before (`deepseek-chat`) | Latest (`deepseek-flash` `high` Anthropic 400K/128K) | Accuracy / Score Delta | KV Cache Hit | Fatal Errors | Cost (Before -> Latest) |
+| --- | ---: | --- | --- | --- | ---: | ---: | --- |
+| **Promptfoo Core Suite** (`latest.json` -> `promptfoo_v2_flash.json`) | 28 cases | **28/28 (100.0%)** (`openai-responses`) | **27/28 (96.4%)** (`bfcl` 12/12, `tb` 8/8, `tau` 7/8)\* | -1 case\* | `53.1%` -> **`88.8%`** | 0\* | `$0.041` -> **`$0.020`** (-49.6%) |
+| **Official Gorilla BFCL v4** (`bfcl_v4_full.json` -> `bfcl_v4_full_v2_flash.json`) | 1,240 tasks | **1,121/1,240 (90.4%)** (`simple` 93.8%, `mult` 91.5%, `par` 91.0%, `par_m` 83.5%, `irrel` 89.2%) | **1,106/1,240 (89.2%)** (`simple` 91.2%, `mult` 91.5%, `par` 88.5%, `par_m` 83.0%, `irrel` 89.6%) | -1.2 pp | `18.3%` -> **`51.6%`** | **0 / 1,240** | `$0.312` -> `$0.376` (+20.6%) |
+| **Official Sierra τ-bench** (`tau_bench_*_full.json` -> `tau_bench_*_v2_flash.json`) | 165 tasks | **121/165 (73.3%)** (`retail` 90/115 = 78.3%, `airline` 31/50 = 62.0%) | **129/165 (78.2%)** (`retail` **98/115 = 85.2%**, `airline` 31/50 = 62.0%) | **+4.9 pp** (`retail` **+7.0 pp**) | **`92.5%`** | **0 / 165** | `$1.258` -> `$1.288` (+2.4%) |
+| **Official FLE v1.0 Long** (`fle_official_v4_delegated.json` -> `fle_official_v5_flash.json`) | 2 long tasks | **44.6% Hard-Gated** (Raw 81.1%, 7/9 gates; `chat` -> `reasoner`) | **84.3% Hard-Gated** (Raw **84.3%**, **9/9 gates**; `flash` -> `flash`) | **+39.7 pp Hard-Gated** (+3.2 pp Raw) | `98.4%` -> **`99.1%`** | **0 / 432 turns** | `$6.660` -> **`$1.431`** (**-78.5%**) |
+
+*\*Promptfoo `tau-07-compaction-retention` (`132`-token 2-turn synthetic conversation) was intentionally rejected by the new DSH L3 Shrink Gate (`439 >= 132 tokens`) because LLM summarization expanded rather than shrank the tiny transcript.*
+
+#### Official FLE v1.0 Long-Task Scorecard: v1 vs. v2 vs. v3 vs. v4 vs. v5 + Official FLE Leaderboard
+
+Measured live against `target/debug/pi-server.exe` (`--concurrency 1`, anti-self-report disk artifact inspection + strict official atomic rubric & hard red-line gate judge):
 
 | Task | Run | API / Window | Turns (SubAg) | Disk Deliverables & `formualizer` Cached Formulas | Raw Ungated | Hard Gates | Hard-Gated | KV Cache Hit | Compactions (L2 / L3 / Client) | Fatal Errors | Combined Cost | Latency |
 | --- | --- | --- | ---: | --- | ---: | :---: | ---: | ---: | :---: | ---: | ---: | ---: |
 | `samsonite-china-survey-long` | **v1** (`fle_official.json`) | `openai-responses` 64K/8K | 115 (0) | `.xlsx` only (44KB, 738 formulas; `.docx` missing) | 0.0% (0/76) | `0/6` (`M1–M6`) | **0.0%** | 98.4% | 0 / 0 / 2 | 4 | $0.440 | 363.3s |
 | `samsonite-china-survey-long` | **v2** (`fle_official_v2_anthropic.json`) | `anthropic-messages` 400K/128K | 123 (0) | `.xlsx` only (61KB, 1,450 formulas; `.docx` missing) | 0.0% (0/76) | `0/6` (`M1–M6`) | **0.0%** | 99.3% | 0 / 0 / 0 | 6 | $0.763 | 513.9s |
 | `samsonite-china-survey-long` | **v3** (`fle_official_v3_subagent.json`) | `anthropic-messages` 400K/128K + retry + `formualizer` | 274 (0) | `.docx` (72KB, 22 tbls) + `.xlsx` (74KB, 1,078/1,078 cached) | 69.8% (53/76) | `6/6` (`M1–M6`) | **69.8%** | 99.4% | `1` / `0` / `0` (`l3Skipped=1`) | **0** | $3.065 | 1,183.8s |
-| `samsonite-china-survey-long` | **v4** (`fle_official_v4_delegated.json`) | `chat` (17t) -> **`document` `deep` (`deepseek-reasoner`, 119t)** | **136 (1)** | **`.docx` (125KB, 34 tbls) + `.xlsx` (103KB, 11 sheets, 2,482 formulas, 2,436 cached, 0 err)** | **89.2%** (67/76) | **`6/6` (`M1–M6`)** | **89.2%** | **98.4%** | **`2` / `1` / `0`** (`l3Skipped=2`, child) | **0** | $3.909 | 1,226.6s |
+| `samsonite-china-survey-long` | **v4** (`fle_official_v4_delegated.json`) | `chat` (17t) -> `document` `deep` (`deepseek-reasoner`, 119t) | 136 (1) | `.docx` (125KB, 34 tbls) + `.xlsx` (103KB, 11 sheets, 2,482 formulas, 2,436 cached, 0 err) | 89.2% (67/76) | `6/6` (`M1–M6`) | **89.2%** | 98.4% | `2` / `1` / `0` (`l3Skipped=2`, child) | **0** | $3.909 | 1,226.6s |
+| `samsonite-china-survey-long` | **v5** (`fle_official_v5_flash.json`) | **`deepseek-flash` `high` (219t) -> `document` `high` (77t)** | **296 (1)** | **`.docx` (127KB, 89 tbls) + `.xlsx` (105KB, 6 sheets, 2,083/2,083 cached, 0 err)** | **94.0%** (70/76) | **`6/6` (`M1–M6`)** | **94.0%** | **99.1%** | **`2` / `0` / `0`** (`l3Skipped=2`, 1p+1c) | **0** | **$1.066** | 2,457.4s |
 | `cn-redemption-shock-long` | **v1** (`fle_official.json`) | `openai-responses` 64K/8K | 154 (0) | `plan.docx` (45KB, 9 tables) | 57.1% (12/20) | `1/3` (PASS `R14`) | **0.0%** | 97.9% | 0 / 0 / 2 | 4 | $0.545 | 374.1s |
 | `cn-redemption-shock-long` | **v2** (`fle_official_v2_anthropic.json`) | `anthropic-messages` 400K/128K | 102 (0) | `redemption_execution_plan.pdf` (53KB) + `.xlsx` + 3 `.py` | 52.4% (11/20) | `1/3` (PASS `R14`) | **0.0%** | 99.0% | 0 / 0 / 0 | 5 | $0.732 | 508.8s |
 | `cn-redemption-shock-long` | **v3** (`fle_official_v3_subagent.json`) | `anthropic-messages` 400K/128K + retry + `formualizer` | 208 (0) | `plan.pdf` (2p, 23KB) + `.xlsx` (32KB, 206/206 cached, 0 err) + scripts | 58.7% (11/20) | `1/3` (PASS `R14`) | **0.0%** | 99.5% | `0` / `0` / `0` | **0** | $1.777 | 783.5s |
-| `cn-redemption-shock-long` | **v4** (`fle_official_v4_delegated.json`) | `chat` (132t) -> **`document` `deep` (`deepseek-reasoner`, 71t)** | **203 (1)** | **`plan.pdf` (3p, 73KB) + `.xlsx` (41KB, 6 sheets, 797/797 cached, 0 err)** + script | **73.0%** (14/20) | `1/3` (PASS `R14`; FAIL `R05b`, `R09b`) | **0.0%** | **98.3%** | **`1` / `0` / `0`** (`l3Skipped=1`, child) | **0** | $2.750 | 1,018.4s |
-| **2-Task Mean** | **v4 (`fle_official_v4_delegated.json`)** | `deepseek-chat` -> `document` (`deepseek-reasoner`) | **339 (2)** | 100% deliverables + **3,233/3,279 cached formulas, 0 err** | **81.1%** | **7/9** | **44.6%** | **98.4%** | `3` L2 / `1` L3 | **0 / 339** | **$6.660** (+$0.040 judge) | 2,275.8s |
+| `cn-redemption-shock-long` | **v4** (`fle_official_v4_delegated.json`) | `chat` (132t) -> `document` `deep` (`deepseek-reasoner`, 71t) | 203 (1) | `plan.pdf` (3p, 73KB) + `.xlsx` (41KB, 6 sheets, 797/797 cached, 0 err) + script | 73.0% (14/20) | `1/3` (PASS `R14`; FAIL `R05b`, `R09b`) | **0.0%** | 98.3% | `1` / `0` / `0` (`l3Skipped=1`, child) | **0** | $2.750 | 1,018.4s |
+| `cn-redemption-shock-long` | **v5** (`fle_official_v5_flash.json`) | **`deepseek-flash` `high` (75t) -> `document` `high` (61t)** | **136 (1)** | **`plan.pdf` (3p, 188KB) + `plan.docx` (47KB) + `.xlsx` (31KB, 6 sheets, 532/532 cached, 0 err)** | **74.6%** (15/20) | **`3/3` (`R05b`, `R09b`, `R14`)** | **74.6%** | **99.1%** | **`0` / `0` / `0`** | **0** | **$0.365** | 1,050.4s |
+| **2-Task Mean** | **v4 (`fle_official_v4_delegated.json`)** | `deepseek-chat` -> `document` (`deepseek-reasoner`) | 339 (2) | 100% deliverables + 3,233/3,279 cached formulas, 0 err | 81.1% | 7/9 | 44.6% | 98.4% | `3` L2 / `1` L3 | 0 / 339 | $6.660 (+$0.040 judge) | 2,275.8s |
+| **2-Task Mean** | **v5 (`fle_official_v5_flash.json`)** | **Unified `deepseek-flash` `high` -> `document` `high`** | **432 (2)** | **100% deliverables + 2,615/2,615 cached formulas (100%), 0 err** | **84.3%** | **9/9 (100%)** | **84.3%** | **99.1%** | **`2` L2 / `0` L3** | **0 / 432** | **$1.431** (+$0.039 judge) | 3,535.7s |
 
 *Official FLE v1.0 Leaderboard Context (`MiniMax-AI/Finance-Last-Exam` `README.md` & `docs/assets/js/data.js`, hard-gated per-judge; note per-task heatmap scores are unpublished `models: {}`):*
 - **Overall Detailed (28 tasks)**: Claude Opus 5.5 **62.1%** · MiniMax M4 **39.3%** · DeepSeek V4.1 Flash 1017 **24.3%**
-- **Consulting & CDD Detailed (6 tasks incl. Samsonite)**: Claude Opus 5.5 **73.05%** · MiniMax M4 **48.05%** · DeepSeek V4.1 Flash 1017 **18.78%** *(XGbot v4 `samsonite-china-survey-long`: **89.2%**, exceeding FLE's `85.0%` excellence bar!)*
-- **AM & Risk Detailed (6 tasks incl. CN Redemption Shock)**: Claude Opus 5.5 **57.87%** · MiniMax M4 **34.63%** · DeepSeek V4.1 Flash 1017 **25.99%** *(XGbot v4 `cn-redemption-shock-long`: **73.0% raw / 0.0% gated**)*
+- **Consulting & CDD Detailed (6 tasks incl. Samsonite)**: Claude Opus 5.5 **73.05%** · MiniMax M4 **48.05%** · DeepSeek V4.1 Flash 1017 **18.78%** *(XGbot v5 `samsonite-china-survey-long`: **94.0%**, exceeding FLE's `85.0%` excellence bar by +9.0 pp!)*
+- **AM & Risk Detailed (6 tasks incl. CN Redemption Shock)**: Claude Opus 5.5 **57.87%** · MiniMax M4 **34.63%** · DeepSeek V4.1 Flash 1017 **25.99%** *(XGbot v5 `cn-redemption-shock-long`: **74.6% Hard-Gated, 3/3 gates**!)*
+
+#### Official MemoryAgentBench (ICLR 2026, `arXiv:2507.05257v4`) Scorecard vs. Published Table 3 Baselines
+
+Measured live against compiled `target/debug/pi-server.exe` (`deepseek-flash`, `thinking_level: high`, `anthropic-messages`, saved to `evals/.results/memory_agent_bench.json`):
+
+- **`workspace_memory_probe` (`pi-server.exe --memory` / `crates/pi-server/src/memory.rs`)**: **10/10 PASS (100.0%)** in `34.9s` (`$0.00346`) — covering implicit & explicit retention + cross-session recall (`2/2`), conflict resolution + optimistic lock `409/200` (`3/3`), selective forgetting `别记住`/`忘记`/`DELETE` with zero leakage (`3/3`), and `memory.json` persistence across server restarts (`2/2`).
+- **Official MemoryAgentBench Table 3 Comparison (XGbot `long_context` 345 queries + `agentic` slice vs. Published Paper Baselines)**:
+
+| Agent / Model | AR: SH-QA | MH-QA | LME(S\*) | EventQA | **TTL: MCC** | Recom@5 | **TTL Avg** | LRU: InfSum | DetQA | **CR/SF: FC-SH** | **FC-MH** | **CR/SF Avg** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **XGbot `pi-server` (`deepseek-flash` `high`, `long_context`)** | **88.0%** | 0.0%\* | 4.0%\* | 0.0%\* | **89.6%**† | **16.0%** | **52.8%** | 0.0%\* | **86.7%**† | **93.3%** | **46.7%** | **70.0%** |
+| **XGbot `pi-server` (`agentic` episodic, 0 trunc, n=3/src)** | **100.0%** (`$0.006`) | **33.3%** (`$0.005`) | — | — | ‡ | — | — | — | ‡ | ‡ | ‡ | — |
+| *Paper: GPT-5-mini (400K)* | 85.0 | 71.0 | 63.3 | 78.2 | 84.0 | 13.2 | 48.6 | 56.3 | 76.1 | 78.0 | 28.0 | 53.0 |
+| *Paper: Claude-3.7-Sonnet (200K)* | 77.0 | 53.0 | 34.0 | 74.6 | 89.4 | 18.3 | 53.9 | 52.5 | 71.8 | 43.0 | 2.0 | 22.5 |
+| *Paper: GPT-4o (128K)* | 72.0 | 51.0 | 32.0 | 77.2 | 87.6 | 12.3 | 50.0 | 32.2 | 77.5 | 60.0 | 5.0 | 32.5 |
+| *Paper: HippoRAG-v2 (4o-mini)* | 76.0 | 66.0 | 50.7 | 67.6 | 61.4 | 10.2 | 35.8 | 14.6 | 57.7 | 54.0 | 5.0 | 29.5 |
+| *Paper: MemGPT / Letta (4o-mini)* | 41.0 | 38.0 | 32.0 | 26.2 | 67.6 | 14.0 | 40.8 | 2.5 | 42.3 | 28.0 | 3.0 | 15.5 |
+| *Paper: Mem0 (4o-mini)* | 25.0 | 32.0 | 36.0 | 37.5 | 32.4 | 10.0 | 21.2 | 4.8 | 36.6 | 18.0 | 2.0 | 10.0 |
+
+*\*Initial `long_context` run used `--max-context-tokens 330000` (`o200k_base`) + 81 multi-turn headers, pushing those 4 ultra-long sub-datasets past DeepSeek's single-call ceiling (`stopReason="length", output=1`). `run_mab.py` has been updated to default to `260,000` tokens with automatic 20%-tighter retry on empty `length` truncation.*
+*†Parsed accuracy extracting `"label: <id>"` on `ICL-*` (`Bank77 96.0%`, `Clinic150 100.0%`, `NLU 88.0%`, `TREC-C 88.0%`, `TREC-F 76.0%`) and JSON `"answer"` on `DetQA` (per official repo README recommendation); raw unmodified strict `exact_match` = `0.0%` on both.*
+*‡`agentic` slices after `MH-QA` (`FC-SH`, `FC-MH`, `ICL-Bank77`, `DetQA`) hit HTTP `402 Insufficient Balance` on the DeepSeek API account and were halted cleanly without re-running.*

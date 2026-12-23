@@ -226,6 +226,9 @@ def run_bfcl(
     categories: list[str],
     limit_per_category: int | None = None,
     concurrency: int = 8,
+    model: str = "deepseek-flash",
+    api: str | None = None,
+    thinking_level: str | None = None,
     output_path: Path | None = None,
     fresh: bool = False,
 ) -> dict[str, Any]:
@@ -269,8 +272,16 @@ def run_bfcl(
     progress_count = len(all_tasks) - len(pending_tasks)
     progress_pass = sum(1 for _, q, _ in all_tasks if completed_by_id.get(str(q["id"]), {}).get("passed"))
 
+    health_info: dict[str, Any] = {}
     if pending_tasks:
-        with PiServerClient(tools_mode="none") as client:
+        with PiServerClient(model=model, api=api, thinking_level=thinking_level, tools_mode="none") as client:
+            health_info = dict(client.health)
+            print(
+                f"[bfcl] pi-server /health: model={health_info.get('model')}, api={health_info.get('api')}, "
+                f"thinking_level={health_info.get('thinking_level')}",
+                flush=True,
+            )
+
             def _eval_one(item: tuple[str, dict[str, Any], list[dict[str, Any]] | None]) -> dict[str, Any]:
                 cat, q, gt = item
                 t0 = time.perf_counter()
@@ -292,7 +303,7 @@ def run_bfcl(
                     system_prompt=sys_prompt,
                     tools=tools,
                     temperature=0.0,
-                    max_tokens=1024,
+                    max_tokens=8192,
                 )
 
                 emitted: list[dict[str, Any]] = []
@@ -328,11 +339,13 @@ def run_bfcl(
                     "reason": reason,
                     "emitted": emitted,
                     "latency_ms": int((time.perf_counter() - t0) * 1000),
+                    "input_tokens": u_in,
                     "prompt_tokens": u_prompt,
                     "completion_tokens": u_out,
                     "cached_tokens": u_cr,
                     "tokens": u_tot,
                     "cost": float(cost_obj.get("total") or 0.0),
+                    "is_error": stop_reason == "error",
                 }
 
             with open(ckpt_path, "a", encoding="utf-8") as ckpt_file:
@@ -376,14 +389,21 @@ def run_bfcl(
 
     total_passed = sum(1 for r in results if r["passed"])
     total_cases = len(results)
+    total_input = sum(int(r.get("input_tokens") or max(0, int(r.get("prompt_tokens") or 0) - int(r.get("cached_tokens") or 0))) for r in results)
     total_prompt = sum(int(r.get("prompt_tokens") or 0) for r in results)
     total_comp = sum(int(r.get("completion_tokens") or 0) for r in results)
     total_cached = sum(int(r.get("cached_tokens") or 0) for r in results)
     total_tokens = sum(int(r.get("tokens") or 0) for r in results)
     total_cost = sum(float(r.get("cost") or 0.0) for r in results)
+    rust_errors = sum(1 for r in results if r.get("is_error") or str(r.get("reason", "")).startswith("pi-ai error:"))
+    cache_hit = (total_cached / (total_input + total_cached)) if (total_input + total_cached) > 0 else 0.0
 
     print("\n" + "=" * 98)
-    print("Official BFCL v4 Scorecard (via Rust pi-server POST /complete -> pi-ai)")
+    print(
+        f"Official BFCL v4 Scorecard (model={health_info.get('model') or model}, "
+        f"api={health_info.get('api') or api or 'anthropic-messages'}, "
+        f"thinking={health_info.get('thinking_level') or thinking_level or 'high'})"
+    )
     print("=" * 98)
     print(f"{'Category':<22} {'Passed':>10} {'Accuracy':>10} {'Prompt':>10} {'Comp':>9} {'Cached':>10} {'Cost($)':>10}")
     print("-" * 98)
@@ -402,20 +422,26 @@ def run_bfcl(
         f"{total_prompt:>10} {total_comp:>9} {total_cached:>10} {total_cost:>10.5f}"
     )
     print(
-        f"Total Tokens: {total_tokens:,} (prompt={total_prompt:,}, completion={total_comp:,}, cached={total_cached:,}) | "
-        f"Total Cost: ${total_cost:.5f} | Wall: {wall_s:.1f}s"
+        f"Total Tokens: {total_tokens:,} (prompt={total_prompt:,}, completion={total_comp:,}, cached={total_cached:,}, "
+        f"cache_hit={cache_hit * 100:.1f}%) | Errors: {rust_errors} | Total Cost: ${total_cost:.5f} | Wall: {wall_s:.1f}s"
     )
     print("=" * 98)
 
     summary = {
         "benchmark": "BFCL_v4_official",
+        "model": health_info.get("model") or model,
+        "api": health_info.get("api") or api,
+        "thinking_level": health_info.get("thinking_level") or thinking_level,
         "categories": by_cat,
         "passed": total_passed,
         "total": total_cases,
         "accuracy": round(tot_acc, 2),
+        "rust_errors": rust_errors,
+        "input_tokens": total_input,
         "prompt_tokens": total_prompt,
         "completion_tokens": total_comp,
         "cached_tokens": total_cached,
+        "cache_hit_ratio": round(cache_hit, 6),
         "tokens": total_tokens,
         "cost_usd": round(total_cost, 6),
         "wall_s": round(wall_s, 2),
@@ -437,6 +463,9 @@ def main() -> int:
         default=list(CATEGORIES.keys()),
         help="BFCL categories to run (default: all 5 core categories)",
     )
+    parser.add_argument("--model", default="deepseek-flash", help="Model ID (default: deepseek-flash)")
+    parser.add_argument("--api", default=None, help="Optional API override (default: pi-server default anthropic-messages)")
+    parser.add_argument("--thinking", default=None, help="Optional thinking level override (default: pi-server default high)")
     parser.add_argument(
         "--limit",
         type=int,
@@ -446,7 +475,7 @@ def main() -> int:
     parser.add_argument("--concurrency", type=int, default=8, help="Concurrent /complete calls (default: 8)")
     parser.add_argument(
         "--output",
-        default=str(RESULTS_DIR / "bfcl_v4_full.json"),
+        default=str(RESULTS_DIR / "bfcl_v4_full_v2_flash.json"),
         help="Output JSON report path",
     )
     parser.add_argument("--fresh", action="store_true", help="Ignore existing checkpoint and start from scratch")
@@ -455,6 +484,9 @@ def main() -> int:
         categories=args.categories,
         limit_per_category=args.limit,
         concurrency=args.concurrency,
+        model=args.model,
+        api=args.api,
+        thinking_level=args.thinking,
         output_path=Path(args.output),
         fresh=args.fresh,
     )

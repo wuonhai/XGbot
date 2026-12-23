@@ -23,7 +23,10 @@ use crate::checkpoint::{log_path, Journal, Recorder, Settings};
 use crate::config::{apply_model_overrides, ServerConfig, ToolsMode};
 use crate::error::ServerError;
 use crate::extensions::{Extension, ExtensionInfo, ExtensionRuntime, Registry, SessionInfo};
+use crate::providers::ProviderStore;
 use crate::router::CreateSessionRequest;
+use crate::ui_prompt::append_intelligent_ui_guidance;
+use crate::ui_state::{ui_state_path, UiStateStore};
 
 const SESSION_EVENT_CHANNEL_CAPACITY: usize = 1024;
 
@@ -66,6 +69,9 @@ impl SubagentTotals {
 pub struct ManagedSession {
     pub(crate) memory: Option<crate::MemoryStore>,
     pub(crate) journal: Journal,
+    pub(crate) ui_state: UiStateStore,
+    pub(crate) enable_ui: bool,
+    pub(crate) enable_web_tools: bool,
     pub(crate) runtime: ExtensionRuntime,
     pub(crate) operation: Arc<tokio::sync::Mutex<()>>,
     pub(crate) last_end: Arc<Mutex<Option<AgentEvent>>>,
@@ -113,6 +119,7 @@ impl ManagedSession {
 pub struct AppState {
     memory: Option<crate::MemoryStore>,
     config: Arc<ServerConfig>,
+    providers: ProviderStore,
     extensions: Arc<Registry>,
     skills_result: Arc<LoadSkillsResult>,
     sessions: Arc<RwLock<HashMap<String, Arc<ManagedSession>>>>,
@@ -163,14 +170,63 @@ impl AppState {
             include_defaults: true,
         });
         let audit_ledger = AuditLedger::new(config.sessions_dir.join("audit_ledger.jsonl"));
+        let providers = ProviderStore::new(
+            config.config_path.clone(),
+            config.providers_file.clone(),
+            config.default_model.clone(),
+            config.api_key.clone(),
+        );
         Self {
             memory: None,
             config: Arc::new(config),
+            providers,
             extensions: Arc::new(extensions),
             skills_result: Arc::new(skills_result),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             audit_ledger,
         }
+    }
+
+    pub fn providers(&self) -> &ProviderStore {
+        &self.providers
+    }
+
+    pub fn active_model(&self) -> Model {
+        self.providers.active_model()
+    }
+
+    pub fn resolve_api_key(&self, provider: &str, base_url: Option<&str>) -> Option<String> {
+        self.providers.resolve_api_key(provider, base_url)
+    }
+
+    /// Resolve effective [`pi_tools::WebToolsConfig`], honoring `.xgbot/config.toml`
+    /// (`ProviderStore`) DeepSeek credentials before falling back to startup config/env.
+    pub fn resolve_web_tools_config(&self) -> pi_tools::WebToolsConfig {
+        let mut cfg = self.config.web_tools_config.clone().unwrap_or_default();
+        if cfg.api_key.is_none() {
+            cfg.api_key = self
+                .providers
+                .resolve_api_key(pi_ai::known_provider::DEEPSEEK, None)
+                .or_else(|| self.config.resolve_api_key(pi_ai::known_provider::DEEPSEEK));
+        }
+        cfg
+    }
+
+    /// True when `tools_mode != None` and DeepSeek web tools have a usable API key.
+    pub fn web_tools_ready(&self) -> bool {
+        self.config.tools_mode != ToolsMode::None && self.resolve_web_tools_config().is_ready()
+    }
+
+    /// Effective readiness-gated web tools state for this host or a per-session override.
+    pub fn web_tools_active(&self, enable_override: Option<bool>) -> bool {
+        enable_override.unwrap_or(self.config.enable_web_tools) && self.web_tools_ready()
+    }
+
+    /// Build base tools using runtime-resolved web tool credentials from `ProviderStore`.
+    pub fn build_base_tools(&self) -> Vec<Arc<dyn pi_agent::AgentTool>> {
+        let mut cfg = (*self.config).clone();
+        cfg.web_tools_config = Some(self.resolve_web_tools_config());
+        cfg.build_base_tools()
     }
 
     pub fn config(&self) -> &ServerConfig {
@@ -194,6 +250,7 @@ impl AppState {
         mut system_prompt: String,
         mut confirm_tools: Vec<String>,
         mut enable_web_tools: Option<bool>,
+        mut enable_ui: bool,
         mut thinking_level: Option<ThinkingLevel>,
     ) -> Result<Arc<ManagedSession>, ServerError> {
         let session_id = sm.session_id().to_string();
@@ -218,6 +275,7 @@ impl AppState {
             system_prompt = cfg.system_prompt.clone();
             confirm_tools = cfg.confirm_tools.clone();
             enable_web_tools = Some(cfg.web);
+            enable_ui = cfg.enable_ui;
             thinking_level = Some(cfg.thinking);
         }
         // A session can require more approvals, never drop a host requirement.
@@ -244,6 +302,7 @@ impl AppState {
             .as_ref()
             .and_then(|cfg| cfg.compaction)
             .unwrap_or(self.config.compaction);
+        let web_enabled = self.web_tools_active(enable_web_tools);
         if saved.is_none() {
             if !self.config.subagent_registry.names().is_empty()
                 && self.config.tools_mode != ToolsMode::None
@@ -253,6 +312,9 @@ impl AppState {
                     &self.config.subagent_registry,
                 );
             }
+            if enable_ui {
+                system_prompt = append_intelligent_ui_guidance(&system_prompt);
+            }
             runtime.configure(&mut system_prompt, &mut compaction)?;
             sm.checkpoint()?;
             journal.initialize(Settings {
@@ -261,11 +323,18 @@ impl AppState {
                 thinking: effective_thinking,
                 system_prompt: system_prompt.clone(),
                 confirm_tools: confirm_tools.clone(),
-                web: self.config.web_tools_active(enable_web_tools),
+                web: web_enabled,
+                enable_ui,
                 extensions: self.extensions().to_vec(),
                 compaction: Some(compaction),
             })?;
         }
+        let ui_state = if enable_ui {
+            UiStateStore::open(sm.session_file())
+                .unwrap_or_else(|_| UiStateStore::unavailable(sm.session_file()))
+        } else {
+            UiStateStore::default()
+        };
 
         // Session-scoped L1 disk spill directory strictly inside OS temp dir (never in user cwd).
         let spill_dir = std::env::temp_dir()
@@ -277,13 +346,14 @@ impl AppState {
         simple_options.base.cache_retention = self.config.cache_retention;
         simple_options.reasoning = PiThinkingLevel::try_from(effective_thinking).ok();
 
-        let api_key = self.config.resolve_api_key(&model.provider);
+        let api_key = self.resolve_api_key(&model.provider, Some(&model.base_url));
         let subagent_reports = Arc::new(Mutex::new(Vec::<SubagentRunReport>::new()));
 
         let mut tool_config = (*self.config).clone();
+        tool_config.web_tools_config = Some(self.resolve_web_tools_config());
         let nested = |tool| governed_tool(tool, &session_id, &approval_gate, &confirm_tools, None);
         tool_config.discoverable_tools.map_tools(nested);
-        let mut parent_tools = tool_config.build_child_base_tools_with_web(enable_web_tools);
+        let mut parent_tools = tool_config.build_child_base_tools_with_web(Some(web_enabled));
         let child_base_tools = parent_tools.iter().cloned().map(nested).collect();
         if !self.config.subagent_registry.names().is_empty() {
             let subagent_tool = SubagentTool::new(SubagentToolConfig {
@@ -340,6 +410,13 @@ impl AppState {
             compaction,
             tx: runtime.clone(),
         }));
+        let providers_for_key = self.providers.clone();
+        let session_base_url = session.agent().state().model.base_url.clone();
+        session.agent().set_get_api_key(Some(Arc::new(move |provider: String| {
+            let providers = providers_for_key.clone();
+            let base_url = session_base_url.clone();
+            Box::pin(async move { providers.resolve_api_key(&provider, Some(&base_url)) })
+        })));
         let last_end = Arc::new(Mutex::new(None));
         let end_for_sub = last_end.clone();
         let journal_for_sub = journal.clone();
@@ -363,6 +440,9 @@ impl AppState {
         Ok(Arc::new(ManagedSession {
             memory: self.memory.clone(),
             journal,
+            ui_state,
+            enable_ui,
+            enable_web_tools: web_enabled,
             runtime,
             operation: Arc::default(),
             last_end,
@@ -394,8 +474,9 @@ impl AppState {
             || req.context_window.is_some()
             || req.max_tokens.is_some();
 
+        let active_default = self.active_model();
         let model = apply_model_overrides(
-            &self.config.default_model,
+            &active_default,
             req.provider,
             req.model,
             req.api,
@@ -428,6 +509,7 @@ impl AppState {
                 system_prompt,
                 confirm_tools,
                 req.enable_web_tools,
+                req.enable_ui.unwrap_or(false),
                 req.thinking_level,
             )
             .inspect_err(|_| {
@@ -511,6 +593,7 @@ impl AppState {
             self.config.default_system_prompt.clone(),
             self.config.confirm_tools.clone(),
             None,
+            false,
             saved_thinking,
         )?;
 
@@ -552,6 +635,9 @@ impl AppState {
                     if log_path(&path).exists() {
                         fs::remove_file(log_path(&path)).map_err(pi_session::SessionError::Io)?;
                     }
+                    if ui_state_path(&path).exists() {
+                        let _ = fs::remove_file(ui_state_path(&path));
+                    }
                 }
             }
             if spill_dir.exists() {
@@ -578,6 +664,9 @@ impl AppState {
         drop(Journal::open(&summary.path)?);
         SessionManager::delete_session(&summary.path)?;
         fs::remove_file(log_path(&summary.path)).map_err(pi_session::SessionError::Io)?;
+        if ui_state_path(&summary.path).exists() {
+            let _ = fs::remove_file(ui_state_path(&summary.path));
+        }
         let spill_dir = std::env::temp_dir().join("pi-server-spill").join(id);
         if spill_dir.exists() {
             let _ = fs::remove_dir_all(spill_dir);
