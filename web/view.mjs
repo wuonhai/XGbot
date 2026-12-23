@@ -2,7 +2,7 @@ import { $, el, icon, button } from './dom.mjs'
 import { active } from './events.mjs'
 import { Timeline } from './timeline.mjs'
 import { groupState, toolBody, toolRenderer } from './tools.mjs'
-import { createRichBodyRenderer } from './ui/renderer.mjs'
+import { createOpenBlocksAdapter, hasOpenBlocks } from './ui/openblocks_adapter.mjs'
 
 let toastTimer
 export function dismissToast() {
@@ -500,59 +500,8 @@ function messageView(node, row, uiHost) {
   const body = el('div', user ? 'bubble' : 'markdown')
   const meta = el('div', 'meta')
   node.append(body, meta)
-  const rich = !user && uiHost
-    ? createRichBodyRenderer(body, {
-        store: uiHost.store,
-        registry: uiHost.registry,
-        renderMarkdown: markdown,
-        onDraft: uiHost.onDraft,
-      })
-    : null
-  let siuView = null
-  let siuInitValues = null
-  let siuScopeKey = ''
+  let obView = null
   let last
-  const buildSiuProps = (text, live, scopePrefix) => {
-    if (!siuInitValues || siuScopeKey !== scopePrefix) {
-      siuScopeKey = scopePrefix
-      const parsed = uiHost.siu.parseReply(text, { streaming: live })
-      const count = parsed.segments.filter(s => s.type === 'card').length
-      const arr = []
-      for (let i = 0; i < Math.max(count, 8); i++) {
-        const saved = uiHost.store?.get?.(`${scopePrefix}:card-${i}`)
-        arr.push(saved && Object.keys(saved).length ? { ...saved } : undefined)
-      }
-      siuInitValues = arr
-    }
-    return {
-      text,
-      streaming: live,
-      initialValues: siuInitValues,
-      renderMarkdown: markdown,
-      onValuesChange: (delta, { cardIndex }) => {
-        if (!delta || typeof delta !== 'object' || !uiHost.store) return
-        const key = `${scopePrefix}:card-${cardIndex}`
-        for (const [k, v] of Object.entries(delta)) {
-          uiHost.store.set(key, k, v)
-        }
-      },
-      onAction: (req, { card }) => {
-        const answer = uiHost.siu.cardAnswerText(card, {
-          status: 'done',
-          values: req.form_value || {},
-          result: {
-            action: req.action,
-            actionId: req.action_id,
-            buttonText: req.button_text,
-            values: req.form_value || {},
-          },
-        }, { locale: 'zh' })
-        const fallback = [req.button_text || req.action?.action || '', req.form_value && Object.keys(req.form_value).length ? JSON.stringify(req.form_value) : ''].filter(Boolean).join(' ')
-        const draft = (answer || fallback).trim()
-        if (draft) uiHost.onDraft?.(draft)
-      },
-    }
-  }
   const update = rows => {
     const cur = rows?.[0] || row
     const scopeKey = cur.scope ? `${cur.scope.turn}:${cur.scope.step}:${cur.scope.attempt}` : '0:0:1'
@@ -561,17 +510,17 @@ function messageView(node, row, uiHost) {
     last = { text: cur.text, live: cur.live, scopeKey, usageSig }
     if (user) {
       body.textContent = cur.text
-    } else if (uiHost?.siu && (siuView || uiHost.siu.mayHaveInlineCards(cur.text))) {
-      const props = buildSiuProps(cur.text, !!cur.live, scopeKey)
-      if (!siuView) {
-        rich?.destroy()
+    } else if (uiHost?.openblocks && (obView || hasOpenBlocks(cur.text, !!cur.live))) {
+      if (!obView) {
         body.replaceChildren()
-        siuView = uiHost.siu.mountInlineMessage(body, props)
-      } else {
-        siuView.update(props)
+        obView = createOpenBlocksAdapter(body, {
+          openblocks: uiHost.openblocks,
+          store: uiHost.store,
+          renderMarkdown: markdown,
+          onDraft: uiHost.onDraft,
+        })
       }
-    } else if (rich) {
-      rich.update(cur.text, cur.scope, !!cur.live)
+      obView.update(cur.text, scopeKey, !!cur.live)
     } else {
       body.replaceChildren(markdown(cur.text))
     }
@@ -592,9 +541,8 @@ function messageView(node, row, uiHost) {
     }
   }
   update.destroy = () => {
-    siuView?.unmount()
-    siuView = null
-    rich?.destroy()
+    obView?.destroy()
+    obView = null
   }
   return update
 }
@@ -865,7 +813,7 @@ export function transcript(root, scroll, decide, uiContext = null) {
     }
     let next = root.firstChild
     const host = uiContext && session?.uiStore && (session.enableUi || session.demo)
-      ? { siu: uiContext.siu, store: session.uiStore, registry: uiContext.registry, onDraft: uiContext.onDraft }
+      ? { openblocks: uiContext.openblocks, store: session.uiStore, onDraft: uiContext.onDraft }
       : null
     for (const [idx, entry] of entries.entries()) {
       if (!views.has(entry.key)) {

@@ -2,6 +2,8 @@ package server
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -222,18 +224,24 @@ api_key = "sk-reloaded-11223344"
 }
 
 func TestUIPromptExamplesValidCards(t *testing.T) {
-	openCount := strings.Count(IntelligentUIGuidance, "<card title=")
-	closeCount := strings.Count(IntelligentUIGuidance, "</card>")
-	if openCount < 2 || closeCount < 2 {
-		t.Fatalf("expected at least 2 concrete <card> examples, got open=%d close=%d", openCount, closeCount)
+	if !strings.Contains(IntelligentUIGuidance, "[OpenBlocks v1]") {
+		t.Fatal("expected [OpenBlocks v1] marker in IntelligentUIGuidance")
 	}
-	if !strings.Contains(IntelligentUIGuidance, "<calc ") || !strings.Contains(IntelligentUIGuidance, "<when ") {
-		t.Fatal("expected <calc> and <when> reactive examples in IntelligentUIGuidance")
+	fenceCount := strings.Count(IntelligentUIGuidance, "```openblocks")
+	markerCount := strings.Count(IntelligentUIGuidance, "// @openblocks")
+	if fenceCount < 2 || markerCount < 2 {
+		t.Fatalf("expected at least 2 concrete ```openblocks examples with // @openblocks, got fences=%d markers=%d", fenceCount, markerCount)
+	}
+	if !strings.Contains(IntelligentUIGuidance, "useValue(") || !strings.Contains(IntelligentUIGuidance, "<Chart ") {
+		t.Fatal("expected linked useValue() and <Chart> examples in IntelligentUIGuidance")
 	}
 	p1 := AppendIntelligentUIGuidance("Base prompt")
 	p2 := AppendIntelligentUIGuidance(p1)
 	if p1 != p2 {
 		t.Fatal("AppendIntelligentUIGuidance should be idempotent")
+	}
+	if AppendIntelligentUIGuidance("Custom [OpenBlocks v1] prompt") != "Custom [OpenBlocks v1] prompt" {
+		t.Fatal("AppendIntelligentUIGuidance should respect existing [OpenBlocks v1] marker")
 	}
 }
 
@@ -468,5 +476,62 @@ func TestBudgetGrantAndLoopGuard(t *testing.T) {
 	altRep := g.Observe("read", map[string]any{"p": "b"}, rB, LoopGuardVersion)
 	if altRep == nil || altRep.Kind != LoopPatternAlternating || altRep.Period != 2 {
 		t.Fatalf("expected alternating report, got %+v", altRep)
+	}
+}
+
+func TestOpenBlocksStaticAssetsAndCSP(t *testing.T) {
+	mux := http.NewServeMux()
+	registerWebRoutes(mux)
+
+	for _, route := range []string{
+		"/",
+		"/ui/ui/openblocks_adapter.mjs",
+		"/ui/vendor/openblocks/web.mjs",
+		"/ui/vendor/openblocks/core.mjs",
+		"/ui/vendor/openblocks/worker.js",
+		"/ui/vendor/openblocks/chunks/chunk-6GEGHZ2O.js",
+		"/ui/vendor/openblocks/chunks/chunk-UBODB3G4.js",
+		"/ui/vendor/openblocks/chunks/chunk-VC46IEJQ.js",
+	} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Fatalf("expected 200 non-empty body for %s, got code=%d len=%d", route, rec.Code, rec.Body.Len())
+		}
+		csp := rec.Header().Get("Content-Security-Policy")
+		if route == "/ui/vendor/openblocks/worker.js" {
+			if !strings.Contains(csp, "'wasm-unsafe-eval'") || !strings.Contains(csp, "connect-src 'none'") {
+				t.Fatalf("worker CSP should isolate wasm-unsafe-eval and block network, got: %s", csp)
+			}
+		} else {
+			if strings.Contains(csp, "wasm-unsafe-eval") {
+				t.Fatalf("non-worker route %s must not expose wasm-unsafe-eval: %s", route, csp)
+			}
+		}
+	}
+}
+
+func TestOpenBlocksAssetCachingAndETag(t *testing.T) {
+	mux := http.NewServeMux()
+	registerWebRoutes(mux)
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ui/vendor/openblocks/worker.js", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	etag := rec.Header().Get("ETag")
+	cc := rec.Header().Get("Cache-Control")
+	if etag == "" || !strings.Contains(cc, "max-age=") {
+		t.Fatalf("expected ETag and max-age Cache-Control for worker.js, got ETag=%q Cache-Control=%q", etag, cc)
+	}
+
+	// Conditional GET with matching If-None-Match must return 304 with empty body.
+	req304 := httptest.NewRequest(http.MethodGet, "/ui/vendor/openblocks/worker.js", nil)
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	mux.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified || rec304.Body.Len() != 0 {
+		t.Fatalf("expected 304 empty body, got code=%d len=%d", rec304.Code, rec304.Body.Len())
 	}
 }

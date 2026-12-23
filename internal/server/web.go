@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -9,12 +11,18 @@ import (
 	"github.com/wuonhai/XGbot/web"
 )
 
-const webCSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+const (
+	webCSP              = "default-src 'self'; worker-src 'self'; child-src 'self'; frame-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+	openBlocksWorkerCSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'none'; img-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+	vendorCacheControl  = "public, max-age=86400"
+)
 
 type staticAsset struct {
-	route string
-	file  string
-	mime  string
+	route        string
+	file         string
+	mime         string
+	csp          string
+	cacheControl string
 }
 
 var staticAssets = []staticAsset{
@@ -28,20 +36,15 @@ var staticAssets = []staticAsset{
 	{route: "/ui/events.mjs", file: "events.mjs", mime: "text/javascript"},
 	{route: "/ui/demo.mjs", file: "demo.mjs", mime: "text/javascript"},
 	{route: "/ui/mark.svg", file: "mark.svg", mime: "image/svg+xml"},
-	{route: "/ui/ui/parser.mjs", file: "ui/parser.mjs", mime: "text/javascript"},
-	{route: "/ui/ui/eval.mjs", file: "ui/eval.mjs", mime: "text/javascript"},
 	{route: "/ui/ui/state.mjs", file: "ui/state.mjs", mime: "text/javascript"},
-	{route: "/ui/ui/actions.mjs", file: "ui/actions.mjs", mime: "text/javascript"},
-	{route: "/ui/ui/registry.mjs", file: "ui/registry.mjs", mime: "text/javascript"},
-	{route: "/ui/ui/renderer.mjs", file: "ui/renderer.mjs", mime: "text/javascript"},
-	{route: "/ui/ui/components/layout.mjs", file: "ui/components/layout.mjs", mime: "text/javascript"},
-	{route: "/ui/ui/components/display.mjs", file: "ui/components/display.mjs", mime: "text/javascript"},
-	{route: "/ui/ui/components/data.mjs", file: "ui/components/data.mjs", mime: "text/javascript"},
-	{route: "/ui/ui/components/inputs.mjs", file: "ui/components/inputs.mjs", mime: "text/javascript"},
-	{route: "/ui/ui/components/organize.mjs", file: "ui/components/organize.mjs", mime: "text/javascript"},
-	{route: "/ui/ui/components/actions.mjs", file: "ui/components/actions.mjs", mime: "text/javascript"},
-	{route: "/ui/vendor/siu.mjs", file: "vendor/siu.mjs", mime: "text/javascript"},
-	{route: "/ui/vendor/siu.css", file: "vendor/siu.css", mime: "text/css"},
+	{route: "/ui/ui/openblocks_adapter.mjs", file: "ui/openblocks_adapter.mjs", mime: "text/javascript"},
+	{route: "/ui/ui/openblocks_pool.mjs", file: "ui/openblocks_pool.mjs", mime: "text/javascript"},
+	{route: "/ui/vendor/openblocks/web.mjs", file: "vendor/openblocks/web.mjs", mime: "text/javascript", cacheControl: vendorCacheControl},
+	{route: "/ui/vendor/openblocks/core.mjs", file: "vendor/openblocks/core.mjs", mime: "text/javascript", cacheControl: vendorCacheControl},
+	{route: "/ui/vendor/openblocks/worker.js", file: "vendor/openblocks/worker.js", mime: "text/javascript", csp: openBlocksWorkerCSP, cacheControl: vendorCacheControl},
+	{route: "/ui/vendor/openblocks/chunks/chunk-6GEGHZ2O.js", file: "vendor/openblocks/chunks/chunk-6GEGHZ2O.js", mime: "text/javascript", cacheControl: vendorCacheControl},
+	{route: "/ui/vendor/openblocks/chunks/chunk-UBODB3G4.js", file: "vendor/openblocks/chunks/chunk-UBODB3G4.js", mime: "text/javascript", cacheControl: vendorCacheControl},
+	{route: "/ui/vendor/openblocks/chunks/chunk-VC46IEJQ.js", file: "vendor/openblocks/chunks/chunk-VC46IEJQ.js", mime: "text/javascript", cacheControl: vendorCacheControl},
 }
 
 func registerWebRoutes(mux *http.ServeMux) {
@@ -51,15 +54,30 @@ func registerWebRoutes(mux *http.ServeMux) {
 		if err != nil {
 			continue
 		}
+		sum := sha256.Sum256(body)
+		etag := fmt.Sprintf("\"%s\"", hex.EncodeToString(sum[:8]))
+		csp := a.csp
+		if csp == "" {
+			csp = webCSP
+		}
+		cc := a.cacheControl
+		if cc == "" {
+			cc = "no-cache"
+		}
 		pattern := "GET " + a.route
 		if a.route == "/" {
 			pattern = "GET /{$}"
 		}
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", fmt.Sprintf("%s; charset=utf-8", a.mime))
-			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("ETag", etag)
+			w.Header().Set("Cache-Control", cc)
 			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("Content-Security-Policy", webCSP)
+			w.Header().Set("Content-Security-Policy", csp)
+			if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match != "" && (match == etag || match == "W/"+etag) {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", fmt.Sprintf("%s; charset=utf-8", a.mime))
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(body)
 		})

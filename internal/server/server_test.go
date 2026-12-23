@@ -168,8 +168,9 @@ func TestWebAssetsAndCORSBoundaries(t *testing.T) {
 		{"/ui/events.mjs", "text/javascript"},
 		{"/ui/style.css", "text/css"},
 		{"/ui/mark.svg", "image/svg+xml"},
-		{"/ui/ui/renderer.mjs", "text/javascript"},
-		{"/ui/ui/components/data.mjs", "text/javascript"},
+		{"/ui/ui/openblocks_adapter.mjs", "text/javascript"},
+		{"/ui/vendor/openblocks/web.mjs", "text/javascript"},
+		{"/ui/vendor/openblocks/worker.js", "text/javascript"},
 	} {
 		resp, err := http.Get(ts.URL + tc.path)
 		if err != nil {

@@ -65,43 +65,50 @@ export function* playback() {
   }
   cursor.step++
   yield [250, 'step_start', { ...cursor }]
-  const uiSpec = JSON.stringify({
-    version: 1,
-    id: 'timeout-rollout',
-    title: '灰度批处理与超时模拟',
-    children: [
-      {
-        type: 'grid',
-        columns: 2,
-        children: [
-          { type: 'metric', label: '当前每批服务数', value: '$batchSize', unit: '个' },
-          { type: 'metric', label: '总发布批次数', value: { op: 'ceilDiv', args: [48, '$batchSize'] }, unit: '批', trend: 'neutral', caption: '共 48 个客户端实例' },
-        ],
-      },
-      { type: 'slider', id: 'batchSize', label: '每批灰度实例数', min: 4, max: 16, step: 1, value: 8, unit: ' 个' },
-      { type: 'select', id: 'strategy', label: '失败回滚策略', options: ['自动回滚', '暂停人工确认'], value: '自动回滚', variant: 'segmented' },
-      {
-        type: 'row',
-        children: [
-          {
-            type: 'button',
-            label: '按此参数填入下一步指令',
-            variant: 'primary',
-            action: {
-              type: 'fill_prompt',
-              template: '请按每批 {{batchSize}} 个实例（共 {{batches}} 批）、策略「{{strategy}}」生成灰度发布清单。',
-              vars: { batches: { op: 'ceilDiv', args: [48, '$batchSize'] } },
-            },
-          },
-          { type: 'button', label: '恢复默认', variant: 'ghost', action: { type: 'reset_state' } },
-        ],
-      },
-    ],
-  })
+  const obBlock1 = [
+    '```openblocks',
+    '// @openblocks',
+    'const [batchSize, setBatchSize] = useValue("batchSize", 8)',
+    'const [autoRollback, setAutoRollback] = useValue("autoRollback", true)',
+    'const total = 48',
+    'const batches = Math.ceil(total / batchSize)',
+    'const minutes = batches * (autoRollback ? 4 : 3)',
+    'return <Stack panel>',
+    '  <Row justify="between">',
+    '    <Heading>灰度批处理与超时模拟</Heading>',
+    '    <Badge tone={batches <= 6 ? "good" : "warn"}>{batches <= 6 ? "节奏紧凑" : "分批较细"}</Badge>',
+    '  </Row>',
+    '  <Grid min={118}>',
+    '    <Metric large label="总发布批次数" value={batches} unit="批" />',
+    '    <Metric label="每批实例数" value={batchSize} unit="个" />',
+    '    <Metric label="预计耗时" value={minutes} unit="分钟" />',
+    '  </Grid>',
+    '  <Slider label="每批灰度实例数" min={4} max={16} step={1} value={batchSize} unit=" 个" onChange={setBatchSize} />',
+    '  <Switch label="单批异常时自动回滚" checked={autoRollback} onChange={setAutoRollback} />',
+    '</Stack>',
+    '```',
+  ].join('\n')
+  const obBlock2 = [
+    '```openblocks',
+    '// @openblocks',
+    'const [batchSize, setBatchSize] = useValue("batchSize", 8)',
+    'const [autoRollback] = useValue("autoRollback", true)',
+    'const sizes = [4, 6, 8, 10, 12, 16]',
+    'const labels = sizes.map(s => s + "个/批")',
+    'const data = sizes.map(s => Math.ceil(48 / s) * (autoRollback ? 4 : 3))',
+    'const idx = Math.max(0, sizes.indexOf(batchSize))',
+    'return <Stack gap={10}>',
+    '  <Chart kind="bar" data={data} labels={labels} value={idx} onChange={i => setBatchSize(sizes[i] ?? 8)} format={v => v + " 分钟"} />',
+    '  <Caption>点击柱形或拖动上方滑块均可实时联动；当前策略：{autoRollback ? "自动回滚（每批约 4 分钟）" : "人工确认（每批约 3 分钟）"}</Caption>',
+    '</Stack>',
+    '```',
+  ].join('\n')
   const answer = rejected ? '已取消修改。超时设置仍为 **15 秒**，没有执行测试。'
-    : '已将 `src/config.rs` 中的默认请求超时改为 **30 秒**。两项客户端测试均已通过。\n\n你可以在下方直接拖动滑块模拟灰度发布批次（后续文字继续流式输出时，你的调整会保持不变）：\n\n```xg-ui\n'
-      + uiSpec
-      + '\n```\n\n确认批次参数后，点击按钮即可把结果填入输入框，审核无误再发送给 Agent 执行。'
+    : '已将 `src/config.rs` 中的默认请求超时改为 **30 秒**。两项客户端测试均已通过。\n\n你可以在下方直接拖动滑块模拟灰度发布批次（基于 OpenBlocks UI 沙箱，后续内容继续流式到达时，你的调整会保持不变并实时联动下方图表）：\n\n'
+      + obBlock1
+      + '\n\n不同每批规模对应的总发布耗时对比：\n\n'
+      + obBlock2
+      + '\n\n调整完成后，可点击下方「带入当前参数到草稿」将参数填入输入框，核对无误后再发送给 Agent 执行。'
   for (let n = 6; n < answer.length; n += 18) yield [28, 'message_update', message(content(answer.slice(0, n)))]
   yield [0, 'message_end', message(content(answer))]
   yield [0, 'run_end', { ...cursor, status: 'completed' }]

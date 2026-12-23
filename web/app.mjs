@@ -3,12 +3,11 @@ import { $, el, button, icon } from './dom.mjs'
 import { toast, dismissToast, formatError, transcript, showRecovery, usageLabel, guardLabel } from './view.mjs'
 import { editPreview, toolRenderer } from './tools.mjs'
 import { title, playback } from './demo.mjs'
-import { createDefaultRegistry } from './ui/registry.mjs'
 import { createSyncedStore, UIStateStore } from './ui/state.mjs'
-import * as siu from './vendor/siu.mjs'
+import { warmupOpenBlocksPool } from './ui/openblocks_pool.mjs'
+import * as openblocks from './vendor/openblocks/web.mjs'
 
 const input = $('#prompt'), send = $('#send'), scroll = $('#scroll'), dialog = $('dialog')
-const uiRegistry = createDefaultRegistry()
 
 let composerLabels = (() => {
   try {
@@ -20,6 +19,13 @@ let composerLabels = (() => {
 let collapseActivity = (() => {
   try {
     const saved = localStorage.getItem('xgbot.collapseActivity')
+    return saved === 'false' ? false : true
+  } catch { return true }
+})()
+
+let enableUiPref = (() => {
+  try {
+    const saved = localStorage.getItem('xgbot.enableUi')
     return saved === 'false' ? false : true
   } catch { return true }
 })()
@@ -77,8 +83,7 @@ function fillDraftFromUi(text, mode) {
 }
 
 const render = transcript($('#messages'), scroll, decide, {
-  siu,
-  registry: uiRegistry,
+  openblocks,
   onDraft: fillDraftFromUi,
   isActivityCollapsed: () => collapseActivity,
 })
@@ -499,18 +504,30 @@ function openSettings(activeTab = 'general') {
         renderTab('general')
       }, '自动折叠执行过程'))
 
+      const rowUi = el('div', 'settingsRow')
+      const copyUi = el('div', 'settingsRowCopy')
+      copyUi.append(
+        el('strong', '', '交互式回答（OpenBlocks UI）'),
+        el('small', '', '在新会话中启用沙箱化交互图表与参数试算块；关闭后仅显示标准 Markdown。'),
+      )
+      rowUi.append(copyUi, buildSwitch(enableUiPref, next => {
+        enableUiPref = next
+        try { localStorage.setItem('xgbot.enableUi', String(next)) } catch { /* ignore */ }
+        renderTab('general')
+      }, '交互式回答（OpenBlocks UI）'))
+
       const row3 = el('div', 'settingsRow')
       const copy3 = el('div', 'settingsRowCopy')
       copy3.append(
         el('strong', '', '本地工具调用演示'),
-        el('small', '', '在不消耗模型额度的情况下体验折叠执行轨迹、审批卡片与交互式卡片。'),
+        el('small', '', '在不消耗模型额度的情况下体验折叠执行轨迹、审批卡片与交互式 OpenBlocks UI。'),
       )
       row3.append(copy3, button('播放演示', () => {
         dialog.close()
         play()
       }, 'secondaryBtn'))
 
-      card.append(row1, row2, row3)
+      card.append(row1, row2, rowUi, row3)
       content.append(el('div', 'settingsSectionHead', '通用与交互'), card)
       return
     }
@@ -1610,7 +1627,7 @@ $('#composer').onsubmit = async e => {
     controls()
     try {
       const name = [...message.split('\n')[0]].slice(0, 32).join('')
-      const enableUi = true
+      const enableUi = enableUiPref
       const enableWebTools = webMode === 'on' && health.web_tools_ready !== false
       const data = await request('/sessions', { name, thinkingLevel: level, permissionMode, enableUi, enableWebTools })
       if (current !== s) return refresh()
@@ -1652,6 +1669,11 @@ async function init() {
     $('#offlineBanner').hidden = true
     controls()
     await refresh()
+    if (enableUiPref) {
+      const kick = () => warmupOpenBlocksPool()
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(kick, { timeout: 600 })
+      else setTimeout(kick, 120)
+    }
   } catch {
     document.body.classList.remove('online')
     $('#offlineBanner').hidden = false

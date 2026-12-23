@@ -899,141 +899,6 @@ dialog.settingsModal .bar { padding: 12px 16px; margin: 0; border-bottom: 1px so
 .pickerItem small { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; max-width: 100% }
 .toolList details { border: 1px solid var(--line); border-radius: 10px; margin-bottom: 6px; background: #ffffff }
 
-/* Declarative Intelligent UI (`xg-ui`) */
-.xg-md-seg + .xg-ui-card, .xg-ui-card + .xg-md-seg, .xg-ui-card + .xg-ui-card { margin-top: 12px }
-.xg-ui-pending { display: inline-flex; align-items: center; gap: 8px; margin: 10px 0; padding: 8px 12px; border: 1px dashed #cbd5e1; border-radius: 10px; background: #f8fafc; color: var(--muted); font-size: 13px }
-.xg-ui-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent-500); animation: blink 1s infinite alternate }
-.xg-ui-fallback { margin: 10px 0; border: 1px solid #fde68a; background: #fffbeb; border-radius: 10px; padding: 10px }
-.xg-ui-fallback-head { font-size: 12px; color: #92400e; margin-bottom: 6px }
-.xg-ui-unknown { padding: 8px 10px; border-radius: 8px; background: #f4f5f7; color: var(--muted); font-size: 13px }
-.xg-ui-card { margin: 12px 0; border: 1px solid var(--line); border-radius: 16px; background: #ffffff; padding: 14px 16px; box-shadow: var(--shadow-card) }
-.xg-ui-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px }
-.xg-ui-card-title { font-size: 14px; color: #111827 }
-.xg-ui-card-tag { margin-left: auto; font-size: 11px; color: var(--accent-600); background: var(--accent-100); padding: 2px 7px; border-radius: 999px }
-.xg-ui-card-body { display: flex; flex-direction: column; gap: 12px }
-.xg-stack { display: flex; flex-direction: column; gap: 10px }
-.xg-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px }
-.xg-grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)) }
-.xg-grid[data-cols="1"] { grid-template-columns: 1fr }
-.xg-grid[data-cols="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)) }
-.xg-grid[data-cols="4"] { grid-template-columns: repeat(4, minmax(0, 1fr)) }
-.xg-divider { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; margin: 2px 0 }
-.xg-divider::before, .xg-divider::after { content: ''; flex: 1; height: 1px; background: var(--line) }
-.xg-text { margin: 0; line-height: 1.6 }
-.xg-text-heading { font-size: 15px; font-weight: 600; color: #111827 }
-.xg-text-muted { color: var(--muted); font-size: 13px }
-.xg-text-caption { color: var(--muted); font-size: 12px }
-.xg-text-code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px; background: #f3f4f6; padding: 2px 6px; border-radius: 6px }
-.xg-metric { background: var(--bg-secondary); border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px }
-.xg-metric-label { font-size: 12px; color: var(--muted) }
-.xg-metric-value-row { display: flex; align-items: baseline; gap: 4px; margin-top: 4px }
-.xg-metric-value { font-size: 21px; font-weight: 650; color: #0f172a; line-height: 1.2 }
-.xg-metric-unit { font-size: 12px; color: var(--muted) }
-.xg-metric-meta { margin-top: 4px; font-size: 12px; color: var(--muted) }
-.xg-trend-up { color: #15803d }
-.xg-trend-down { color: #dc2626 }
-.xg-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 500 }
-.xg-tone-neutral { background: #f3f4f6; color: #4b5563 }
-.xg-tone-info { background: var(--accent-100); color: var(--accent-600) }
-.xg-tone-success { background: #ecfdf5; color: #15803d }
-.xg-tone-warning { background: #fffbeb; color: #92400e }
-.xg-tone-danger { background: #fef2f2; color: #b91c1c }
-.xg-progress-head { display: flex; justify-content: space-between; font-size: 12px; color: #374151; margin-bottom: 5px }
-.xg-progress-track { height: 8px; background: #eceef2; border-radius: 999px; overflow: hidden }
-.xg-progress-fill { height: 100%; border-radius: 999px; transition: width .18s ease }
-.xg-progress-fill.xg-tone-info { background: var(--accent-500) }
-.xg-progress-fill.xg-tone-success { background: #16a34a }
-.xg-progress-fill.xg-tone-warning { background: #d97706 }
-.xg-progress-fill.xg-tone-danger { background: #dc2626 }
-.xg-field { display: flex; flex-direction: column; gap: 6px }
-.xg-field-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px }
-.xg-field-label { font-size: 13px; color: #1f2937; font-weight: 500 }
-.xg-slider-val { font-size: 13px; color: var(--accent-600) }
-.xg-slider input[type=range] { width: 100%; accent-color: var(--accent-500); cursor: pointer }
-.xg-slider-bounds { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted) }
-.xg-segmented { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 3px; background: #f2f3f5; border-radius: 9px; width: fit-content; max-width: 100% }
-.xg-seg-btn { font-size: 13px; padding: 5px 11px; border-radius: 7px; color: #4b5563; min-height: 30px }
-.xg-seg-btn.active { background: white; color: #0f172a; font-weight: 500; box-shadow: var(--shadow-card) }
-.xg-select-native, .xg-input { border: 1px solid var(--line-strong); border-radius: 9px; padding: 7px 10px; background: white; font-size: 13px; color: inherit; width: 100% }
-.xg-checkbox { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-size: 13px }
-.xg-checkbox input { margin-top: 3px; accent-color: var(--accent-500) }
-.xg-checkbox-copy { display: flex; flex-direction: column }
-.xg-checkbox-desc { font-size: 12px; color: var(--muted) }
-.xg-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: white }
-.xg-table-caption { padding: 8px 12px; font-size: 13px; font-weight: 500; border-bottom: 1px solid var(--line); color: #1f2937 }
-.xg-table { width: 100%; border-collapse: collapse; font-size: 13px }
-.xg-table th, .xg-table td { padding: 8px 11px; border-bottom: 1px solid #f1f2f5; text-align: left }
-.xg-table th { background: #fafafa; color: #4b5563; font-weight: 500 }
-.xg-table tr:last-child td { border-bottom: 0 }
-.xg-table tr.xg-selectable { cursor: pointer }
-.xg-table tr.xg-selectable:hover td { background: #f8fafc }
-.xg-table tr.xg-selectable.selected td { background: var(--accent-100); color: var(--accent-600) }
-.xg-sort-btn { font-size: 13px; font-weight: 500; color: inherit; padding: 0; min-height: 0 }
-.xg-empty-cell { text-align: center; color: var(--muted); padding: 14px }
-.xg-chart { background: white; border: 1px solid var(--line); border-radius: 10px; padding: 11px 13px }
-.xg-chart-title { font-size: 13px; font-weight: 600; color: #1f2937; margin-bottom: 8px }
-.xg-bars { display: flex; flex-direction: column; gap: 7px }
-.xg-bar-row { display: grid; grid-template-columns: minmax(60px, 96px) 1fr auto; align-items: center; gap: 8px; font-size: 12px }
-.xg-bar-label { color: #4b5563; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-.xg-bar-track { height: 10px; background: #f1f3f7; border-radius: 999px; overflow: hidden }
-.xg-bar-fill { height: 100%; border-radius: 999px; transition: width .18s ease }
-.xg-bar-val { color: #1f2937; font-variant-numeric: tabular-nums; font-weight: 500 }
-.xg-line-svg { width: 100%; height: auto; display: block; stroke: none }
-.xg-line-stage { min-width: 0 }
-.xg-bar-track.signed { position: relative }
-.xg-bar-track.signed::after { content: ''; position: absolute; inset: 0 auto 0 50%; border-left: 1px solid #697382 }
-.xg-grid-line { stroke: #eceef2; stroke-width: 1 }
-.xg-axis-text { fill: #64748b; font-size: 12px; stroke: none }
-.xg-line-legend { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 6px; font-size: 12px; color: #4b5563 }
-.xg-legend-item { display: inline-flex; align-items: center; gap: 5px }
-.xg-legend-item i { width: 8px; height: 8px; border-radius: 50%; display: inline-block }
-.xg-tab-bar { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 10px }
-.xg-tab-btn { font-size: 13px; padding: 6px 12px; border-radius: 8px 8px 0 0; color: var(--muted); border-bottom: 2px solid transparent }
-.xg-tab-btn.active { color: var(--accent-500); border-bottom-color: var(--accent-500); font-weight: 500 }
-.xg-accordion { display: flex; flex-direction: column; gap: 6px }
-.xg-acc-item { border: 1px solid var(--line); border-radius: 10px; background: white; padding: 6px 10px }
-.xg-acc-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; font-weight: 500 }
-.xg-acc-summary { color: var(--muted); font-weight: normal; font-size: 12px }
-.xg-acc-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px }
-.xg-diff { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: white }
-.xg-diff-head { display: flex; justify-content: space-between; padding: 7px 11px; background: #fafafa; border-bottom: 1px solid var(--line); font-size: 12px }
-.xg-diff-body { margin: 0; padding: 8px 0; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; overflow-x: auto }
-.xg-diff-line { padding: 1px 11px; white-space: pre }
-.xg-diff-add { background: #ecfdf5; color: #15803d }
-.xg-diff-del { background: #fef2f2; color: #b91c1c }
-.xg-compare-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)) }
-.xg-compare-card { border: 1px solid var(--line); border-radius: 11px; background: white; padding: 11px 12px; display: flex; flex-direction: column; gap: 8px }
-.xg-compare-card.selected { border-color: var(--accent-500); box-shadow: 0 0 0 2px rgb(37 99 235 / 0.14) }
-.xg-compare-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 14px }
-.xg-compare-metrics { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; color: #4b5563 }
-.xg-compare-metrics span { background: #f3f4f6; padding: 2px 7px; border-radius: 6px }
-.xg-pros, .xg-cons { margin: 0; padding-left: 14px; font-size: 12px; line-height: 1.55 }
-.xg-pros { color: #15803d }
-.xg-cons { color: #b91c1c }
-.xg-ui-card button { white-space: normal; overflow-wrap: anywhere; max-width: 100%; min-width: 0 }
-.xg-ui-card :is(.xg-stack,.xg-row,.xg-grid,.xg-field,.xg-chart,.xg-table-wrap,.xg-compare) { min-width: 0 }
-.xg-ui-card-body > .xg-btn, .xg-stack > .xg-btn, .xg-ui-card-body > .xg-suggestion, .xg-stack > .xg-suggestion { align-self: flex-start }
-.xg-btn { font-size: 13px; padding: 6px 13px; border-radius: 9px; font-weight: 500; min-height: 32px }
-.xg-btn-primary { background: var(--accent-500); color: white }
-.xg-btn-primary:hover:not(:disabled) { background: var(--accent-600) }
-.xg-btn-secondary { background: white; border: 1px solid var(--line-strong); color: #1f2937 }
-.xg-btn-ghost { background: transparent; color: #4b5563 }
-.xg-suggestion { font-size: 12px; padding: 5px 11px; border-radius: 999px; border: 1px solid var(--accent-300); background: var(--accent-100); color: var(--accent-600) }
-.xg-suggestion:hover { background: var(--accent-200) }
-.xg-checklist { background: white; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px }
-.xg-checklist-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-size: 13px }
-.xg-checklist-items { display: flex; flex-direction: column; gap: 6px }
-.xg-check-row { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; cursor: pointer }
-.xg-check-row.done .xg-check-label { text-decoration: line-through; color: var(--muted) }
-.xg-check-copy { display: flex; flex-direction: column }
-.xg-check-note { font-size: 12px; color: var(--muted) }
-.xg-steps-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px }
-.xg-step-item { display: flex; align-items: flex-start; gap: 10px; font-size: 13px }
-.xg-step-num { width: 22px; height: 22px; flex: none; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; background: #f3f4f6; color: #4b5563 }
-.xg-step-done .xg-step-num { background: #ecfdf5; color: #15803d }
-.xg-step-active .xg-step-num { background: var(--accent-500); color: white }
-.xg-step-body { display: flex; flex-direction: column }
-.xg-step-body small { color: var(--muted); font-size: 12px }
 details { padding: 8px; overflow-wrap: anywhere }
 summary { cursor: pointer }
 details .tag { margin-left: 10px }
@@ -1048,26 +913,7 @@ details p { margin-top: 8px; color: var(--muted) }
 #toast button { color: #93c5fd; text-decoration: underline; padding: 2px 6px; min-height: 26px; flex: none }
 #toast button:hover { background: rgb(255 255 255 / 0.1) }
 
-.xg-siu-root { display: flex; flex-direction: column; gap: 12px }
-.xg-siu-root .hc {
-  --siu-accent: var(--accent-500);
-  --siu-bg: #ffffff;
-  --siu-panel: #f7f7f7;
-  --siu-line: #ebebeb;
-  --siu-r-card: 16px;
-  margin: 2px 0;
-}
-.xg-siu-root .xg-md-seg:empty { display: none }
-.hc .hc-tabs [role="tabpanel"] { overflow: visible }
-.hc .hc-md { font-size: 13.5px; line-height: 1.65; color: #1f2937 }
-.hc .hc-md p { margin: 0 }
-.hc .hc-md p + p, .hc .hc-md > * + * { margin-top: 8px }
-.hc .hc-md strong { font-weight: 620; color: #0f172a }
-.hc .hc-md :is(ul, ol) { margin: 6px 0 0; padding-left: 19px }
-.hc .hc-md li { margin-top: 3px }
-.hc .hc-md code { font-size: 12.5px; padding: 1px 5px; border-radius: 5px; background: #f1f3f7; color: #1e293b }
-
-/* BoardUI Multi-Dimensional Interactive DataTable (inside <card> & fullscreen) */
+/* BoardUI Multi-Dimensional Interactive DataTable */
 .xg-dt {
   border: 1px solid #e6e8ee; border-radius: 13px; background: #ffffff;
   box-shadow: var(--shadow-card); overflow: hidden; margin: 6px 0;
@@ -1164,6 +1010,26 @@ details p { margin-top: 8px; color: var(--muted) }
 .xg-dt-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px }
 .xg-dt-modal-head strong { font-size: 15px; font-weight: 620; color: #0f172a }
 
+/* OpenBlocks UI host container & trusted draft handoff bar */
+.xg-ob-root { display: grid; gap: 12px; min-width: 0 }
+.xg-ob-root > [data-ob-part] { min-width: 0 }
+.xg-ob-root > [data-ob-part] > iframe { border-radius: 12px }
+.xg-ob-actions {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  margin-top: 10px; padding: 8px 12px; border-radius: 11px;
+  background: #f7f9fc; border: 1px solid #e5e8ef;
+}
+.xg-ob-summary {
+  font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%;
+}
+.xg-ob-draft-btn {
+  min-height: 28px; padding: 0 11px; border-radius: 8px; font-size: 12.5px; font-weight: 550;
+  color: var(--accent-600); background: #ffffff; border: 1px solid var(--accent-300);
+  box-shadow: 0 1px 1px rgb(0 0 0 / 0.03);
+}
+.xg-ob-draft-btn:hover { background: var(--accent-100); border-color: var(--accent-400) }
+
 @keyframes bui-modal-in {
   from { opacity: 0; transform: scale(0.88); filter: blur(4px) }
 }
@@ -1215,11 +1081,6 @@ details p { margin-top: 8px; color: var(--muted) }
   #uiMode .ctrlLabel { display: none }
   .webToggle { padding: 0 9px }
   .webToggle .ctrlLabel { font-size: 12px }
-  .xg-grid[data-cols="2"], .xg-grid[data-cols="3"], .xg-grid[data-cols="4"] { grid-template-columns: 1fr }
-  .xg-ui-card { padding: 11px 12px }
-  .xg-ui-card button { min-height: 42px }
-  .xg-input, .xg-select-native { font-size: 16px }
-  .xg-axis-text { font-size: 15px }
   footer { width: calc(100% - 24px) }
   .hitlCard { padding: 10px 12px }
   .hitlBtns { width: 100%; justify-content: flex-end }
