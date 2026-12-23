@@ -9,7 +9,7 @@ import (
 	"github.com/wuonhai/XGbot/web"
 )
 
-const webCSP = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+const webCSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 
 type staticAsset struct {
 	route string
@@ -40,6 +40,8 @@ var staticAssets = []staticAsset{
 	{route: "/ui/ui/components/inputs.mjs", file: "ui/components/inputs.mjs", mime: "text/javascript"},
 	{route: "/ui/ui/components/organize.mjs", file: "ui/components/organize.mjs", mime: "text/javascript"},
 	{route: "/ui/ui/components/actions.mjs", file: "ui/components/actions.mjs", mime: "text/javascript"},
+	{route: "/ui/vendor/siu.mjs", file: "vendor/siu.mjs", mime: "text/javascript"},
+	{route: "/ui/vendor/siu.css", file: "vendor/siu.css", mime: "text/css"},
 }
 
 func registerWebRoutes(mux *http.ServeMux) {

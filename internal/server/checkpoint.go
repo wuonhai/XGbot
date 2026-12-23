@@ -58,9 +58,10 @@ type JournalSettings struct {
 	SessionID    string           `json:"session_id"`
 	Model        ai.Model         `json:"model"`
 	Thinking     ai.ThinkingLevel `json:"thinking"`
-	SystemPrompt string           `json:"system_prompt"`
-	ConfirmTools []string         `json:"confirm_tools"`
-	Web          bool             `json:"web"`
+	SystemPrompt   string           `json:"system_prompt"`
+	ConfirmTools   []string         `json:"confirm_tools"`
+	PermissionMode PermissionMode   `json:"permission_mode,omitempty"`
+	Web            bool             `json:"web"`
 	EnableUI     bool             `json:"enable_ui"`
 	Extensions   []ExtensionInfo  `json:"extensions,omitempty"`
 }

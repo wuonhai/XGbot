@@ -67,6 +67,8 @@ type ServerConfig struct {
 	WorkspaceNotes string
 	// Enable opt-in learned workspace memory (--memory).
 	MemoryEnabled bool
+	// Enable administrator UI inspection views (--admin or XGBOT_ADMIN=1).
+	AdminMode bool
 }
 
 // CLIArgs holds parsed CLI configuration for the xgbot binary.
@@ -89,7 +91,7 @@ func DefaultServerConfig() ServerConfig {
 		Cwd:                  cwd,
 		SessionsDir:          filepath.Join(cwd, ConfigDirName, "sessions"),
 		DefaultModel:         DefaultDeepSeekAnthropicModel(),
-		DefaultSystemPrompt:  "You are XGbot, a concise and rigorous coding assistant. Use the available tools to inspect files accurately before answering.",
+		DefaultSystemPrompt:  "You are XGbot, a concise and rigorous assistant. Prefer dedicated structured tools (read, ls, find, grep, edit, write, web_search, web_fetch) over bash/shell commands; only invoke bash when no structured tool can perform the task.",
 		ToolsMode:            ToolsModeAll,
 		CacheRetention:       ai.CacheRetentionShort,
 		DefaultThinkingLevel: ai.ThinkingHigh,
@@ -350,6 +352,8 @@ func ParseCLIArgsWithEnv(args []string, env map[string]string) (*CLIArgs, error)
 			sessionsDirExplicit = true
 		case "--memory":
 			memory = true
+		case "--admin":
+			cfg.AdminMode = true
 		case "--memory-file":
 			v, err := nextVal(&i, "--memory-file")
 			if err != nil {
@@ -473,6 +477,10 @@ func ParseCLIArgsWithEnv(args []string, env map[string]string) (*CLIArgs, error)
 		default:
 			return nil, fmt.Errorf("unknown argument '%s' (use --help)", arg)
 		}
+	}
+
+	if v := strings.ToLower(strings.TrimSpace(env["XGBOT_ADMIN"])); v == "1" || v == "true" {
+		cfg.AdminMode = true
 	}
 
 	// Discover .xgbot/config.toml (--config/XGBOT_CONFIG > <cwd>/.xgbot/config.toml > ~/.xgbot/config.toml).

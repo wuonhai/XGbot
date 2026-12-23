@@ -442,3 +442,65 @@ test('a poll replaces earlier tool rows even when the focused last answer row wa
   assert.equal(timeline.items[0][0], done)
   assert.equal(timeline.items[1][0], card)
 })
+
+test('polling preserves user, thinking and tool row identities across syncs without flicker', () => {
+  const userMsg = { role: 'user', timestamp: 100, content: [text('创建测试文件')] }
+  const asstMsg = assistant(
+    { type: 'thinking', thinking: 'Checking path' },
+    { type: 'toolCall', id: 'tc-1', name: 'write', arguments: { path: 'a.txt', content: 'hi' } },
+  )
+  const snapshot1 = {
+    messages: [userMsg, asstMsg],
+    answerScopes: [{ turn: 1, step: 1, attempt: 1, timestamp: 123 }],
+    pending_approvals: [{ approval_id: 'ap-1', tool_call_id: 'tc-1', tool_name: 'write', args: { path: 'a.txt', content: 'hi' }, scope_key: 'write', risk: 'medium' }],
+    is_streaming: true,
+    run: { turn: 1, step: 1, attempt: 1, status: 'running' },
+  }
+  const first = Conversation.restore(snapshot1)
+  const second = Conversation.restore(snapshot1, first)
+  assert.equal(second.rows.length, first.rows.length)
+  assert.equal(second.rows[0], first.rows[0])
+  assert.equal(second.rows[1], first.rows[1])
+  assert.equal(second.rows[2], first.rows[2])
+  assert.equal(second.calls.get('tc-1'), first.calls.get('tc-1'))
+  assert.equal(second.rows[2].state, 'approval')
+
+  const resolved = Conversation.restore({
+    ...snapshot1,
+    messages: [userMsg, asstMsg, { role: 'toolResult', toolCallId: 'tc-1', toolName: 'write', content: [text('ok')] }],
+    pending_approvals: [],
+    is_streaming: false,
+    run: { turn: 1, step: 1, attempt: 1, status: 'completed' },
+  }, second)
+  assert.equal(resolved.rows[2], first.rows[2])
+  assert.equal(resolved.rows[2].state, 'done')
+  assert.equal(resolved.rows[2].approvalId, undefined)
+})
+
+test('Conversation accumulates per-turn token usage across multi-step tool calls onto final reply', () => {
+  const step1 = {
+    role: 'assistant', timestamp: 200,
+    content: [tool('tc-1')],
+    usage: { input: 800, output: 120, cacheRead: 4000, cacheWrite: 0, totalTokens: 4920 },
+  }
+  const res1 = { role: 'toolResult', toolCallId: 'tc-1', toolName: 'read', content: [text('file data')] }
+  const step2 = {
+    role: 'assistant', timestamp: 210,
+    content: [text('核对完成，合计 15,000 元。')],
+    usage: { input: 300, output: 280, cacheRead: 4900, cacheWrite: 0, totalTokens: 5480 },
+  }
+  const restored = Conversation.restore({
+    messages: [{ role: 'user', timestamp: 190, content: [text('帮我核对')] }, step1, res1, step2],
+    pending_approvals: [],
+    run: { turn: 1, step: 2, attempt: 1, status: 'completed' },
+  })
+  const reply = restored.rows.find(r => r.kind === 'text')
+  assert.deepEqual(reply.usage, {
+    input: 1100,
+    output: 400,
+    cacheRead: 8900,
+    cacheWrite: 0,
+    totalTokens: 10400,
+    calls: 2,
+  })
+})

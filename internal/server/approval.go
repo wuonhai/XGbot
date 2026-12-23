@@ -16,9 +16,10 @@ const sessionEventChannelCapacity = 1024
 
 // ApprovalDecision is submitted via POST /sessions/{id}/confirm.
 type ApprovalDecision struct {
-	Approve     bool           `json:"approve"`
-	UpdatedArgs map[string]any `json:"updatedArgs,omitempty"`
-	Reason      string         `json:"reason,omitempty"`
+	Approve      bool           `json:"approve"`
+	AllowSession bool           `json:"allowSession,omitempty"`
+	UpdatedArgs  map[string]any `json:"updatedArgs,omitempty"`
+	Reason       string         `json:"reason,omitempty"`
 }
 
 // PendingApprovalInfo describes a tool call currently waiting on HITL approval.
@@ -28,6 +29,8 @@ type PendingApprovalInfo struct {
 	ToolCallID string         `json:"tool_call_id"`
 	ToolName   string         `json:"tool_name"`
 	Args       map[string]any `json:"args"`
+	ScopeKey   string         `json:"scope_key,omitempty"`
+	Risk       string         `json:"risk,omitempty"`
 }
 
 // ServerEvent is a single SSE event broadcast for a session.
@@ -142,11 +145,12 @@ type pendingApprovalEntry struct {
 
 // ApprovalGate coordinates HITL tool approvals via channels and SSE broadcast events.
 type ApprovalGate struct {
-	mu          sync.Mutex
-	pending     map[string]*pendingApprovalEntry
-	broker      *EventBroker
-	auditLedger *AuditLedger
-	onEvent     func(ServerEvent)
+	mu            sync.Mutex
+	pending       map[string]*pendingApprovalEntry
+	allowedScopes map[string]struct{}
+	broker        *EventBroker
+	auditLedger   *AuditLedger
+	onEvent       func(ServerEvent)
 }
 
 // NewApprovalGate creates an ApprovalGate wired to an EventBroker and optional AuditLedger.
@@ -155,11 +159,34 @@ func NewApprovalGate(broker *EventBroker, auditLedger *AuditLedger, onEvent func
 		broker = NewEventBroker()
 	}
 	return &ApprovalGate{
-		pending:     make(map[string]*pendingApprovalEntry),
-		broker:      broker,
-		auditLedger: auditLedger,
-		onEvent:     onEvent,
+		pending:       make(map[string]*pendingApprovalEntry),
+		allowedScopes: make(map[string]struct{}),
+		broker:        broker,
+		auditLedger:   auditLedger,
+		onEvent:       onEvent,
 	}
+}
+
+// AllowScope records a session-level allowlist scope (e.g. "bash:git", "write").
+func (g *ApprovalGate) AllowScope(scope string) {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return
+	}
+	g.mu.Lock()
+	g.allowedScopes[scope] = struct{}{}
+	g.mu.Unlock()
+}
+
+// IsScopeAllowed returns true if scope was previously approved for this session.
+func (g *ApprovalGate) IsScopeAllowed(scope string) bool {
+	if strings.TrimSpace(scope) == "" {
+		return false
+	}
+	g.mu.Lock()
+	_, ok := g.allowedScopes[scope]
+	g.mu.Unlock()
+	return ok
 }
 
 func (g *ApprovalGate) emit(ev ServerEvent) {
@@ -180,6 +207,7 @@ func (g *ApprovalGate) Ask(
 	args map[string]any,
 	pauseCh <-chan struct{},
 	interruptCh <-chan struct{},
+	meta ...string,
 ) (res agent.BeforeToolCallResult, deferredReason string) {
 	if ctx.Err() != nil {
 		return agent.BeforeToolCallResult{
@@ -191,12 +219,21 @@ func (g *ApprovalGate) Ask(
 		approvalID = uuid.NewString()
 	}
 	argsCopy := cloneArgsMap(args)
+	var scopeKey, risk string
+	if len(meta) >= 1 {
+		scopeKey = meta[0]
+	}
+	if len(meta) >= 2 {
+		risk = meta[1]
+	}
 	info := PendingApprovalInfo{
 		SessionID:  sessionID,
 		ApprovalID: approvalID,
 		ToolCallID: toolCallID,
 		ToolName:   toolName,
 		Args:       argsCopy,
+		ScopeKey:   scopeKey,
+		Risk:       risk,
 	}
 	ch := make(chan ApprovalDecision, 1)
 
@@ -306,6 +343,11 @@ func (g *ApprovalGate) Resolve(toolCallID, approvalID string, decision ApprovalD
 		label = "approve"
 		auditEvent = "tool_approved"
 		auditReason = ""
+		if decision.AllowSession && entry.info.ScopeKey != "" {
+			g.AllowScope(entry.info.ScopeKey)
+			label = "allow_session"
+			auditReason = "scope=" + entry.info.ScopeKey
+		}
 	}
 	g.settled(entry.info, label, auditEvent, auditReason, "human")
 	select {

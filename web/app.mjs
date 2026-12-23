@@ -1,12 +1,33 @@
 import { Conversation, buildResolutions, canReconcile, canResume, readEvents, userText, active } from './events.mjs'
 import { $, el, button, icon } from './dom.mjs'
-import { toast, dismissToast, formatError, transcript, showTrace, showRecovery, usageLabel, guardLabel } from './view.mjs'
-import { title, playback, demoTurns } from './demo.mjs'
+import { toast, dismissToast, formatError, transcript, showRecovery, usageLabel, guardLabel } from './view.mjs'
+import { editPreview, toolRenderer } from './tools.mjs'
+import { title, playback } from './demo.mjs'
 import { createDefaultRegistry } from './ui/registry.mjs'
 import { createSyncedStore, UIStateStore } from './ui/state.mjs'
+import * as siu from './vendor/siu.mjs'
 
 const input = $('#prompt'), send = $('#send'), scroll = $('#scroll'), dialog = $('dialog')
 const uiRegistry = createDefaultRegistry()
+
+let composerLabels = (() => {
+  try {
+    const saved = localStorage.getItem('xgbot.composerLabels')
+    return saved === 'icon' ? 'icon' : 'both'
+  } catch { return 'both' }
+})()
+
+let collapseActivity = (() => {
+  try {
+    const saved = localStorage.getItem('xgbot.collapseActivity')
+    return saved === 'false' ? false : true
+  } catch { return true }
+})()
+
+function applyComposerPrefs() {
+  $('#composer')?.classList.toggle('iconOnly', composerLabels === 'icon')
+}
+
 function createUiStore(sessionId, initial = {}) {
   if (!sessionId) return new UIStateStore({ initial })
   const url = '/sessions/' + encodeURIComponent(sessionId) + '/ui-state'
@@ -21,6 +42,7 @@ function createUiStore(sessionId, initial = {}) {
   store.reload = () => request(url)
   return store
 }
+
 function showUiStatus() {
   const mode = $('#uiMode')
   if (!mode) return
@@ -53,26 +75,69 @@ function fillDraftFromUi(text, mode) {
     input.setSelectionRange(start, end)
   })
 }
-const render = transcript($('#messages'), scroll, decide, { registry: uiRegistry, onDraft: fillDraftFromUi })
+
+const render = transcript($('#messages'), scroll, decide, {
+  siu,
+  registry: uiRegistry,
+  onDraft: fillDraftFromUi,
+  isActivityCollapsed: () => collapseActivity,
+})
 const smallScreen = matchMedia('(max-width: 760px)')
 const pending = new Map()
 const drafts = new Map()
 let sessions = [], tools = [], health = {}, providerState = null, level, webMode = 'on'
-let policy = (() => {
+let permissionMode = (() => {
   try {
-    const saved = localStorage.getItem('xgbot.approvalPolicy')
-    return saved === 'all' ? 'all' : 'write'
-  } catch { return 'write' }
+    const saved = localStorage.getItem('xgbot.permissionMode')
+    if (saved === 'yolo' || saved === 'strict' || saved === 'default') return saved
+    if (localStorage.getItem('xgbot.approvalPolicy') === 'all') return 'strict'
+    return 'default'
+  } catch { return 'default' }
 })()
-let current, trace = false, pinned = true, creating = false
-let frame, poll, traceTimer, waitingSince, traceRequest = 0
-const levels = { off: '关闭', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高', max: '最大' }
-const policies = { write: '写入前确认（推荐）', all: '每次工具调用均确认' }
-const defaults = ['write', 'edit', 'bash', 'zsh', 'powershell', 'shell', 'tool_hub']
-function confirmation() {
-  const required = tools.filter(t => policy === 'all' || t.requires_confirmation).map(t => t.name)
-  return [...new Set([...defaults, ...required])]
+let current, pinned = true, creating = false, lastHitlKey = '', lastSessionsSig = ''
+let frame, poll, waitingSince, activePopover = null, modelPopoverView = 'slider'
+const levels = { off: '即时', minimal: '最低', low: '轻度', medium: '中', high: '高', xhigh: '极高', max: '最大' }
+const effortStops = [
+  { id: 'off', short: '即时', label: '即时', hint: '' },
+  { id: 'low', short: '轻度', label: '轻度', hint: '' },
+  { id: 'medium', short: '中', label: '中', hint: '' },
+  { id: 'high', short: '高', label: '高', hint: '深度思考 · 用量消耗速度更快' },
+  { id: 'xhigh', short: '极高', label: '极高', hint: '深度思考 · 用量消耗速度更快' },
+]
+function effortIndexOf(lvl) {
+  if (lvl === 'off') return 0
+  if (lvl === 'minimal' || lvl === 'low') return 1
+  if (lvl === 'medium') return 2
+  if (lvl === 'xhigh' || lvl === 'max') return 4
+  return 3
 }
+const permissionModes = [
+  {
+    id: 'default',
+    short: '智能默认',
+    label: '智能默认（推荐）',
+    desc: '只读工具、工作区内文件写入/编辑及常用本地测试检查命令（ls / git status / go test / npm test / pytest 等）自动放行；工作区外路径、敏感文件及变更类命令弹窗确认。',
+  },
+  {
+    id: 'yolo',
+    short: 'YOLO',
+    label: 'YOLO 全自动',
+    desc: '跳过所有人工确认，端到端全自动执行（仍保留底层毁灭性命令安全护栏）。适合明确任务或隔离工作区。',
+  },
+  {
+    id: 'strict',
+    short: '严格确认',
+    label: '严格确认',
+    desc: '所有文件写入、编辑及所有终端命令执行前均需手动确认。',
+  },
+]
+const normalizePermMode = id => {
+  if (id === 'yolo') return 'yolo'
+  if (id === 'strict') return 'strict'
+  return 'default'
+}
+const permissionModeMeta = id => permissionModes.find(m => m.id === normalizePermMode(id)) || permissionModes[0]
+const writeTools = new Set(['write', 'edit', 'bash', 'zsh', 'sh', 'powershell', 'shell', 'tool_hub'])
 const path = s => '/sessions/' + encodeURIComponent(s.id)
 const newChat = (id = null, uiState = {}) => ({ chat: new Conversation(), title: '新会话', uiStore: createUiStore(id, uiState) })
 const nameOf = s => s.name || userText(s.firstMessage || '').slice(0, 38) || '未命名会话'
@@ -102,23 +167,85 @@ for (const node of document.querySelectorAll('[data-icon]')) {
   node.prepend(icon(node.dataset.icon))
   if (node.ariaLabel) node.title = node.ariaLabel
 }
+applyComposerPrefs()
 
 function modal(name, ...nodes) {
+  dialog.classList.remove('settingsModal')
   $('dialog h2').textContent = name
   $('#dialogBody').replaceChildren(...nodes)
   dialog.showModal()
 }
 $('dialog .icon').onclick = () => dialog.close()
-dialog.onclose = () => { if (!dialog.open) $('#dialogBody').replaceChildren() }
+dialog.onclose = () => {
+  if (!dialog.open) {
+    dialog.classList.remove('settingsModal')
+    $('#dialogBody').replaceChildren()
+  }
+}
 dialog.onclick = e => { if (e.target === dialog) dialog.close() }
 
+function closePopovers() {
+  if (!activePopover) return
+  const { panel, trigger } = activePopover
+  activePopover = null
+  trigger?.setAttribute('aria-expanded', 'false')
+  if (panel) {
+    panel.dataset.state = 'exiting'
+    setTimeout(() => {
+      if (panel.dataset.state === 'exiting') {
+        panel.hidden = true
+        delete panel.dataset.state
+      }
+    }, 150)
+  }
+  controls()
+}
+
+function togglePopover(panel, trigger, onOpen) {
+  if (activePopover?.panel === panel) {
+    closePopovers()
+    return false
+  }
+  closePopovers()
+  const isEmptyCenter = $('main')?.classList.contains('is-empty')
+  const inComposer = Boolean(panel.closest('#composer'))
+  panel.dataset.placement = inComposer && isEmptyCenter ? 'bottom' : 'top'
+  onOpen?.()
+  panel.hidden = false
+  panel.dataset.state = 'entering'
+  trigger?.setAttribute('aria-expanded', 'true')
+  activePopover = { panel, trigger }
+  requestAnimationFrame(() => {
+    if (activePopover?.panel === panel) panel.dataset.state = 'open'
+  })
+  controls()
+  return true
+}
+
+document.addEventListener('pointerdown', e => {
+  if (!activePopover) return
+  const { panel, trigger } = activePopover
+  if (panel.contains(e.target) || trigger?.contains(e.target)) return
+  closePopovers()
+})
+
 function sidebar(open) {
-  document.body.classList.toggle(smallScreen.matches ? 'drawer' : 'collapsed', open === smallScreen.matches)
-  $('#sidebar').inert = !open
-  if (smallScreen.matches && open) $('#new').focus()
+  if (smallScreen.matches) {
+    document.body.classList.remove('collapsed')
+    document.body.classList.toggle('drawer', open)
+    $('#sidebar').inert = !open
+    if (open) $('#new').focus()
+  } else {
+    document.body.classList.remove('drawer')
+    document.body.classList.toggle('collapsed', !open)
+    $('#sidebar').inert = false
+  }
 }
 $('#shade').onclick = () => sidebar(false)
 $('#sidebar .fold').onclick = () => sidebar(false)
+$('#brandToggle').onclick = () => {
+  if (document.body.classList.contains('collapsed')) sidebar(true)
+}
 $('header .fold').onclick = () => sidebar(true)
 smallScreen.onchange = () => {
   document.body.classList.remove('drawer', 'collapsed')
@@ -126,17 +253,26 @@ smallScreen.onchange = () => {
 }
 smallScreen.onchange()
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && !dialog.open && smallScreen.matches) sidebar(false)
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && !dialog.open) {
+  if (e.key === 'Escape') {
+    if (activePopover) { closePopovers(); return }
+    if (!dialog.open && smallScreen.matches) sidebar(false)
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'k' && !dialog.open) {
     e.preventDefault()
+    closePopovers()
     $('#search').click()
   }
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 's' && !dialog.open) {
+    e.preventDefault()
+    closePopovers()
+    const isOpen = smallScreen.matches ? document.body.classList.contains('drawer') : !document.body.classList.contains('collapsed')
+    sidebar(!isOpen)
+  }
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'm' && !dialog.open) {
+    e.preventDefault()
+    $('#model').click()
+  }
 })
-$('#folder').onclick = () => {
-  const list = $('#sessions')
-  list.hidden = !list.hidden
-  $('#folder').ariaExpanded = String(!list.hidden)
-}
 
 function confirmDeleteSession(item) {
   const name = nameOf(item)
@@ -163,16 +299,44 @@ function confirmDeleteSession(item) {
   modal('删除会话', box)
 }
 
+function sessionBucket(modified) {
+  const now = new Date()
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const ts = new Date(modified).getTime()
+  if (ts >= todayStart) return '今天'
+  if (ts >= todayStart - 86400000) return '昨天'
+  if (ts >= todayStart - 7 * 86400000) return '7 天内'
+  return '更早'
+}
+
 function sessionList(root, query = '', allowDelete = root.id === 'sessions') {
+  const isSidebar = root.id === 'sessions'
+  if (isSidebar && !query) {
+    const sig = sessions.map(s => `${s.id}:${s.modified}:${nameOf(s)}:${pending.has(s.id) ? 1 : 0}`).join('|') + '||' + (current?.id || '')
+    if (sig === lastSessionsSig) return
+    lastSessionsSig = sig
+  }
   root.replaceChildren()
-  for (const item of sessions) {
+  const filtered = sessions.filter(item => nameOf(item).toLowerCase().includes(query.toLowerCase()))
+  let activeBucket = ''
+  for (const item of filtered) {
+    if (isSidebar && !query) {
+      const bucket = sessionBucket(item.modified)
+      if (bucket !== activeBucket) {
+        activeBucket = bucket
+        root.append(el('div', 'sessionGroupLabel', bucket))
+      }
+    }
     const name = nameOf(item)
-    if (!name.toLowerCase().includes(query.toLowerCase())) continue
-    const b = button('', () => openSession(item.id), 'session')
+    const b = button('', () => {
+      closePopovers()
+  if (dialog.open) dialog.close()
+      openSession(item.id)
+    }, 'session')
     const time = new Date(item.modified)
     const days = Math.floor((Date.now() - time) / 86400000)
     const label = days > 0 ? days + ' 天' : time.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-    b.append(el('span', '', name), el('small', '', pending.has(item.id) ? '运行中' : label))
+    b.append(el('span', '', name), el('small', pending.has(item.id) ? 'runningTag' : '', pending.has(item.id) ? '运行中' : label))
     b.classList.toggle('selected', item.id === current?.id)
     b.title = name
     if (allowDelete) {
@@ -185,11 +349,13 @@ function sessionList(root, query = '', allowDelete = root.id === 'sessions') {
       root.append(b)
     }
   }
-  if (!root.childElementCount) root.append(el('div', 'empty', query ? '没有匹配的会话' : '暂无会话'))
+  if (!filtered.length) root.append(el('div', 'empty', query ? '没有匹配的会话' : '暂无历史对话'))
 }
+
 async function refresh() {
   try {
     sessions = await request('/sessions')
+    lastSessionsSig = ''
     sessionList($('#sessions'))
   } catch (e) { toast(e.message) }
 }
@@ -198,85 +364,13 @@ $('#search').onclick = () => {
   const search = el('input')
   search.placeholder = '按会话名称搜索'
   search.type = 'search'
-  const list = el('div')
-  search.oninput = () => sessionList(list, search.value)
+  const list = el('div', 'searchResultsList')
+  search.oninput = () => sessionList(list, search.value, false)
   search.oninput()
   modal('搜索会话', search, list)
   search.focus()
 }
-$('#tools').onclick = () => {
-  const list = el('div', 'toolList')
-  const approval = current.confirm ?? confirmation()
-  for (const tool of tools) {
-    const item = el('details')
-    const head = el('summary', '', tool.name)
-    if (tool.requires_confirmation || approval.includes(tool.name)) head.append(el('small', 'tag', '需审批'))
-    item.append(head, el('p', '', tool.description))
-    list.append(item)
-  }
-  if (!tools.length) list.textContent = '服务端未列出可用工具'
-  modal('服务端工具', list)
-}
-async function openMemories() {
-  if (health.memory_enabled === false) {
-    modal('长期记忆', el('p', 'empty', '当前未启用长期记忆（启动 xgbot 时附加 --memory 开启）'))
-    return
-  }
-  const search = el('input')
-  search.type = 'search'
-  search.placeholder = '按关键词检索长期记忆'
-  const list = el('div', 'memoryList')
-  async function load(q = '') {
-    list.replaceChildren(el('p', 'empty', '加载中…'))
-    try {
-      const items = await request('/memories?q=' + encodeURIComponent(q) + '&limit=50')
-      list.replaceChildren()
-      if (!items.length) {
-        list.append(el('p', 'empty', q ? '没有匹配的记忆条目' : '暂无长期记忆（可在对话中发送「记住：键=值」）'))
-        return
-      }
-      for (const item of items) {
-        const card = el('div', 'memoryCard')
-        const head = el('div', 'memoryHead')
-        head.append(el('strong', '', item.key), el('small', '', `${item.source} · v${item.revision}`))
-        const val = el('input')
-        val.value = item.value
-        val.maxLength = 300
-        const actions = el('div', 'actions')
-        actions.append(
-          button('保存修改', async () => {
-            const next = val.value.trim()
-            if (!next) return toast('记忆内容不能为空')
-            try {
-              await request('/memories/' + encodeURIComponent(item.key), { revision: item.revision, value: next }, undefined, 'PUT')
-              toast('记忆已更新')
-              await load(search.value.trim())
-            } catch (e) { toast(e.message) }
-          }),
-          button('遗忘', async () => {
-            try {
-              await request('/memories/' + encodeURIComponent(item.key), { revision: item.revision }, undefined, 'DELETE')
-              toast('已移除记忆')
-              await load(search.value.trim())
-            } catch (e) { toast(e.message) }
-          }, 'danger'),
-        )
-        card.append(head, val, actions)
-        list.append(card)
-      }
-    } catch (e) {
-      list.replaceChildren(el('p', 'empty', e.status === 404 ? '当前未启用长期记忆（启动 xgbot 时附加 --memory 开启）' : e.message))
-    }
-  }
-  let timer
-  search.oninput = () => {
-    clearTimeout(timer)
-    timer = setTimeout(() => load(search.value.trim()), 180)
-  }
-  modal('长期记忆', search, list)
-  await load()
-}
-$('#memories').onclick = openMemories
+
 function syncProviderSnapshot(snap) {
   if (!snap) return
   providerState = snap
@@ -293,226 +387,266 @@ function syncProviderSnapshot(snap) {
   }).catch(() => {})
 }
 
-function keyBadgeText(p) {
-  if (p.keyMode === 'env') {
-    return `环境变量 ${p.envKey || ''} · ${p.keyConfigured ? '已生效' : '未设置'}`
-  }
-  if (p.keyMode === 'literal') {
-    return `密钥字符串 ${p.keyPreview || '••••'}`
-  }
-  return `默认环境变量 · ${p.keyConfigured ? '已生效' : '未设置'}`
-}
-
-function openProviderEditor(existing = null) {
-  const form = el('form', 'providerForm')
-  const makeField = (label, inputNode) => {
-    const row = el('label', 'providerField')
-    row.append(el('span', '', label), inputNode)
-    form.append(row)
-    return inputNode
-  }
-
-  const idInput = el('input')
-  idInput.required = true
-  idInput.placeholder = '例如 deepseek 或 relay_1'
-  idInput.value = existing?.id || ''
-  idInput.readOnly = Boolean(existing)
-  makeField('配置标识', idInput)
-
-  const nameInput = el('input')
-  nameInput.placeholder = '例如 DeepSeek 官方 / 备用中转'
-  nameInput.value = existing?.name || ''
-  makeField('显示名称', nameInput)
-
-  const provInput = el('input')
-  provInput.required = true
-  provInput.placeholder = 'deepseek / openai / anthropic'
-  provInput.value = existing?.provider || 'deepseek'
-  makeField('厂商 Provider', provInput)
-
-  const apiSelect = el('select')
-  for (const apiVal of ['anthropic-messages', 'openai-completions', 'openai-responses']) {
-    const opt = el('option', '', apiVal)
-    opt.value = apiVal
-    apiSelect.append(opt)
-  }
-  apiSelect.value = existing?.api || 'anthropic-messages'
-  makeField('协议 API', apiSelect)
-
-  const urlInput = el('input')
-  urlInput.required = true
-  urlInput.placeholder = 'https://api.deepseek.com/anthropic'
-  urlInput.value = existing?.baseUrl || 'https://api.deepseek.com/anthropic'
-  makeField('Base URL', urlInput)
-
-  const modelInput = el('input')
-  modelInput.required = true
-  modelInput.placeholder = 'deepseek-flash'
-  modelInput.value = existing?.model || 'deepseek-flash'
-  makeField('模型 ID', modelInput)
-
-  const modeSelect = el('select')
-  for (const [val, lbl] of [
-    ['env', '系统环境变量（env_key）'],
-    ['literal', '直接密钥字符串（仅写本地 config.toml，界面脱敏）'],
-    ['none', '按厂商默认环境变量'],
-  ]) {
-    const opt = el('option', '', lbl)
-    opt.value = val
-    modeSelect.append(opt)
-  }
-  modeSelect.value = existing?.keyMode || 'env'
-  makeField('密钥方式', modeSelect)
-
-  const envInput = el('input')
-  envInput.placeholder = '例如 DEEPSEEK_API_KEY'
-  envInput.value = existing?.envKey || 'DEEPSEEK_API_KEY'
-  const envRow = el('label', 'providerField')
-  envRow.append(el('span', '', '环境变量名'), envInput)
-  form.append(envRow)
-
-  const keyInput = el('input')
-  keyInput.type = 'password'
-  keyInput.autocomplete = 'off'
-  keyInput.placeholder = existing?.keyMode === 'literal'
-    ? `已保存 ${existing.keyPreview || '••••'}，留空保持不变`
-    : '输入 API Key（不会以明文回显）'
-  const keyRow = el('label', 'providerField')
-  keyRow.append(el('span', '', 'API Key'), keyInput)
-  form.append(keyRow)
-
-  const setActiveWrap = el('label', 'providerCheck')
-  const setActiveBox = el('input')
-  setActiveBox.type = 'checkbox'
-  setActiveBox.checked = !existing || existing.active
-  setActiveWrap.append(setActiveBox, el('span', '', '保存后立即设为当前默认配置'))
-  form.append(setActiveWrap)
-
-  const syncKeyFields = () => {
-    const mode = modeSelect.value
-    envRow.hidden = mode !== 'env'
-    envInput.required = mode === 'env'
-    keyRow.hidden = mode !== 'literal'
-    keyInput.required = mode === 'literal' && existing?.keyMode !== 'literal'
-  }
-  modeSelect.onchange = syncKeyFields
-  syncKeyFields()
-
-  const actions = el('div', 'actions')
-  actions.append(
-    button('返回列表', () => openProviders()),
-    el('button', 'primary', '保存到 config.toml'),
-  )
-  actions.lastChild.type = 'submit'
-  form.append(actions)
-
-  form.onsubmit = async e => {
-    e.preventDefault()
-    const id = idInput.value.trim()
-    if (!id) return toast('请填写配置标识')
+async function setPermissionMode(nextId, onDone) {
+  const canonical = normalizePermMode(nextId)
+  permissionMode = canonical
+  try { localStorage.setItem('xgbot.permissionMode', canonical) } catch { /* ignore */ }
+  const s = current
+  if (s?.id && !s.demo) {
     try {
-      const snap = await request('/providers/' + encodeURIComponent(id), {
-        name: nameInput.value.trim() || null,
-        provider: provInput.value.trim(),
-        api: apiSelect.value,
-        baseUrl: urlInput.value.trim(),
-        model: modelInput.value.trim(),
-        keyMode: modeSelect.value,
-        envKey: modeSelect.value === 'env' ? envInput.value.trim() : null,
-        apiKey: modeSelect.value === 'literal' && keyInput.value.trim() ? keyInput.value.trim() : null,
-        contextWindow: existing?.contextWindow ?? null,
-        maxTokens: existing?.maxTokens ?? null,
-        setActive: setActiveBox.checked,
-      }, undefined, 'PUT')
-      syncProviderSnapshot(snap)
-      toast('配置已写入 .xgbot/config.toml')
-      openProviders()
-    } catch (err) { toast(err.message) }
-  }
-  modal(existing ? `编辑配置 · ${existing.id}` : '新增模型与密钥配置', form)
-}
-
-async function openProviders() {
-  const wrap = el('div', 'providerPanel')
-  const bar = el('div', 'providerBar')
-  const pathBadge = el('code', 'providerPath', '加载中…')
-  const list = el('div', 'providerList')
-
-  const renderList = snap => {
-    syncProviderSnapshot(snap)
-    pathBadge.textContent = snap.configPath || '内存模式（未指定 config.toml）'
-    pathBadge.title = snap.configPath || ''
-    list.replaceChildren()
-    if (!snap.providers?.length) {
-      const fallback = el('div', 'providerCard active')
-      const head = el('div', 'providerHead')
-      const title = el('div', 'providerTitle')
-      title.append(el('strong', '', '当前默认配置'), el('span', 'tag', '运行中'))
-      head.append(title)
-      fallback.append(
-        head,
-        el('div', 'providerMeta', `${snap.activeModel} · ${snap.activeApi}`),
-        el('div', 'providerUrl', snap.activeBaseUrl),
-      )
-      list.append(fallback, el('p', 'empty', '尚未在配置文件中添加命名配置，点击「新增配置」或手动编辑 .xgbot/config.toml。'))
+      const res = await request(path(s) + '/permission-mode', { permissionMode: canonical }, undefined, 'PUT')
+      s.permissionMode = normalizePermMode(res.permissionMode || canonical)
+    } catch (e) {
+      toast(e.message)
       return
     }
-    for (const p of snap.providers) {
-      const card = el('div', 'providerCard' + (p.active ? ' active' : ''))
-      const head = el('div', 'providerHead')
-      const title = el('div', 'providerTitle')
-      title.append(el('strong', '', p.name), el('code', '', p.id))
-      if (p.active) title.append(el('span', 'tag', '当前启用'))
-      head.append(title)
-      const detail = el('div', 'providerMeta', `${p.model} · ${p.api}`)
-      const endpoint = el('div', 'providerUrl', p.baseUrl)
-      const keyState = el('div', 'providerKey ' + (p.keyConfigured ? 'ok' : 'warn'), keyBadgeText(p))
-      const actions = el('div', 'actions')
-      if (!p.active) {
-        actions.append(button('切换使用', async () => {
-          try {
-            const next = await request('/providers/active', { id: p.id }, undefined, 'PUT')
-            renderList(next)
-            toast(`已切换至「${p.name}」`)
-          } catch (err) { toast(err.message) }
-        }, 'primary'))
-      }
-      actions.append(
-        button('编辑', () => openProviderEditor(p)),
-        button('删除', async () => {
-          try {
-            const next = await request('/providers/' + encodeURIComponent(p.id), undefined, undefined, 'DELETE')
-            renderList(next)
-            toast(`已删除配置「${p.name}」`)
-          } catch (err) { toast(err.message) }
-        }, 'danger'),
+  }
+  controls()
+  onDone?.()
+  toast(`权限策略已切换为「${permissionModeMeta(canonical).label}」`)
+}
+
+function renderPolicyList(activeMode, onPick) {
+  const list = el('div', 'policyList')
+  for (const mode of permissionModes) {
+    const b = button('', () => onPick(mode.id), 'option policyOption' + (mode.id === activeMode ? ' active' : ''))
+    b.dataset.mode = mode.id
+    const copy = el('span', 'policyCopy')
+    copy.append(el('strong', '', mode.label), el('small', '', mode.desc))
+    b.append(copy)
+    if (mode.id === activeMode) b.append(icon('check'))
+    list.append(b)
+  }
+  return list
+}
+
+function buildSegmented(items, currentValue, onChange) {
+  const wrap = el('div', 'buiSegmented')
+  for (const item of items) {
+    const b = button(item.label, () => onChange(item.id), 'buiSegItem' + (item.id === currentValue ? ' active' : ''))
+    b.type = 'button'
+    wrap.append(b)
+  }
+  return wrap
+}
+
+function buildSwitch(checked, onToggle, label) {
+  const btn = el('button', 'buiSwitch')
+  btn.type = 'button'
+  btn.setAttribute('role', 'switch')
+  btn.setAttribute('aria-checked', String(checked))
+  btn.setAttribute('aria-label', label)
+  const thumb = el('span', 'buiSwitchThumb')
+  thumb.append(el('i'))
+  btn.append(thumb)
+  btn.onclick = () => onToggle(!checked)
+  return btn
+}
+
+function openSettings(activeTab = 'general') {
+  dialog.classList.add('settingsModal')
+  $('dialog h2').textContent = '设置'
+
+  const shell = el('div', 'settingsShell')
+  const nav = el('nav', 'settingsNav')
+  const content = el('div', 'settingsContent')
+
+  const tabs = [
+    { id: 'general', label: '通用与交互', glyph: 'sliders' },
+    { id: 'permissions', label: '权限策略', glyph: 'shield' },
+    { id: 'memory', label: '长期记忆', glyph: 'memory' },
+    ...(health.admin_mode ? [{ id: 'tools', label: '服务端工具', glyph: 'blocks' }] : []),
+  ]
+  if (!tabs.some(t => t.id === activeTab)) activeTab = 'general'
+
+  async function renderTab(tabId) {
+    activeTab = tabId
+    for (const btn of nav.querySelectorAll('button')) {
+      btn.classList.toggle('active', btn.dataset.tab === tabId)
+    }
+    content.replaceChildren()
+
+    if (tabId === 'general') {
+      const card = el('div', 'settingsCard')
+
+      const row1 = el('div', 'settingsRow')
+      const copy1 = el('div', 'settingsRowCopy')
+      copy1.append(
+        el('strong', '', '输入框功能按钮显示'),
+        el('small', '', '选择「联网搜索」等工具按钮显示为图标加名称，或仅显示紧凑图标。'),
       )
-      card.append(head, detail, endpoint, keyState, actions)
-      list.append(card)
+      row1.append(copy1, buildSegmented(
+        [{ id: 'both', label: '图标 + 名称' }, { id: 'icon', label: '仅图标' }],
+        composerLabels,
+        next => {
+          composerLabels = next
+          try { localStorage.setItem('xgbot.composerLabels', next) } catch { /* ignore */ }
+          applyComposerPrefs()
+          renderTab('general')
+        },
+      ))
+
+      const row2 = el('div', 'settingsRow')
+      const copy2 = el('div', 'settingsRowCopy')
+      copy2.append(
+        el('strong', '', '自动折叠执行过程'),
+        el('small', '', '默认将思考与工具调用折叠为单行摘要，点击可按需展开明细。'),
+      )
+      row2.append(copy2, buildSwitch(collapseActivity, next => {
+        collapseActivity = next
+        try { localStorage.setItem('xgbot.collapseActivity', String(next)) } catch { /* ignore */ }
+        render.sync(current, pinned)
+        renderTab('general')
+      }, '自动折叠执行过程'))
+
+      const row3 = el('div', 'settingsRow')
+      const copy3 = el('div', 'settingsRowCopy')
+      copy3.append(
+        el('strong', '', '本地工具调用演示'),
+        el('small', '', '在不消耗模型额度的情况下体验折叠执行轨迹、审批卡片与交互式卡片。'),
+      )
+      row3.append(copy3, button('播放演示', () => {
+        dialog.close()
+        play()
+      }, 'secondaryBtn'))
+
+      card.append(row1, row2, row3)
+      content.append(el('div', 'settingsSectionHead', '通用与交互'), card)
+      return
+    }
+
+    if (tabId === 'permissions') {
+      const activeMode = current?.id ? normalizePermMode(current.permissionMode || permissionMode) : permissionMode
+      const group = el('div', 'settingsGroup')
+      group.append(
+        el('div', 'settingsSectionHead', '工具权限策略'),
+        el('p', 'settingsDesc', '可在输入框底部随时切换；智能默认自动放行常见只读、工作区读写与本地测试命令，避免频繁点击确认。'),
+        renderPolicyList(activeMode, id => setPermissionMode(id, () => renderTab('permissions'))),
+      )
+      content.append(group)
+      return
+    }
+
+    if (tabId === 'memory') {
+      content.append(el('div', 'settingsSectionHead', '长期记忆'))
+      if (health.memory_enabled === false) {
+        content.append(el('p', 'empty', '当前未启用长期记忆（启动 xgbot 时附加 --memory 开启）。'))
+        return
+      }
+      const search = el('input')
+      search.type = 'search'
+      search.placeholder = '按关键词检索长期记忆'
+      const list = el('div', 'memoryList')
+      async function loadMem(q = '') {
+        list.replaceChildren(el('p', 'empty', '加载中…'))
+        try {
+          const items = await request('/memories?q=' + encodeURIComponent(q) + '&limit=50')
+          list.replaceChildren()
+          if (!items.length) {
+            list.append(el('p', 'empty', q ? '没有匹配的记忆条目' : '暂无长期记忆（可在对话中发送「记住：键=值」）'))
+            return
+          }
+          for (const item of items) {
+            const card = el('div', 'memoryCard')
+            const head = el('div', 'memoryHead')
+            head.append(el('strong', '', item.key), el('small', '', `${item.source} · v${item.revision}`))
+            const val = el('input')
+            val.value = item.value
+            val.maxLength = 300
+            const actions = el('div', 'actions')
+            actions.append(
+              button('保存修改', async () => {
+                const next = val.value.trim()
+                if (!next) return toast('记忆内容不能为空')
+                try {
+                  await request('/memories/' + encodeURIComponent(item.key), { revision: item.revision, value: next }, undefined, 'PUT')
+                  toast('记忆已更新')
+                  await loadMem(search.value.trim())
+                } catch (e) { toast(e.message) }
+              }),
+              button('遗忘', async () => {
+                try {
+                  await request('/memories/' + encodeURIComponent(item.key), { revision: item.revision }, undefined, 'DELETE')
+                  toast('已移除记忆')
+                  await loadMem(search.value.trim())
+                } catch (e) { toast(e.message) }
+              }, 'danger'),
+            )
+            card.append(head, val, actions)
+            list.append(card)
+          }
+        } catch (e) {
+          list.replaceChildren(el('p', 'empty', e.status === 404 ? '当前未启用长期记忆（启动 xgbot 时附加 --memory 开启）' : e.message))
+        }
+      }
+      let timer
+      search.oninput = () => {
+        clearTimeout(timer)
+        timer = setTimeout(() => loadMem(search.value.trim()), 180)
+      }
+      content.append(search, list)
+      await loadMem()
+      return
+    }
+
+    if (tabId === 'tools' && health.admin_mode) {
+      content.append(
+        el('div', 'settingsSectionHead', `服务端已挂载工具（${tools.length} · 管理员视图）`),
+        el('p', 'settingsDesc', '仅在服务端开启 --admin 管理员模式时可见，普通用户界面自动隐藏。'),
+      )
+      const list = el('div', 'toolList')
+      const activeMode = current.permissionMode || permissionMode
+      const approval = current.confirm ?? []
+      for (const tool of tools) {
+        const item = el('details')
+        const head = el('summary', '', tool.name)
+        if (tool.requires_confirmation || approval.includes(tool.name)) {
+          head.append(el('small', 'tag', '需审批'))
+        } else if (writeTools.has(tool.name)) {
+          head.append(el('small', 'tag', activeMode === 'yolo' ? 'YOLO 放行' : activeMode === 'strict' ? '需审批' : '智能默认'))
+        }
+        item.append(head, el('p', '', tool.description))
+        list.append(item)
+      }
+      if (!tools.length) list.textContent = '服务端未列出可用工具'
+      content.append(list)
     }
   }
 
-  bar.append(
-    button('新增配置', () => openProviderEditor(null), 'primary'),
-    button('重载文件', async () => {
-      try {
-        const next = await request('/providers/reload', undefined, undefined, 'POST')
-        renderList(next)
-        toast('已重新加载 .xgbot/config.toml')
-      } catch (err) { toast(err.message) }
-    }),
-  )
-  wrap.append(pathBadge, bar, list)
-  modal('模型与密钥（.xgbot/config.toml）', wrap)
-  try {
-    renderList(await request('/providers'))
-  } catch (err) {
-    list.replaceChildren(el('p', 'empty', err.message))
+  for (const tab of tabs) {
+    const b = button(tab.label, () => renderTab(tab.id), 'settingsNavItem', tab.glyph)
+    b.dataset.tab = tab.id
+    nav.append(b)
+  }
+
+  shell.append(nav, content)
+  $('#dialogBody').replaceChildren(shell)
+  if (!dialog.open) dialog.showModal()
+  renderTab(activeTab)
+}
+
+$('#account').onclick = () => {
+  togglePopover($('#accountMenu'), $('#account'))
+}
+$('#settings').onclick = () => {
+  closePopovers()
+  openSettings('general')
+}
+$('#menuMemory').onclick = () => {
+  closePopovers()
+  openSettings('memory')
+}
+
+for (const btn of document.querySelectorAll('.suggestItem')) {
+  btn.onclick = () => {
+    input.value = btn.dataset.prompt || btn.textContent.trim()
+    input.oninput()
+    input.focus()
   }
 }
-$('#providers').onclick = openProviders
+
 $('#outline').onclick = () => {
-  const list = el('div')
+  const list = el('div', 'searchResultsList')
   const prompts = render.questions()
   const search = el('input')
   search.type = 'search'
@@ -525,7 +659,6 @@ $('#outline').onclick = () => {
     for (const { text, index } of matches.slice(offset, offset + 100)) {
       list.append(button(text.slice(0, 120), () => {
         dialog.close()
-        toggleTrace(false)
         pinned = false
         render.jump(index)
         $('#bottom').hidden = false
@@ -540,98 +673,207 @@ $('#outline').onclick = () => {
   modal('会话目录', search, list)
 }
 
-function options(name, items, selected, change) {
-  const list = el('div')
+// Video 2 immersive 2-stage anchored Model & Effort Slider Popover (no keys exposed).
+function renderModelPopover() {
+  const pop = $('#modelPopover')
   const locked = Boolean(current.id) || creating
-  for (const [id, label] of Object.entries(items)) {
-    const b = button(label, () => { change(id); dialog.close(); controls() }, 'option')
-    b.disabled = locked
-    if (id === selected) b.append(icon('check'))
-    list.append(b)
-  }
-  if (locked) list.append(el('p', 'empty', '当前会话的设置已固定，可在新会话中更改。'))
-  modal(name, list)
-}
-$('#model').onclick = () => {
-  const locked = Boolean(current.id) || creating
-  if (locked || !providerState?.providers?.length) {
-    const list = el('div')
-    for (const [id, label] of Object.entries(levels)) {
-      const b = button(label, () => { level = id; dialog.close(); controls() }, 'option')
-      b.disabled = locked
-      if (id === (current.level ?? level)) b.append(icon('check'))
-      list.append(b)
-    }
-    if (locked) list.append(el('p', 'empty', '当前会话的模型与思考强度已固定，可在新会话中更改；若需换 Key，请点击下方按钮。'))
-    list.append(button('管理模型与密钥（.xgbot/config.toml）…', () => openProviders(), 'option providerLink'))
-    return modal((current.model || health.model) + ' · 模型与思考强度', list)
-  }
-  const wrap = el('div', 'modelPicker')
-  wrap.append(el('div', 'pickerLabel', '快速切换模型与密钥配置'))
-  for (const p of providerState.providers) {
-    const b = button('', async () => {
-      try {
-        const snap = await request('/providers/active', { id: p.id }, undefined, 'PUT')
-        syncProviderSnapshot(snap)
-        dialog.close()
-        toast(`已切换至「${p.name}」`)
-      } catch (err) { toast(err.message) }
-    }, 'option')
-    const info = el('span', 'pickerItem')
-    info.append(el('strong', '', p.name), el('small', '', `${p.model} · ${keyBadgeText(p)}`))
-    b.append(info)
-    if (p.active) b.append(icon('check'))
-    wrap.append(b)
-  }
-  wrap.append(button('管理 .xgbot/config.toml 配置…', () => openProviders(), 'option providerLink'))
-  wrap.append(el('div', 'pickerLabel', '思考强度'))
-  for (const [id, label] of Object.entries(levels)) {
-    const b = button(label, () => { level = id; dialog.close(); controls() }, 'option')
-    if (id === (current.level ?? level)) b.append(icon('check'))
-    wrap.append(b)
-  }
-  modal('模型、密钥与思考强度', wrap)
-}
-function openSettings() {
-  const panel = el('div', 'settingsPanel')
-  const approvalGroup = el('div', 'settingsGroup')
-  approvalGroup.append(
-    el('div', 'settingsTitle', '工具审批策略（新会话默认）'),
-    el('p', 'settingsDesc', '控制新会话执行文件写入、命令运行等敏感工具前是否需要手动审批。'),
-  )
-  const renderPolicyOptions = () => {
-    const list = el('div')
-    for (const [id, label] of Object.entries(policies)) {
-      const b = button(label, () => {
-        policy = id
-        try { localStorage.setItem('xgbot.approvalPolicy', id) } catch { /* ignore */ }
-        openSettings()
-        toast(`默认工具审批已设为「${label}」`)
-      }, 'option')
-      if (id === policy) b.append(icon('check'))
-      list.append(b)
-    }
-    return list
-  }
-  approvalGroup.append(renderPolicyOptions())
-  if (current?.id) {
-    approvalGroup.append(el(
-      'div',
-      'settingsCurrent',
-      '当前会话已固定的需审批工具：' + (current.confirm?.join('、') || '沿用服务端默认设置'),
-    ))
-  }
-  panel.append(approvalGroup)
+  const modelName = current.model || health.model || '默认模型'
+  const currentLvl = current.level ?? level ?? 'high'
+  const stopIdx = effortIndexOf(currentLvl)
+  const stop = effortStops[stopIdx]
+  pop.replaceChildren()
 
-  const otherGroup = el('div', 'settingsGroup')
-  otherGroup.append(
-    el('div', 'settingsTitle', '模型与密钥配置'),
-    button('管理 .xgbot/config.toml 模型与密钥…', () => openProviders(), 'option providerLink'),
-  )
-  panel.append(otherGroup)
-  modal('设置', panel)
+  if (modelPopoverView === 'models') {
+    const wrap = el('div', 'mpModelsPane')
+    const head = el('div', 'mpModelsHead')
+    const back = button('', () => {
+      modelPopoverView = 'slider'
+      renderModelPopover()
+    }, 'icon mpBackBtn', 'arrowLeft')
+    back.ariaLabel = back.title = '返回思考强度'
+    head.append(back, el('span', 'mpModelsTitle', '选择模型'))
+    wrap.append(head)
+
+    const list = el('div', 'mpModelsList')
+    const providers = providerState?.providers?.length ? providerState.providers : [{ id: 'default', name: '默认', model: modelName, active: true }]
+    for (const p of providers) {
+      const isSelected = Boolean(p.active) || providers.length === 1
+      const row = button('', async () => {
+        if (locked || p.active || providers.length <= 1) {
+          modelPopoverView = 'slider'
+          renderModelPopover()
+          return
+        }
+        try {
+          const snap = await request('/providers/active', { id: p.id }, undefined, 'PUT')
+          syncProviderSnapshot(snap)
+          toast(`已切换模型为「${p.model}」`)
+          modelPopoverView = 'slider'
+          renderModelPopover()
+        } catch (err) { toast(err.message) }
+      }, 'mpModelRow' + (isSelected ? ' active' : ''))
+      row.disabled = locked && !isSelected
+      const copy = el('span', 'mpModelCopy')
+      copy.append(el('strong', '', p.name || p.model), el('small', '', p.model))
+      const dot = el('span', 'buiRadioDot' + (isSelected ? ' checked' : ''))
+      row.append(copy, dot)
+      list.append(row)
+    }
+    wrap.append(list)
+    if (locked) wrap.append(el('div', 'mpHint show', '当前会话已固定，可在新会话更改'))
+    pop.append(wrap)
+    return
+  }
+
+  // Stage 1: Compact Effort Slider View (exact Video 2 aesthetic + tactile liquid fill)
+  const wrap = el('div', 'mpSliderPane')
+  const headerBtn = button('', () => {
+    modelPopoverView = 'models'
+    renderModelPopover()
+  }, 'mpHeaderBtn')
+  const labelSpan = el('span', 'mpHeaderText', `${modelName} ${stop.label}`)
+  headerBtn.append(labelSpan, icon('chevron'))
+  wrap.append(headerBtn)
+
+  const slider = el('div', 'mpSlider' + (locked ? ' locked' : ''))
+  slider.setAttribute('role', 'slider')
+  slider.tabIndex = locked ? -1 : 0
+  slider.setAttribute('aria-label', '思考强度')
+  slider.setAttribute('aria-valuemin', '0')
+  slider.setAttribute('aria-valuemax', String(effortStops.length - 1))
+  slider.setAttribute('aria-valuenow', String(stopIdx))
+  slider.setAttribute('aria-valuetext', stop.label)
+
+  const fill = el('div', 'mpFill')
+  const stopsRow = el('div', 'mpStops')
+  const stopDots = effortStops.map((s, idx) => {
+    const dot = el('span', 'mpStopDot')
+    dot.dataset.idx = String(idx)
+    stopsRow.append(dot)
+    return dot
+  })
+  const thumb = el('div', 'mpThumb')
+  slider.append(fill, stopsRow, thumb)
+
+  const hint = el('div', 'mpHint')
+  const applyVisualIndex = (idx, animateLabel = false, dragging = false) => {
+    const clamped = Math.max(0, Math.min(effortStops.length - 1, idx))
+    const pct = clamped / (effortStops.length - 1)
+    slider.classList.toggle('dragging', dragging)
+    // Track inner width spans from 18px (half of 36px thumb+pad) to calc(100% - 18px)
+    thumb.style.left = `calc(${pct * 100}% - ${pct * 28}px + 4px)`
+    if (clamped === 0) {
+      fill.style.width = '36px'
+      fill.style.opacity = '0'
+    } else {
+      fill.style.width = `calc(${pct * 100}% + ${(1 - pct) * 36}px)`
+      fill.style.opacity = '1'
+    }
+    stopDots.forEach((d, i) => {
+      d.classList.toggle('covered', clamped > 0 && i <= clamped)
+      d.classList.toggle('current', i === clamped)
+    })
+    const curStop = effortStops[clamped]
+    slider.setAttribute('aria-valuenow', String(clamped))
+    slider.setAttribute('aria-valuetext', curStop.label)
+    const nextLabel = `${modelName} ${curStop.label}`
+    if (labelSpan.textContent !== nextLabel) {
+      labelSpan.textContent = nextLabel
+      if (animateLabel) {
+        labelSpan.classList.remove('swap')
+        void labelSpan.offsetWidth
+        labelSpan.classList.add('swap')
+      }
+    }
+    const hintText = locked ? '当前会话已固定，可在新会话调整' : curStop.hint
+    hint.textContent = hintText
+    hint.classList.toggle('show', Boolean(hintText))
+  }
+
+  let liveIdx = stopIdx
+  applyVisualIndex(liveIdx, false, false)
+
+  if (!locked) {
+    const indexFromClientX = clientX => {
+      const rect = slider.getBoundingClientRect()
+      const pad = 18
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left - pad) / Math.max(1, rect.width - pad * 2)))
+      return Math.round(ratio * (effortStops.length - 1))
+    }
+    const commitIdx = (idx, animate = true) => {
+      if (idx === liveIdx) return
+      liveIdx = idx
+      level = effortStops[idx].id
+      applyVisualIndex(idx, animate, true)
+      controls()
+    }
+    let dragging = false
+    slider.addEventListener('pointerdown', e => {
+      e.preventDefault()
+      dragging = true
+      slider.setPointerCapture(e.pointerId)
+      const next = indexFromClientX(e.clientX)
+      if (next !== liveIdx) commitIdx(next, true)
+      else applyVisualIndex(liveIdx, false, true)
+    })
+    slider.addEventListener('pointermove', e => {
+      if (!dragging) return
+      commitIdx(indexFromClientX(e.clientX), true)
+    })
+    const endDrag = () => {
+      if (!dragging) return
+      dragging = false
+      applyVisualIndex(liveIdx, false, false)
+    }
+    slider.addEventListener('pointerup', endDrag)
+    slider.addEventListener('pointercancel', endDrag)
+    slider.addEventListener('keydown', e => {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
+        e.preventDefault()
+        const next = Math.min(effortStops.length - 1, liveIdx + 1)
+        commitIdx(next, true)
+        applyVisualIndex(next, false, false)
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
+        e.preventDefault()
+        const next = Math.max(0, liveIdx - 1)
+        commitIdx(next, true)
+        applyVisualIndex(next, false, false)
+      }
+    })
+  }
+
+  wrap.append(slider, hint)
+  pop.append(wrap)
 }
-$('#settings').onclick = openSettings
+
+$('#model').onclick = () => {
+  modelPopoverView = 'slider'
+  togglePopover($('#modelPopover'), $('#model'), renderModelPopover)
+}
+
+function renderPermPopover() {
+  const pop = $('#permPopover')
+  const activeMode = current?.id ? normalizePermMode(current.permissionMode || permissionMode) : permissionMode
+  pop.replaceChildren()
+  const head = el('div', 'permPopHead')
+  head.append(el('span', '', '权限策略'), el('small', '', current?.id ? '即时生效' : '新会话默认'))
+  const list = el('div', 'permPopList')
+  for (const mode of permissionModes) {
+    const activeItem = mode.id === activeMode
+    const row = button('', () => setPermissionMode(mode.id, closePopovers), 'permPopRow' + (activeItem ? ' active' : ''))
+    row.dataset.mode = mode.id
+    const copy = el('span', 'permPopCopy')
+    copy.append(el('strong', '', mode.label), el('small', '', mode.desc))
+    const dot = el('span', 'buiRadioDot' + (activeItem ? ' checked' : ''))
+    row.append(copy, dot)
+    list.append(row)
+  }
+  pop.append(head, list)
+}
+
+$('#permMode').onclick = () => {
+  togglePopover($('#permPopover'), $('#permMode'), renderPermPopover)
+}
 
 $('#uiMode').onclick = () => {
   const s = current
@@ -650,6 +892,7 @@ $('#uiMode').onclick = () => {
   }, 'option')
   modal('无法读取交互状态', el('p', '', '重置会保留原文件备份，并清除本页临时调整。会话正文和运行记录不受影响。'), reset)
 }
+
 $('#webMode').onclick = () => {
   const s = current
   if (s.id || creating) {
@@ -657,16 +900,13 @@ $('#webMode').onclick = () => {
     return
   }
   if (health.web_tools_ready === false) {
-    modal(
-      '联网搜索暂未就绪',
-      el('p', '', 'DeepSeek 联网搜索（web_search / web_fetch）需要有效的 DeepSeek API Key。请先在「模型与密钥」中配置并生效后再开启。'),
-      button('打开模型与密钥（.xgbot/config.toml）…', () => openProviders(), 'option providerLink'),
-    )
+    toast('联网搜索暂未就绪，请联系管理员或在设置中检查模型密钥配置')
     return
   }
   webMode = webMode === 'on' ? 'off' : 'on'
   controls()
 }
+
 $('#attach').onclick = () => $('#file').click()
 $('#file').onchange = async e => {
   const file = e.target.files[0]
@@ -686,20 +926,20 @@ $('#file').onchange = async e => {
 
 function bottom() {
   pinned = true
-  if (!trace && !render.atEnd) render.sync(current, true)
+  if (!render.atEnd) render.sync(current, true)
   scroll.scrollTop = scroll.scrollHeight
   $('#bottom').hidden = true
 }
 $('#bottom').onclick = bottom
 $('#messages').onclick = e => {
-  if (e.target.closest('.line[aria-expanded=true], summary')) {
+  if (e.target.closest('.line[aria-expanded=true], .activity-head[aria-expanded=true], summary')) {
     pinned = scroll.scrollHeight <= scroll.clientHeight
     $('#bottom').hidden = pinned
   }
 }
 scroll.onscroll = () => {
-  if (!trace) render.onScroll()
-  pinned = (trace || render.atEnd) && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 48
+  render.onScroll()
+  pinned = render.atEnd && scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 48
   $('#bottom').hidden = pinned
 }
 new ResizeObserver(() => { if (pinned) bottom() }).observe($('#chat'))
@@ -716,7 +956,7 @@ function controls() {
   send.disabled = !!(loading || current.unavailable || creating || stopping || (!stop && (current.sending || !input.value.trim() || isBlocked)))
   $('#resume').disabled = !!current.sending
   input.placeholder = correcting ? '输入新指令，回车继续当前任务'
-    : isBlocked ? (chat.run?.needsReview?.length ? '有工具结果待核实，请先点击上方「核实副作用并继续」'
+    : isBlocked ? (chat.run?.needsReview?.length ? '有工具结果待核实，请先点击上方「核实并继续」'
       : chat.run?.status === 'incomplete' ? '回答已截断，请点击上方「继续生成」或「重新生成这一步」'
       : '当前任务已中断，请点击上方按钮继续或新建会话')
     : stop ? '补充指令，回车调整当前任务' : demo ? '发消息开始真实会话' : '发消息或描述任务'
@@ -730,19 +970,37 @@ function controls() {
   webBtn.classList.toggle('locked', locked)
   webBtn.setAttribute('aria-checked', String(webOn))
   webBtn.title = id
-    ? (webOn ? '当前会话已开启联网搜索（新会话可切换）' : '当前会话未开启联网搜索（新会话可切换）')
-    : (health.web_tools_ready === false ? '未检测到可用的 DeepSeek Key，点击查看配置' : (webOn ? '点击关闭联网搜索' : '点击开启联网搜索'))
-  $('#webMode span').textContent = !id && health.web_tools_ready === false ? '联网未就绪' : '联网搜索'
+    ? (webOn ? '当前会话已开启联网搜索' : '当前会话未开启联网搜索')
+    : (health.web_tools_ready === false ? '联网搜索暂未就绪' : (webOn ? '联网搜索已开启（点击关闭）' : '点击开启联网搜索'))
+  $('#webMode .ctrlLabel').textContent = !id && health.web_tools_ready === false ? '联网未就绪' : '联网搜索'
+  const permBtn = $('#permMode')
+  if (permBtn) {
+    const activePerm = id ? normalizePermMode(current.permissionMode || permissionMode) : permissionMode
+    const meta = permissionModeMeta(activePerm)
+    permBtn.dataset.mode = meta.id
+    permBtn.title = `权限策略：${meta.label}（点击切换）`
+    permBtn.querySelector('.permLabel').textContent = meta.short
+  }
   showUiStatus()
-  $('#model span').textContent = model || health.model || '默认模型'
-  $('#model small').textContent = levels[current.level ?? level] || ''
+  const activeEffort = effortStops[effortIndexOf(current.level ?? level ?? 'high')]
+  const modelOpen = activePopover?.panel === $('#modelPopover')
+  const modelLabel = $('#model .modelBtnLabel')
+  if (modelLabel) {
+    modelLabel.textContent = modelOpen ? '选择模型' : `${model || health.model || '默认模型'} · ${activeEffort.short}`
+  }
   const run = chat.run
   $('#pause').hidden = !stop || run?.status !== 'running'
   $('#pause').disabled = !!(current.pausing || stopping || run?.pauseRequested)
   $('#pause').textContent = run?.pauseRequested ? '收尾中' : '暂停'
-  $('#budget').hidden = !!(busy || loading || creating || blocked(chat))
-  $('#budget').textContent = current.budget ? '预算已设置' : '运行预算'
-  $('#meter span').textContent = run?.usage ? usageLabel(run) : run ? run.turn + ' 轮 ' + run.step + ' 步' : '新会话'
+  $('#composerShell')?.classList.toggle('is-streaming', Boolean(stop && !chat.rows.some(r => r.kind === 'tool' && r.state === 'approval')))
+  const meter = $('#meter')
+  const showMeter = Boolean(run || current.budget)
+  meter.hidden = !showMeter
+  if (showMeter) {
+    $('#budget').hidden = !!(busy || loading || creating || blocked(chat))
+    $('#budget').textContent = current.budget ? '预算已设置' : '运行预算'
+    $('#meter span').textContent = run?.usage ? usageLabel(run) : run ? run.turn + ' 轮 ' + run.step + ' 步' : '已设定预算'
+  }
 }
 input.oninput = () => {
   input.style.height = 'auto'
@@ -757,12 +1015,158 @@ input.onkeydown = e => {
   }
 }
 
+function shortTargetName(row) {
+  const args = row.args || {}
+  const name = String(row.name || '').toLowerCase()
+  if (['bash', 'zsh', 'sh', 'powershell', 'shell'].includes(name) && typeof args.command === 'string') {
+    const cmd = args.command.replace(/\s+/g, ' ').trim()
+    return cmd.length > 48 ? cmd.slice(0, 48) + '…' : cmd
+  }
+  if (typeof args.path === 'string' && args.path) {
+    const parts = args.path.split(/[\\/]/)
+    return parts.at(-1) || args.path
+  }
+  return ''
+}
+
+function buildHitlDetails(row) {
+  const args = row.args || {}
+  const name = String(row.name || '').toLowerCase()
+  const wrap = el('div', 'hitlDetailsBody')
+  if (['bash', 'zsh', 'sh', 'powershell', 'shell'].includes(name) && typeof args.command === 'string') {
+    wrap.append(el('pre', 'hitlCmd', '$ ' + args.command))
+    return wrap
+  }
+  if (name === 'edit') {
+    if (args.path) wrap.append(el('div', 'hitlPath', args.path))
+    const edits = editPreview(args)
+    if (edits.length) {
+      const diff = el('div', 'hitlDiff')
+      for (const line of edits.flat().slice(0, 14)) {
+        diff.append(el('div', line.startsWith('+') ? 'added' : line.startsWith('-') ? 'removed' : '', line))
+      }
+      wrap.append(diff)
+    }
+    return wrap
+  }
+  if (name === 'write') {
+    if (args.path) wrap.append(el('div', 'hitlPath', args.path))
+    if (typeof args.content === 'string' && args.content) {
+      const lines = args.content.split(/\r?\n/)
+      const snippet = lines.slice(0, 8).join('\n') + (lines.length > 8 ? `\n… 共 ${lines.length} 行` : '')
+      wrap.append(el('pre', 'hitlCmd', snippet))
+    }
+    return wrap
+  }
+  wrap.append(el('pre', 'hitlCmd', JSON.stringify(args, null, 2).slice(0, 420)))
+  return wrap
+}
+
+function renderHitlDock() {
+  const dock = $('#hitlDock')
+  if (!dock) return
+  const { chat, busy, demo } = current
+  const pendingApprovals = chat.rows.filter(r => r.kind === 'tool' && r.state === 'approval')
+  if (pendingApprovals.length) {
+    const row = pendingApprovals[0]
+    const key = ['approval', row.id, row.approvalId || '', row.pending ? 1 : 0, row.risk || '', row.scopeKey || '', pendingApprovals.length, demo ? 1 : 0].join('|')
+    if (lastHitlKey === key && !dock.hidden) return
+    lastHitlKey = key
+
+    const renderer = toolRenderer(row.name)
+    const risk = row.risk || 'medium'
+    const card = el('section', 'hitlCard')
+    card.dataset.kind = 'approval'
+    card.dataset.risk = risk
+
+    const target = shortTargetName(row)
+    const head = el('div', 'hitlHead')
+    const titleWrap = el('div', 'hitlTitle')
+    titleWrap.append(
+      icon('shield'),
+      el('strong', '', `${renderer.label || row.name}`),
+      target ? el('span', 'hitlTarget', target) : '',
+    )
+    if (risk === 'high') {
+      titleWrap.append(el('span', 'hitlBadge high', '高风险'))
+    }
+    head.append(titleWrap)
+    if (pendingApprovals.length > 1) {
+      head.append(el('span', 'hitlQueue', `1 / ${pendingApprovals.length}`))
+    }
+
+    const details = el('details', 'hitlDetails')
+    const detailsToggle = el('summary', 'hitlDetailsToggle', '查看详情')
+    details.append(detailsToggle)
+    details.ontoggle = () => {
+      if (details.open && details.childElementCount === 1) {
+        details.append(buildHitlDetails(row))
+      }
+    }
+
+    const actions = el('div', 'hitlActions')
+    const canAllowSession = !demo && Boolean(row.scopeKey) && risk !== 'high'
+    const btns = el('div', 'hitlBtns')
+    const rejectBtn = button('拒绝', () => decide(row, 'reject'), 'hitlBtn reject')
+    rejectBtn.disabled = Boolean(row.pending)
+    btns.append(rejectBtn)
+    if (canAllowSession) {
+      const sessionBtn = button('本会话允许同类', () => decide(row, 'allow_session'), 'hitlBtn allowSession')
+      sessionBtn.disabled = Boolean(row.pending)
+      btns.append(sessionBtn)
+    }
+    const approveBtn = button(row.pending ? '提交中…' : '允许本次', () => decide(row, 'approve'), 'hitlBtn approve btnPrimary')
+    approveBtn.disabled = Boolean(row.pending)
+    btns.append(approveBtn)
+    actions.append(details, btns)
+
+    card.append(head, actions)
+    dock.replaceChildren(card)
+    dock.hidden = false
+    return
+  }
+
+  if (!busy && !demo && canReconcile(chat.run)) {
+    const ids = chat.run.needsReview || []
+    const key = ['reconcile', current.id || '', ids.join(',')].join('|')
+    if (lastHitlKey === key && !dock.hidden) return
+    lastHitlKey = key
+
+    const card = el('section', 'hitlCard')
+    card.dataset.kind = 'reconcile'
+    card.dataset.risk = 'high'
+    const head = el('div', 'hitlHead')
+    const titleWrap = el('div', 'hitlTitle')
+    titleWrap.append(icon('shield'), el('strong', '', '需要核实外部副作用'), el('span', 'hitlBadge high', `${ids.length} 项待核实`))
+    head.append(titleWrap)
+    const actions = el('div', 'hitlActions')
+    actions.append(el('span', 'hitlText', '请先核实中断前工具的执行状态后再继续。'))
+    const btns = el('div', 'hitlBtns')
+    btns.append(button('核实并继续', () => reconcileForm(current), 'hitlBtn approve btnPrimary'))
+    actions.append(btns)
+    card.append(head, actions)
+    dock.replaceChildren(card)
+    dock.hidden = false
+    return
+  }
+
+  if (lastHitlKey !== '') {
+    lastHitlKey = ''
+    dock.hidden = true
+    dock.replaceChildren()
+  }
+}
+
 function paint() {
   const { chat, busy, loading, demo, stopping } = current
   const { rows, run } = chat
   render.sync(current, pinned)
   showRecovery(chat)
-  $('#welcome').hidden = Boolean(busy || loading || rows.length || chat.error || run)
+  renderHitlDock()
+  const isEmpty = !busy && !loading && !rows.length && !chat.error && !run
+  $('main')?.classList.toggle('is-empty', isEmpty)
+  $('#welcome').hidden = !isEmpty
+  $('#welcomeSuggestions').hidden = !isEmpty
   $('#outline').disabled = !chat.hasUser
   $('#replay').hidden = !demo
   $('#replay').lastChild.textContent = busy ? '停止演示' : '重新播放'
@@ -793,6 +1197,7 @@ function paint() {
   $('#regenerate').hidden = demo || !truncated || !canResume(run)
   controls()
 }
+
 function updateStatus() {
   if (!waitingSince) return
   const seconds = Math.floor((Date.now() - waitingSince) / 1000)
@@ -802,37 +1207,22 @@ function updateStatus() {
     : ''
   const label = current.loading ? '正在载入会话' : current.stopping ? '正在停止'
     : current.chat.run?.pauseRequested ? '正在等待已启动的操作完成'
-    : retry ? retryLabel : '正在等待模型响应'
-  $('#status').textContent = label + (seconds ? ' · ' + seconds + ' 秒' : '')
+    : retry ? retryLabel : '正在思考'
+  const statusEl = $('#status')
+  if (!statusEl.querySelector('.bui-wave-dots')) {
+    const dots = el('span', 'bui-wave-dots')
+    dots.setAttribute('aria-hidden', 'true')
+    for (let i = 0; i < 9; i++) dots.append(el('i'))
+    statusEl.replaceChildren(dots, el('span', 'bui-shimmer-text'), el('small', 'statusTime'))
+  }
+  statusEl.querySelector('.bui-shimmer-text').textContent = label
+  statusEl.querySelector('.statusTime').textContent = seconds ? `${seconds}s` : ''
 }
 setInterval(updateStatus, 1000)
 
 function schedule() {
   if (!frame) frame = requestAnimationFrame(() => { frame = 0; paint() })
 }
-
-async function updateTrace() {
-  clearTimeout(traceTimer)
-  traceTimer = null
-  if (!trace) return
-  const version = ++traceRequest
-  const s = current
-  try {
-    const turns = s.demo ? demoTurns(s.chat) : s.id ? await request(path(s) + '/turns') : []
-    if (version === traceRequest && s === current) showTrace(turns, s.chat.outputs)
-  } catch (e) { if (s === current) toast(e.message) }
-}
-function toggleTrace(on) {
-  trace = on
-  $('#chat').hidden = on
-  $('#trace').hidden = !on
-  $('#chatTab').ariaPressed = String(!on)
-  $('#traceTab').ariaPressed = String(on)
-  if (on) updateTrace()
-  else bottom()
-}
-$('#chatTab').onclick = () => toggleTrace(false)
-$('#traceTab').onclick = () => toggleTrace(true)
 
 function select(s) {
   clearTimeout(poll)
@@ -843,18 +1233,19 @@ function select(s) {
     if (input.value) drafts.set(current.id, input.value)
     else drafts.delete(current.id)
   }
+  closePopovers()
   if (dialog.open) dialog.close()
   if (smallScreen.matches) sidebar(false)
   current = s
+  lastHitlKey = ''
   $('h1').textContent = s.title
   document.title = s.title + ' · XGbot'
-  $('#demo').classList.toggle('selected', !!s.demo)
   $('#sample').hidden = !s.demo
   input.value = drafts.get(s.id) || ''
   input.oninput()
   sessionList($('#sessions'))
   paint()
-  toggleTrace(false)
+  bottom()
   history.replaceState(null, '', s.demo ? '#demo' : s.id ? '#session/' + encodeURIComponent(s.id) : location.pathname)
 }
 
@@ -878,6 +1269,7 @@ async function sync(s) {
     }
     s.enableUi = Boolean(data.enableUi)
     s.enableWebTools = Boolean(data.enableWebTools)
+    s.permissionMode = data.permissionMode || ''
     s.busy = !s.chat.ended
     s.level = data.thinkingLevel
     s.model = data.model.id
@@ -886,7 +1278,6 @@ async function sync(s) {
     s.loading = false
     s.stopping = false
     paint()
-    if (trace) updateTrace()
     if (s.busy) poll = setTimeout(() => sync(s), 1500)
   } catch (e) {
     if (s !== current) return
@@ -897,6 +1288,7 @@ async function sync(s) {
     paint()
   }
 }
+
 function openSession(id) {
   if (pending.has(id)) return select(pending.get(id))
   const item = sessions.find(s => s.id === id)
@@ -915,11 +1307,9 @@ function receive(s, type, data) {
   s.chat.event(type, data)
   if (s !== current) return
   if (type === 'approval_required') {
-    if (trace) toggleTrace(false)
     pinned = true
     requestAnimationFrame(bottom)
   }
-  if (trace && !traceTimer && !type.startsWith('message_')) traceTimer = setTimeout(updateTrace, 180)
   schedule()
 }
 
@@ -943,19 +1333,18 @@ async function play() {
   s.busy = false
   paint()
 }
-$('#demo').onclick = $('#watch').onclick = play
+
 $('#replay').onclick = () => {
   if (!current.busy) return play()
   current.decision?.('reject')
   current.busy = false
   current.chat.finish(null)
   paint()
-  if (trace) updateTrace()
 }
 
 async function decide(row, decision) {
   const s = current
-  if (s.demo) return s.decision?.(decision)
+  if (s.demo) return s.decision?.(decision === 'allow_session' ? 'approve' : decision)
   const approval_id = row.approvalId
   if (row.pending || !s.id || !approval_id) return
   row.pending = true
@@ -987,8 +1376,8 @@ async function run(s, message, action, extension, resolutions) {
   }
   s.chat.ended = false
   s.chat.error = ''
-  toggleTrace(false)
   paint()
+  bottom()
   refresh()
   try {
     const body = message
@@ -1017,7 +1406,6 @@ async function run(s, message, action, extension, resolutions) {
     s.stopping = false
     if (current === s) {
       paint()
-      if (trace) updateTrace()
     }
     refresh()
   }
@@ -1036,7 +1424,6 @@ async function enqueue(kind) {
   controls()
   try {
     const submit = () => request(path(s) + '/' + kind, { message, turn }, key)
-    // A lost acknowledgement is safe to retry with the same receipt key.
     const receipt = await submit().catch(err => {
       if (err instanceof TypeError) return submit()
       throw err
@@ -1078,8 +1465,6 @@ function pauseLabel(run) {
   return (reason === 'deadline' ? '已到截止时间' : (limit?.[1] || '运行预算') + '已达上限') + '。' + usageLabel(run)
 }
 
-// A draft belongs to the next prompt only. Extensions use higher totals,
-// so resending the same cursor can never add the allowance twice.
 function budgetForm(s, extend = false) {
   const cursor = s.chat.run
   const form = el('form', 'limits')
@@ -1150,6 +1535,7 @@ $('#resume').onclick = async () => {
   if (cursor.endReason === 'budget_exhausted') return budgetForm(current, true)
   run(current, null, cursor.status === 'incomplete' ? 'continue' : undefined)
 }
+
 function reconcileForm(s) {
   const cursor = s.chat.run
   const ids = cursor?.needsReview || []
@@ -1209,6 +1595,7 @@ $('#regenerate').onclick = () => {
     run(current, null, 'regenerate')
   }
 }
+
 $('#composer').onsubmit = async e => {
   e.preventDefault()
   if (send.disabled) return
@@ -1223,10 +1610,9 @@ $('#composer').onsubmit = async e => {
     controls()
     try {
       const name = [...message.split('\n')[0]].slice(0, 32).join('')
-      const confirm = confirmation()
       const enableUi = true
       const enableWebTools = webMode === 'on' && health.web_tools_ready !== false
-      const data = await request('/sessions', { name, thinkingLevel: level, confirm_tools: confirm, enableUi, enableWebTools })
+      const data = await request('/sessions', { name, thinkingLevel: level, permissionMode, enableUi, enableWebTools })
       if (current !== s) return refresh()
       s = {
         ...newChat(data.enableUi ? data.id : null),
@@ -1235,7 +1621,8 @@ $('#composer').onsubmit = async e => {
         title: name,
         model: data.model,
         level: data.thinkingLevel,
-        confirm,
+        permissionMode: data.permissionMode || permissionMode,
+        confirm: data.confirm_tools || [],
         enableUi: Boolean(data.enableUi),
         enableWebTools: Boolean(data.enableWebTools),
       }
@@ -1251,19 +1638,36 @@ $('#composer').onsubmit = async e => {
 async function init() {
   select(newChat())
   try {
-    const server = await Promise.all([request('/health'), request('/tools'), request('/providers').catch(() => null)])
-    health = server[0]
-    tools = server[1]
-    if (server[2]) providerState = server[2]
+    const [h, prov] = await Promise.all([request('/health'), request('/providers').catch(() => null)])
+    health = h
+    if (prov) providerState = prov
+    if (health.admin_mode) {
+      tools = await request('/tools').catch(() => [])
+    } else {
+      tools = []
+    }
     level = health.thinking_level
     webMode = health.web_tools_ready === false ? 'off' : 'on'
-    $('#count').textContent = tools.length
-    $('#server').textContent = '已连接 · xgbot'
-    $('.connection').classList.add('online')
+    document.body.classList.add('online')
+    $('#offlineBanner').hidden = true
     controls()
     await refresh()
-  } catch { $('#server').textContent = '服务连接失败' }
+  } catch {
+    document.body.classList.remove('online')
+    $('#offlineBanner').hidden = false
+  }
 }
+
+function navigateHash() {
+  const h = location.hash
+  if (h === '#demo') {
+    if (!current?.demo) play()
+  } else if (h.startsWith('#session/')) {
+    const id = decodeURIComponent(h.slice(9))
+    if (id && current?.id !== id) openSession(id)
+  }
+}
+window.addEventListener('hashchange', navigateHash)
 const route = location.hash
 await init()
 if (route === '#demo') play()

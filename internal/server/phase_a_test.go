@@ -221,36 +221,14 @@ api_key = "sk-reloaded-11223344"
 	}
 }
 
-func TestUIPromptExamplesValidJSON(t *testing.T) {
-	var blocks []string
-	rest := IntelligentUIGuidance
-	for {
-		idx := strings.Index(rest, "```xg-ui\n")
-		if idx < 0 {
-			break
-		}
-		after := rest[idx+len("```xg-ui\n"):]
-		end := strings.Index(after, "\n```")
-		if end < 0 {
-			t.Fatal("missing closing fence")
-		}
-		body := strings.TrimSpace(after[:end])
-		if !strings.Contains(body, "...") {
-			blocks = append(blocks, body)
-		}
-		rest = after[end+4:]
+func TestUIPromptExamplesValidCards(t *testing.T) {
+	openCount := strings.Count(IntelligentUIGuidance, "<card title=")
+	closeCount := strings.Count(IntelligentUIGuidance, "</card>")
+	if openCount < 2 || closeCount < 2 {
+		t.Fatalf("expected at least 2 concrete <card> examples, got open=%d close=%d", openCount, closeCount)
 	}
-	if len(blocks) < 2 {
-		t.Fatalf("expected at least 2 concrete xg-ui examples, got %d", len(blocks))
-	}
-	for i, blk := range blocks {
-		var val map[string]any
-		if err := json.Unmarshal([]byte(blk), &val); err != nil {
-			t.Fatalf("example %d invalid JSON: %v\n%s", i, err, blk)
-		}
-		if val["version"] != float64(1) {
-			t.Fatalf("example %d version != 1", i)
-		}
+	if !strings.Contains(IntelligentUIGuidance, "<calc ") || !strings.Contains(IntelligentUIGuidance, "<when ") {
+		t.Fatal("expected <calc> and <when> reactive examples in IntelligentUIGuidance")
 	}
 	p1 := AppendIntelligentUIGuidance("Base prompt")
 	p2 := AppendIntelligentUIGuidance(p1)

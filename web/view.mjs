@@ -75,7 +75,7 @@ function copy(text) {
 
 // Safe text-only Markdown renderer. No raw HTML, image requests, or javascript: links.
 function inline(parent, text) {
-  const tokens = /`([^`\n]+)`|\*\*([^*\n]+?)\*\*|(?<!\w)__([^_\n]+?)__(?!\w)|~~([^~\n]+?)~~|\*([^\s*](?:[^*\n]*?[^\s*])?)\*|\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/gi
+  const tokens = /`([^`\n]+)`|\*\*([^*\n]+?)\*\*|(?<!\w)__([^_\n]+?)__(?!\w)|~~([^~\n]+?)~~|\*([^\s*](?:[^*\n]*?[^\s*])?)\*|\[([^\]\n]+)\]\(((?:https?:\/\/|\/files\/download\?)[^)\s]+)\)/gi
   let last = 0
   for (const m of text.matchAll(tokens)) {
     if (m.index > last) parent.append(text.slice(last, m.index))
@@ -85,15 +85,39 @@ function inline(parent, text) {
     else if (m[4] != null) node = el('del', '', m[4])
     else if (m[5] != null) node = el('em', '', m[5])
     else {
-      node = el('a', '', m[6])
-      node.href = m[7]
-      node.target = '_blank'
-      node.rel = 'noopener noreferrer'
+      const href = m[7]
+      const isDl = href.startsWith('/files/download?')
+      node = el('a', isDl ? 'xg-dl-link' : '', m[6])
+      node.href = href
+      if (isDl) {
+        node.setAttribute('download', '')
+        node.prepend(icon('down'))
+      } else {
+        node.target = '_blank'
+        node.rel = 'noopener noreferrer'
+      }
     }
     parent.append(node)
     last = m.index + m[0].length
   }
   if (last < text.length) parent.append(text.slice(last))
+}
+
+function downloadMatrixCSV(headers, bodyRows) {
+  const esc = s => {
+    const str = String(s ?? '')
+    return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str
+  }
+  const csv = '\uFEFF' + [headers.map(esc).join(','), ...bodyRows.map(r => r.map(esc).join(','))].join('\r\n')
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = '数据表导出.csv'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 function splitTableCells(line) {
@@ -156,8 +180,10 @@ export function markdown(text) {
       const aligns = parseTableAlign(lines[i + 1])
       if (aligns) {
         flushFlow()
-        const headers = splitTableCells(raw)
+        const headers = splitTableCells(raw).slice(0, aligns.length)
+        const rawRows = []
         const wrap = el('div', 'md-table-wrap')
+        const scrollWrap = el('div', 'md-table-scroll')
         const table = el('table', 'md-table')
         const thead = el('thead')
         const hr = el('tr')
@@ -173,17 +199,30 @@ export function markdown(text) {
           const rowLine = lines[i].trim()
           if (!rowLine || !rowLine.includes('|')) { i--; break }
           const cells = splitTableCells(rowLine)
+          const rowVals = []
           const tr = el('tr')
           for (let c = 0; c < aligns.length; c++) {
             const td = el('td')
             if (aligns[c] !== 'left') td.style.textAlign = aligns[c]
-            inline(td, cells[c] ?? '')
+            const val = cells[c] ?? ''
+            rowVals.push(val)
+            inline(td, val)
             tr.append(td)
           }
+          rawRows.push(rowVals)
           tbody.append(tr)
         }
         table.append(thead, tbody)
-        wrap.append(table)
+        scrollWrap.append(table)
+        if (rawRows.length > 0 && typeof URL !== 'undefined' && typeof Blob !== 'undefined') {
+          const bar = el('div', 'md-table-bar')
+          bar.append(
+            el('span', 'xg-dt-count', `共 ${rawRows.length} 条`),
+            button('导出 CSV', () => downloadMatrixCSV(headers, rawRows), 'xg-dt-btn'),
+          )
+          wrap.append(bar)
+        }
+        wrap.append(scrollWrap)
         out.append(wrap)
         continue
       }
@@ -271,10 +310,17 @@ function groupLabel(members, renderer, state) {
   return members.length + ' 次' + renderer.group
 }
 
+const STEP_FOLD_DWELL_MS = 2000
+const STEP_HANDOFF_MS = 450
+const GROUP_MAX_OPEN_STEPS = 7
+const GROUP_DONE_DWELL_MS = 1800
+
 // Shared shell for a single call, thinking block or group. Body creation is
-// deferred until expanded. The parent never makes decisions for its children.
+// deferred until expanded. Supports progressive live preview -> auto-fold while
+// always yielding to explicit user clicks.
 function disclosure(node, decide, child = false) {
   const head = el('button', 'line')
+  head.type = 'button'
   const glyph = el('span', 'glyph')
   const label = el('span', 'label')
   const summary = el('span', 'summary')
@@ -285,22 +331,34 @@ function disclosure(node, decide, child = false) {
   detail.append(content)
   head.append(glyph, label, summary, status, icon('chevron'))
   node.append(head, detail)
-  let manual, members, last, description, dirty, children = []
+  let manual, autoOpen = false, wasActive = false, foldTimer = null
+  let members, last, description, dirty, children = []
+
+  function clearFoldTimer() {
+    if (foldTimer) {
+      clearTimeout(foldTimer)
+      foldTimer = null
+    }
+  }
+
+  function scheduleFold(delay) {
+    clearFoldTimer()
+    foldTimer = setTimeout(() => {
+      foldTimer = null
+      autoOpen = false
+      expand()
+    }, delay)
+  }
+
   function expand() {
+    if (!members?.length) return
     const row = members[0]
-    const state = node.dataset.state
     const group = members.length > 1
-    const force = state === 'approval'
-    const running = group ? members.some(r => r.state === 'running') : state === 'running'
-    const open = force || (manual ?? ((!child && running) || ['failed', 'review'].includes(state)))
+    const open = manual ?? autoOpen
     head.setAttribute('aria-expanded', Boolean(open))
     detail.inert = !open
     node.classList.toggle('open', Boolean(open))
-    if (!open) {
-      // A collapsed group must not retain a now resolved approval control.
-      box.querySelectorAll('.actions').forEach(actions => actions.remove())
-      return
-    }
+    if (!open) return
     if (!box.parentNode) content.append(box)
     if (group) {
       if (!children.length) box.replaceChildren()
@@ -319,36 +377,52 @@ function disclosure(node, decide, child = false) {
     dirty = false
     if (row.kind === 'thinking') {
       box.textContent = row.text
+      if (row.live) box.scrollTop = box.scrollHeight
       return
     }
     const rawOpen = box.querySelector('.raw')?.open
     box.replaceChildren(toolBody(row, toolRenderer(row.name), description))
     if (rawOpen && box.querySelector('.raw')) box.querySelector('.raw').open = true
-    if (force) {
-      const actions = el('div', 'actions')
-      for (const [action, name] of [['reject', '拒绝'], ['approve', '允许本次']]) {
-        const b = button(name, () => decide(row, action), action)
-        b.disabled = Boolean(row.pending)
-        actions.append(b)
-      }
-      box.append(actions)
-    }
     const output = box.querySelector('.terminal-view .output')
     if (output) output.scrollTop = output.scrollHeight
   }
+
   head.onclick = () => {
+    clearFoldTimer()
     manual = !node.classList.contains('open')
     expand()
   }
-  return rows => {
+
+  const update = (rows, opts = null) => {
     members = rows
     const row = rows[0]
     const thinking = row.kind === 'thinking'
     const group = rows.length > 1
     const state = group ? groupState(rows) : thinking ? (row.live ? 'running' : 'done') : row.state
+    const isStepActive = thinking ? Boolean(row.live) : (state === 'running' || state === 'preparing')
+    const liveTurn = Boolean(opts?.liveTurn)
+    const isLatest = Boolean(opts?.isLatest)
+
+    if (manual === undefined && liveTurn && !group) {
+      if (isStepActive) {
+        wasActive = true
+        autoOpen = true
+        clearFoldTimer()
+      } else if (wasActive && autoOpen) {
+        if (!isLatest) {
+          scheduleFold(STEP_HANDOFF_MS)
+        } else if (!foldTimer) {
+          scheduleFold(STEP_FOLD_DWELL_MS)
+        }
+      }
+    }
+
     const key = [state, row.text]
     for (const r of rows) key.push(r.state, r.name, r.output, r.pending, r.duration, r.args, r.details, r.structured)
-    if (last?.length === key.length && last.every((v, i) => v === key[i])) return
+    if (last?.length === key.length && last.every((v, i) => v === key[i])) {
+      expand()
+      return
+    }
     last = key
     dirty = true
     node.dataset.state = state
@@ -382,6 +456,43 @@ function disclosure(node, decide, child = false) {
     }
     expand()
   }
+  update.destroy = () => {
+    clearFoldTimer()
+    for (const c of children) c.destroy?.()
+  }
+  return update
+}
+
+function formatCompactTokens(n) {
+  const num = Number(n || 0)
+  if (num >= 1_000_000) return (num / 1_000_000).toFixed(2).replace(/\.?0+$/, '') + 'M'
+  if (num >= 1_000) return (num / 1_000).toFixed(1).replace(/\.0$/, '') + 'k'
+  return String(Math.round(num))
+}
+
+export function formatTokenUsage(usage) {
+  if (!usage) return null
+  const input = Number(usage.input || 0)
+  const output = Number(usage.output || 0)
+  const cacheRead = Number(usage.cacheRead || 0)
+  const cacheWrite = Number(usage.cacheWrite || 0)
+  const total = Number(usage.totalTokens || 0) || (input + output + cacheRead + cacheWrite)
+  if (total <= 0) return null
+  const parts = [`输入 ${formatCompactTokens(input)}`]
+  if (cacheRead > 0) parts.push(`缓存 ${formatCompactTokens(cacheRead)}`)
+  parts.push(`输出 ${formatCompactTokens(output)}`)
+  const text = `${formatCompactTokens(total)} tokens（${parts.join(' · ')}）`
+  const promptTotal = input + cacheRead + cacheWrite
+  const hitRate = promptTotal > 0 && cacheRead > 0 ? ` (${Math.round((cacheRead / promptTotal) * 100)}%)` : ''
+  const tipParts = [
+    `输入 ${input.toLocaleString('en-US')}`,
+    ...(cacheRead > 0 ? [`缓存命中 ${cacheRead.toLocaleString('en-US')}${hitRate}`] : []),
+    ...(cacheWrite > 0 ? [`缓存写入 ${cacheWrite.toLocaleString('en-US')}`] : []),
+    `输出 ${output.toLocaleString('en-US')}`,
+    `总计 ${total.toLocaleString('en-US')} tokens`,
+    ...(usage.calls > 1 ? [`${usage.calls} 次模型调用`] : []),
+  ]
+  return { text, title: tipParts.join(' · ') }
 }
 
 function messageView(node, row, uiHost) {
@@ -397,22 +508,330 @@ function messageView(node, row, uiHost) {
         onDraft: uiHost.onDraft,
       })
     : null
+  let siuView = null
+  let siuInitValues = null
+  let siuScopeKey = ''
   let last
-  const update = () => {
-    const scopeKey = row.scope ? `${row.scope.turn}:${row.scope.step}:${row.scope.attempt}` : ''
-    if (last?.text === row.text && last?.live === row.live && last?.scopeKey === scopeKey) return
-    last = { text: row.text, live: row.live, scopeKey }
-    if (user) body.textContent = row.text
-    else if (rich) rich.update(row.text, row.scope, !!row.live)
-    else body.replaceChildren(markdown(row.text))
-    node.classList.toggle('streaming', !!row.live)
-    meta.replaceChildren()
-    if (!row.live) {
-      const time = row.time ? new Date(row.time).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
-      meta.append(copy(row.text), time)
+  const buildSiuProps = (text, live, scopePrefix) => {
+    if (!siuInitValues || siuScopeKey !== scopePrefix) {
+      siuScopeKey = scopePrefix
+      const parsed = uiHost.siu.parseReply(text, { streaming: live })
+      const count = parsed.segments.filter(s => s.type === 'card').length
+      const arr = []
+      for (let i = 0; i < Math.max(count, 8); i++) {
+        const saved = uiHost.store?.get?.(`${scopePrefix}:card-${i}`)
+        arr.push(saved && Object.keys(saved).length ? { ...saved } : undefined)
+      }
+      siuInitValues = arr
+    }
+    return {
+      text,
+      streaming: live,
+      initialValues: siuInitValues,
+      renderMarkdown: markdown,
+      onValuesChange: (delta, { cardIndex }) => {
+        if (!delta || typeof delta !== 'object' || !uiHost.store) return
+        const key = `${scopePrefix}:card-${cardIndex}`
+        for (const [k, v] of Object.entries(delta)) {
+          uiHost.store.set(key, k, v)
+        }
+      },
+      onAction: (req, { card }) => {
+        const answer = uiHost.siu.cardAnswerText(card, {
+          status: 'done',
+          values: req.form_value || {},
+          result: {
+            action: req.action,
+            actionId: req.action_id,
+            buttonText: req.button_text,
+            values: req.form_value || {},
+          },
+        }, { locale: 'zh' })
+        const fallback = [req.button_text || req.action?.action || '', req.form_value && Object.keys(req.form_value).length ? JSON.stringify(req.form_value) : ''].filter(Boolean).join(' ')
+        const draft = (answer || fallback).trim()
+        if (draft) uiHost.onDraft?.(draft)
+      },
     }
   }
-  update.destroy = () => rich?.destroy()
+  const update = rows => {
+    const cur = rows?.[0] || row
+    const scopeKey = cur.scope ? `${cur.scope.turn}:${cur.scope.step}:${cur.scope.attempt}` : '0:0:1'
+    const usageSig = cur.usage ? `${cur.usage.totalTokens}:${cur.usage.output}:${cur.usage.cacheRead}:${cur.usage.calls || 1}` : ''
+    if (last?.text === cur.text && last?.live === cur.live && last?.scopeKey === scopeKey && last?.usageSig === usageSig) return
+    last = { text: cur.text, live: cur.live, scopeKey, usageSig }
+    if (user) {
+      body.textContent = cur.text
+    } else if (uiHost?.siu && (siuView || uiHost.siu.mayHaveInlineCards(cur.text))) {
+      const props = buildSiuProps(cur.text, !!cur.live, scopeKey)
+      if (!siuView) {
+        rich?.destroy()
+        body.replaceChildren()
+        siuView = uiHost.siu.mountInlineMessage(body, props)
+      } else {
+        siuView.update(props)
+      }
+    } else if (rich) {
+      rich.update(cur.text, cur.scope, !!cur.live)
+    } else {
+      body.replaceChildren(markdown(cur.text))
+    }
+    node.classList.toggle('streaming', !!cur.live)
+    meta.replaceChildren()
+    if (!cur.live) {
+      const time = cur.time ? new Date(cur.time).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
+      meta.append(copy(cur.text))
+      if (time) meta.append(el('span', 'metaTime', time))
+      if (!user) {
+        const tokenInfo = formatTokenUsage(cur.usage)
+        if (tokenInfo) {
+          const tok = el('span', 'tokenUsage', tokenInfo.text)
+          tok.title = tokenInfo.title
+          meta.append(el('span', 'metaDot', '·'), tok)
+        }
+      }
+    }
+  }
+  update.destroy = () => {
+    siuView?.unmount()
+    siuView = null
+    rich?.destroy()
+  }
+  return update
+}
+
+function formatDuration(ms) {
+  if (!ms || ms <= 0) return ''
+  return ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' s'
+}
+
+function toolTarget(row) {
+  const args = row?.args || {}
+  const queryTarget = Array.isArray(args.queries) ? args.queries.join('；') : args.query
+  const raw = args.pattern || args.path || args.command || queryTarget || args.url || row?.name || ''
+  return String(raw).replace(/\s+/g, ' ').trim()
+}
+
+function summarizeTools(tools) {
+  const counts = { read: 0, web: 0, search: 0, shell: 0, edit: 0, other: 0 }
+  for (const t of tools) {
+    const n = String(t.name || '').toLowerCase()
+    if (n === 'read') counts.read++
+    else if (n === 'web_search' || n === 'web_fetch') counts.web++
+    else if (n === 'grep' || n === 'find' || n === 'ls') counts.search++
+    else if (n === 'bash' || n === 'zsh' || n === 'sh' || n === 'powershell' || n === 'shell') counts.shell++
+    else if (n === 'edit' || n === 'write') counts.edit++
+    else counts.other++
+  }
+  const parts = []
+  if (counts.read) parts.push(`读取 ${counts.read} 个文件`)
+  if (counts.search) parts.push(`检索 ${counts.search} 次`)
+  if (counts.web) parts.push(`联网 ${counts.web} 次`)
+  if (counts.shell) parts.push(`命令 ${counts.shell} 次`)
+  if (counts.edit) parts.push(`修改 ${counts.edit} 次`)
+  if (counts.other) parts.push(`其他 ${counts.other} 次`)
+  return parts.slice(0, 3).join('、')
+}
+
+function buildWaveDots() {
+  const grid = el('span', 'bui-wave-dots')
+  grid.setAttribute('aria-hidden', 'true')
+  for (let i = 0; i < 9; i++) grid.append(el('i'))
+  return grid
+}
+
+// Progressive tree-structured turn activity group:
+// - Restored history turns start collapsed (when auto-collapse setting is on).
+// - Live turns open progressively as a tree, previewing each active thinking/tool
+//   step and folding it smoothly ~2s after completion.
+// - Once a turn exceeds GROUP_MAX_OPEN_STEPS (7 steps) or finishes answering, the
+//   outer tree smoothly folds into its compact 1-line summary bar.
+function activityGroupView(node, decide, uiContext = null) {
+  const head = el('button', 'activity-head')
+  head.type = 'button'
+  const indicator = el('span', 'activity-indicator')
+  const dot = el('span', 'activity-dot')
+  const wave = buildWaveDots()
+  indicator.append(dot, wave)
+  const title = el('span', 'activity-title')
+  const meta = el('span', 'activity-meta')
+  head.append(indicator, title, meta, icon('chevron'))
+  const detail = el('div', 'activity-detail')
+  const wrap = el('div')
+  const body = el('div', 'activity-body activity-tree')
+  wrap.append(body)
+  detail.append(wrap)
+  node.append(head, detail)
+
+  let manual, autoOpen = false, sawLive = false, initialized = false
+  let autoCollapsedByCount = false, groupFoldTimer = null
+  let currentSubItems = []
+  const childViews = new Map()
+
+  const childKeyOf = rows => {
+    const r = rows[0]
+    if (r.kind === 'tool' && r.id) return 'tool:' + r.id
+    return r
+  }
+
+  function clearGroupFoldTimer() {
+    if (groupFoldTimer) {
+      clearTimeout(groupFoldTimer)
+      groupFoldTimer = null
+    }
+  }
+
+  function renderChildren() {
+    const visibleItems = currentSubItems.filter(rows => !(rows[0].kind === 'thinking' && !rows[0].text && !rows[0].live))
+    const visibleKeys = new Set(visibleItems.map(childKeyOf))
+    for (const [key, view] of childViews) {
+      if (!visibleKeys.has(key)) {
+        view.update.destroy?.()
+        view.node.remove()
+        childViews.delete(key)
+      }
+    }
+    let next = body.firstChild
+    visibleItems.forEach((rows, idx) => {
+      const key = childKeyOf(rows)
+      const row = rows[0]
+      if (!childViews.has(key)) {
+        const part = el('article', `${row.kind} activity-node`)
+        const update = disclosure(part, decide, true)
+        childViews.set(key, { node: part, update })
+      }
+      const { node: part, update } = childViews.get(key)
+      if (part !== next) body.insertBefore(part, next)
+      else next = next.nextSibling
+      part.hidden = false
+      update(rows, { liveTurn: sawLive, isLatest: idx === visibleItems.length - 1 })
+    })
+  }
+
+  function applyOpen() {
+    const defaultCollapsed = uiContext?.isActivityCollapsed ? uiContext.isActivityCollapsed() : true
+    const open = manual ?? (defaultCollapsed ? autoOpen : true)
+    head.setAttribute('aria-expanded', Boolean(open))
+    detail.inert = !open
+    node.classList.toggle('open', Boolean(open))
+    if (open) renderChildren()
+  }
+
+  head.onclick = () => {
+    clearGroupFoldTimer()
+    manual = !node.classList.contains('open')
+    applyOpen()
+  }
+
+  const update = (subItems, hasFollowingAnswer = false) => {
+    currentSubItems = subItems
+    const allRows = subItems.flat().filter(r => !(r.kind === 'thinking' && !r.text && !r.live))
+    if (!allRows.length) {
+      node.hidden = true
+      return
+    }
+    node.hidden = false
+    const thinkings = allRows.filter(r => r.kind === 'thinking')
+    const tools = allRows.filter(r => r.kind === 'tool')
+    const pendingApproval = tools.find(r => r.state === 'approval')
+    const activeTool = [...tools].reverse().find(r => active(r.state))
+    const liveThinking = [...thinkings].reverse().find(r => r.live)
+    const failCount = tools.filter(r => r.state === 'failed').length
+    const reviewCount = tools.filter(r => r.state === 'review').length
+    const pausedCount = tools.filter(r => r.state === 'paused').length
+    const interruptedCount = tools.filter(r => r.state === 'interrupted').length
+
+    let state = 'done'
+    if (pendingApproval) state = 'approval'
+    else if (activeTool || liveThinking) state = 'running'
+    else if (reviewCount) state = 'review'
+    else if (failCount) state = 'failed'
+    else if (pausedCount) state = 'paused'
+    else if (interruptedCount) state = 'interrupted'
+    node.dataset.state = state
+    title.classList.toggle('bui-shimmer-text', state === 'running')
+
+    const visibleStepCount = subItems.filter(rows => !(rows[0].kind === 'thinking' && !rows[0].text && !rows[0].live)).length
+    if (!initialized) {
+      initialized = true
+      if (state === 'running') sawLive = true
+    } else if (state === 'running') {
+      sawLive = true
+    }
+
+    const defaultCollapsed = uiContext?.isActivityCollapsed ? uiContext.isActivityCollapsed() : true
+    if (manual === undefined) {
+      if (!defaultCollapsed) {
+        clearGroupFoldTimer()
+        autoOpen = true
+      } else if (!sawLive) {
+        autoOpen = false
+      } else if (visibleStepCount > GROUP_MAX_OPEN_STEPS) {
+        autoCollapsedByCount = true
+        clearGroupFoldTimer()
+        autoOpen = false
+      } else if (state === 'running') {
+        clearGroupFoldTimer()
+        autoOpen = !autoCollapsedByCount
+      } else if (state === 'approval') {
+        clearGroupFoldTimer()
+        autoOpen = !autoCollapsedByCount && visibleStepCount <= GROUP_MAX_OPEN_STEPS
+      } else if (autoOpen && !groupFoldTimer) {
+        groupFoldTimer = setTimeout(() => {
+          groupFoldTimer = null
+          autoOpen = false
+          applyOpen()
+        }, hasFollowingAnswer ? 600 : GROUP_DONE_DWELL_MS)
+      }
+    }
+
+    let titleText = ''
+    let metaText = ''
+    if (state === 'approval') {
+      const renderer = toolRenderer(pendingApproval.name)
+      titleText = `等待确认 · ${renderer.label || pendingApproval.name}`
+      const rawTarget = toolTarget(pendingApproval)
+      metaText = rawTarget.includes('\\') || rawTarget.includes('/') ? rawTarget.split(/[\\/]/).pop() || rawTarget : rawTarget
+    } else if (state === 'running') {
+      if (activeTool) {
+        const renderer = toolRenderer(activeTool.name)
+        const doneCount = tools.filter(r => !active(r.state) && r.state !== 'paused').length
+        titleText = `正在${renderer.label || activeTool.name}…`
+        const tgt = toolTarget(activeTool)
+        const shortTgt = tgt.includes('\\') || tgt.includes('/') ? tgt.split(/[\\/]/).pop() || tgt : tgt
+        metaText = [tools.length > 1 ? `${doneCount}/${tools.length} 步` : '', shortTgt].filter(Boolean).join(' · ')
+      } else {
+        titleText = '正在思考…'
+        const preview = String(liveThinking?.text || '').replace(/\s+/g, ' ').trim().slice(0, 64)
+        metaText = tools.length ? `已调用 ${tools.length} 次工具` : preview
+      }
+    } else {
+      const totalMs = tools.reduce((acc, r) => acc + (typeof r.duration === 'number' ? r.duration : 0), 0)
+      const dur = formatDuration(totalMs)
+      if (!tools.length) {
+        titleText = '思考过程'
+        const lastThought = thinkings.at(-1)?.text || ''
+        metaText = String(lastThought).replace(/\s+/g, ' ').trim().slice(0, 72)
+      } else {
+        const prefix = thinkings.length ? '思考与 ' : ''
+        const base = `${prefix}${tools.length} 次工具调用`
+        if (state === 'failed') titleText = `${base}（${failCount} 项未完成）`
+        else if (state === 'review') titleText = `${base}（${reviewCount} 项待核实）`
+        else if (state === 'paused') titleText = `已暂停 · ${base}`
+        else if (state === 'interrupted') titleText = `已中断 · ${base}`
+        else titleText = `已完成${base}`
+        metaText = [summarizeTools(tools), dur].filter(Boolean).join(' · ')
+      }
+    }
+
+    title.textContent = titleText
+    meta.textContent = metaText
+    head.title = [titleText, metaText].filter(Boolean).join(' · ')
+    applyOpen()
+  }
+  update.destroy = () => {
+    clearGroupFoldTimer()
+    for (const view of childViews.values()) view.update.destroy?.()
+  }
   return update
 }
 
@@ -424,31 +843,55 @@ export function transcript(root, scroll, decide, uiContext = null) {
   let session, timeline = new Timeline()
   function draw() {
     const items = timeline.items.slice(timeline.start, timeline.end)
-    const visible = new Set(items.map(item => item[0]))
-    for (const [row, view] of views) {
-      if (!visible.has(row)) {
+    // Coalesce contiguous thinking/tool items into collapsed turn activity groups.
+    const entries = []
+    for (const rows of items) {
+      const isActivity = rows[0].kind === 'tool' || rows[0].kind === 'thinking'
+      if (isActivity) {
+        const prev = entries.at(-1)
+        if (prev?.kind === 'activity') prev.subItems.push(rows)
+        else entries.push({ kind: 'activity', key: rows[0], subItems: [rows] })
+      } else {
+        entries.push({ kind: 'message', key: rows[0], rows })
+      }
+    }
+    const visible = new Set(entries.map(e => e.key))
+    for (const [key, view] of views) {
+      if (!visible.has(key)) {
         view.destroy?.()
         view.node.remove()
-        views.delete(row)
+        views.delete(key)
       }
     }
     let next = root.firstChild
     const host = uiContext && session?.uiStore && (session.enableUi || session.demo)
-      ? { store: session.uiStore, registry: uiContext.registry, onDraft: uiContext.onDraft }
+      ? { siu: uiContext.siu, store: session.uiStore, registry: uiContext.registry, onDraft: uiContext.onDraft }
       : null
-    for (const rows of items) {
-      const row = rows[0]
-      if (!views.has(row)) {
-        const node = el('article', row.kind)
-        const update = ['tool', 'thinking'].includes(row.kind)
-          ? disclosure(node, decide) : messageView(node, row, host)
-        views.set(row, { node, update, destroy: update.destroy })
+    for (const [idx, entry] of entries.entries()) {
+      if (!views.has(entry.key)) {
+        if (entry.kind === 'activity') {
+          const node = el('section', 'activity-group')
+          const update = activityGroupView(node, decide, uiContext)
+          views.set(entry.key, { node, update, destroy: update.destroy })
+        } else {
+          const row = entry.key
+          const node = el('article', row.kind)
+          const update = messageView(node, row, host)
+          views.set(entry.key, { node, update, destroy: update.destroy })
+        }
       }
-      const { node, update } = views.get(row)
+      const { node, update } = views.get(entry.key)
       if (node !== next) root.insertBefore(node, next)
       else next = next.nextSibling
-      node.hidden = (row.kind === 'text' && !row.text) || (row.kind === 'thinking' && !row.text && !row.live)
-      update(rows)
+      if (entry.kind === 'activity') {
+        const nextEntry = entries[idx + 1]
+        const hasFollowingAnswer = Boolean(nextEntry?.kind === 'message' && nextEntry.key.kind === 'text' && nextEntry.key.text)
+        update(entry.subItems, hasFollowingAnswer)
+      } else {
+        const row = entry.key
+        node.hidden = row.kind === 'text' && !row.text
+        update(entry.rows)
+      }
     }
     older.hidden = timeline.start === 0
     newer.hidden = timeline.end === timeline.items.length

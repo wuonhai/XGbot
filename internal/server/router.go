@@ -71,6 +71,9 @@ func NewHandler(state *AppState) http.Handler {
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		handleHealth(state, w, r)
 	})
+	mux.HandleFunc("GET /files/download", func(w http.ResponseWriter, r *http.Request) {
+		handleDownloadWorkspaceFile(state, w, r)
+	})
 
 	// Providers API
 	mux.HandleFunc("GET /providers", func(w http.ResponseWriter, r *http.Request) {
@@ -376,6 +379,9 @@ func NewHandler(state *AppState) http.Handler {
 	mux.HandleFunc("POST /sessions/{id}/confirm", func(w http.ResponseWriter, r *http.Request) {
 		handleConfirmToolCall(state, w, r)
 	})
+	mux.HandleFunc("PUT /sessions/{id}/permission-mode", func(w http.ResponseWriter, r *http.Request) {
+		handleSetPermissionMode(state, w, r)
+	})
 
 	return corsMiddleware(state.Config().CORSOrigins, mux)
 }
@@ -406,6 +412,7 @@ func handleHealth(state *AppState, w http.ResponseWriter, _ *http.Request) {
 		"web_tools_enabled":  webToolsEnabled,
 		"web_tools_ready":    webToolsReady,
 		"memory_enabled":     memErr == nil,
+		"admin_mode":         cfg.AdminMode,
 	})
 }
 
@@ -516,6 +523,7 @@ func handleGetSession(state *AppState, w http.ResponseWriter, id string) {
 		"thinkingLevel":      st.ThinkingLevel,
 		"enableUi":           managed.EnableUI,
 		"enableWebTools":     managed.EnableWebTools,
+		"permissionMode":     managed.GetPermissionMode(),
 		"messages":           msgs,
 		"answerScopes":       managed.Journal.AnswerScopes(),
 		"uiState":            managed.UIState.Snapshot(),
@@ -1015,6 +1023,8 @@ func handleConfirmToolCall(state *AppState, w http.ResponseWriter, r *http.Reque
 	switch strings.ToLower(strings.TrimSpace(req.Decision)) {
 	case "approve":
 		decision = ApprovalDecision{Approve: true, UpdatedArgs: req.UpdatedArgs}
+	case "allow_session":
+		decision = ApprovalDecision{Approve: true, AllowSession: true, UpdatedArgs: req.UpdatedArgs}
 	case "reject":
 		reason := req.Reason
 		if strings.TrimSpace(reason) == "" {
@@ -1022,7 +1032,7 @@ func handleConfirmToolCall(state *AppState, w http.ResponseWriter, r *http.Reque
 		}
 		decision = ApprovalDecision{Approve: false, Reason: reason}
 	default:
-		writeError(w, ErrBadRequest(fmt.Sprintf("invalid decision '%s' (expected 'approve' or 'reject')", strings.TrimSpace(req.Decision))))
+		writeError(w, ErrBadRequest(fmt.Sprintf("invalid decision '%s' (expected 'approve', 'allow_session' or 'reject')", strings.TrimSpace(req.Decision))))
 		return
 	}
 	if strings.TrimSpace(req.ApprovalID) == "" {
@@ -1111,6 +1121,29 @@ func decodeOptionalStrictJSON(body io.Reader, dst any) error {
 		return ErrBadRequest("Trailing data in JSON body")
 	}
 	return nil
+}
+
+func handleSetPermissionMode(state *AppState, w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		PermissionMode string `json:"permissionMode"`
+	}
+	if err := decodeStrictJSON(r.Body, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	mode := NormalizePermissionMode(req.PermissionMode)
+	if mode == PermissionLegacy {
+		writeError(w, ErrBadRequest("permissionMode must be 'default', 'yolo', or 'strict'"))
+		return
+	}
+	managed, err := state.GetOrOpenSession(id)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	managed.SetPermissionMode(mode)
+	writeJSON(w, http.StatusOK, map[string]any{"permissionMode": mode})
 }
 
 func nullableString(s string) any {

@@ -57,6 +57,7 @@ export class Conversation {
   run = null
   error = ''
   ended = false
+  turnUsage = null
 
   queued(receipt, message) {
     if (receipt.consumed || this.delivered.has(receipt.id) || this.inbox.some(i => i.id === receipt.id)) return
@@ -65,7 +66,10 @@ export class Conversation {
 
   add(kind, fields) {
     const row = { kind, ...fields }
-    if (kind === 'user') this.hasUser = true
+    if (kind === 'user') {
+      this.hasUser = true
+      this.turnUsage = null
+    }
     this.rows.push(row)
     return row
   }
@@ -115,6 +119,7 @@ export class Conversation {
       ? { turn: this.run.turn || 0, step: this.run.step || 0, attempt: this.run.answerAttempt || this.run.attempt || 1 }
       : null)
     this.answerStart ??= this.rows.length
+    let lastTextRow = null
     for (const [i, block] of blocks.entries()) {
       if (block.type === 'toolCall' && block.id) {
         this.call(block.id, block.name, block.arguments)
@@ -123,9 +128,32 @@ export class Conversation {
         if (scope && !row.scope) row.scope = scope
         row.text = block.redacted ? '' : block[block.type]
         row.live = !final && i === blocks.length - 1
+        if (block.type === 'text' && row.text) lastTextRow = row
       }
     }
     if (final) {
+      if (message.usage) {
+        const u = message.usage
+        const input = Number(u.input || 0)
+        const output = Number(u.output || 0)
+        const cacheRead = Number(u.cacheRead || 0)
+        const cacheWrite = Number(u.cacheWrite || 0)
+        const total = Number(u.totalTokens || 0) || (input + output + cacheRead + cacheWrite)
+        if (total > 0) {
+          const prev = this.turnUsage || { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, calls: 0 }
+          this.turnUsage = {
+            input: prev.input + input,
+            output: prev.output + output,
+            cacheRead: prev.cacheRead + cacheRead,
+            cacheWrite: prev.cacheWrite + cacheWrite,
+            totalTokens: prev.totalTokens + total,
+            calls: prev.calls + 1,
+          }
+        }
+      }
+      if (lastTextRow && this.turnUsage) {
+        lastTextRow.usage = { ...this.turnUsage }
+      }
       this.batch++
       this.lastAnswer = message.timestamp
       // A continuation re-emits the truncated answer. A regeneration replaces it.
@@ -222,6 +250,8 @@ export class Conversation {
       case 'approval_required': {
         const row = this.call(data.tool_call_id, data.tool_name, data.args)
         row.approvalId = data.approval_id
+        row.scopeKey = data.scope_key || ''
+        row.risk = data.risk || ''
         row.state = 'approval'
         row.pending = false
         break
@@ -272,15 +302,28 @@ export class Conversation {
     }
     for (const p of session.pending_approvals) chat.event('approval_required', p)
     if (session.run?.status !== 'running' && !session.is_streaming) chat.finish(session.run)
-    // A poll rebuilds the transcript, but a mounted input belongs to the same
-    // answer even when its streaming draft just became a committed message.
+    // A poll rebuilds the transcript, but mounted nodes (user bubbles, collapsed
+    // activity groups, and streaming/interactive cards) must keep stable identities
+    // so periodic sync never tears down DOM nodes or flickers animations.
     if (previous) {
+      const rowKey = row => {
+        if (row.kind === 'tool' && row.id) return 'tool:' + row.id
+        if (row.kind === 'user') return 'user:' + (row.time ?? '') + ':' + (row.text ?? '')
+        if (row.kind === 'text' && row.scope) {
+          const { turn, step, attempt } = row.scope
+          return 'text:' + [turn, step, attempt].join(':')
+        }
+        if (row.kind === 'thinking') {
+          const scope = row.scope ? [row.scope.turn, row.scope.step, row.scope.attempt].join(':') : ''
+          return 'thinking:' + scope + ':' + (row.time ?? '')
+        }
+        return null
+      }
       const index = rows => {
         const map = new Map()
         for (const row of rows) {
-          if (row.kind !== 'text' || !row.scope) continue
-          const { turn, step, attempt } = row.scope
-          const key = [turn, step, attempt].join(':')
+          const key = rowKey(row)
+          if (!key) continue
           if (!map.has(key)) map.set(key, [])
           map.get(key).push(row)
         }
@@ -290,12 +333,20 @@ export class Conversation {
       const reused = new Map()
       for (const [key, rows] of index(chat.rows)) {
         const prior = old.get(key)
-        if (prior) rows.forEach((row, i) => {
-          if (prior[i]) reused.set(row, Object.assign(prior[i], row))
+        if (!prior) continue
+        rows.forEach((row, i) => {
+          const target = prior[i]
+          if (!target) return
+          for (const prop of Object.keys(target)) delete target[prop]
+          Object.assign(target, row)
+          reused.set(row, target)
         })
       }
       chat.rows = chat.rows.map(row => reused.get(row) || row)
       chat.blocks = chat.blocks.map(row => reused.get(row) || row)
+      for (const [id, row] of chat.calls) {
+        if (reused.has(row)) chat.calls.set(id, reused.get(row))
+      }
     }
     if (chat.run?.status !== 'failed') chat.error = ''
     return chat

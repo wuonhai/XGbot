@@ -55,6 +55,8 @@ type CreateSessionRequest struct {
 	ContextWindow  *uint64           `json:"context_window,omitempty"`
 	MaxTokens      *uint64           `json:"max_tokens,omitempty"`
 	ConfirmTools   []string          `json:"confirm_tools,omitempty"`
+	PermissionMode string            `json:"permission_mode,omitempty"`
+	PermModeCamel  string            `json:"permissionMode,omitempty"`
 	EnableWebTools *bool             `json:"enable_web_tools,omitempty"`
 	EnableWebCamel *bool             `json:"enableWebTools,omitempty"`
 	EnableUI       *bool             `json:"enable_ui,omitempty"`
@@ -80,6 +82,16 @@ func (r CreateSessionRequest) effectiveEnableUI() bool {
 	return false
 }
 
+func (r CreateSessionRequest) effectivePermissionMode() PermissionMode {
+	if strings.TrimSpace(r.PermissionMode) != "" {
+		return NormalizePermissionMode(r.PermissionMode)
+	}
+	if strings.TrimSpace(r.PermModeCamel) != "" {
+		return NormalizePermissionMode(r.PermModeCamel)
+	}
+	return PermissionLegacy
+}
+
 func (r CreateSessionRequest) effectiveThinkingLevel() *ai.ThinkingLevel {
 	if r.ThinkingLevel != nil {
 		return r.ThinkingLevel
@@ -99,16 +111,33 @@ type ManagedSession struct {
 	Session         *session.AgentSession
 	ApprovalGate    *ApprovalGate
 	ConfirmTools    []string
+	PermissionMode  PermissionMode
 	SpillDir        string
 	SubagentReports *session.SubagentReportCollector
 	AuditLedger     *AuditLedger
 
-	opMu     sync.Mutex
-	opBusy   bool
-	endMu    sync.Mutex
-	lastEnd  *agent.Event
-	unsub    func()
+	opMu      sync.Mutex
+	opBusy    bool
+	permMu    sync.RWMutex
+	endMu     sync.Mutex
+	lastEnd   *agent.Event
+	unsub     func()
 	reuseStep atomic.Bool
+}
+
+// GetPermissionMode returns the current session's active permission mode safely.
+func (m *ManagedSession) GetPermissionMode() PermissionMode {
+	m.permMu.RLock()
+	mode := m.PermissionMode
+	m.permMu.RUnlock()
+	return mode
+}
+
+// SetPermissionMode updates the active permission mode for this session at runtime.
+func (m *ManagedSession) SetPermissionMode(mode PermissionMode) {
+	m.permMu.Lock()
+	m.PermissionMode = mode
+	m.permMu.Unlock()
 }
 
 // TryReserve acquires exclusive turn/mutation ownership on this session.
@@ -381,6 +410,7 @@ func (a *AppState) buildManagedSession(
 	model ai.Model,
 	systemPrompt string,
 	confirmTools []string,
+	permissionMode PermissionMode,
 	enableWebOverride *bool,
 	enableUI bool,
 	thinkingOverride *ai.ThinkingLevel,
@@ -394,6 +424,7 @@ func (a *AppState) buildManagedSession(
 		model = saved.Model
 		systemPrompt = saved.SystemPrompt
 		confirmTools = append([]string(nil), saved.ConfirmTools...)
+		permissionMode = saved.PermissionMode
 		w := saved.Web
 		enableWebOverride = &w
 		enableUI = saved.EnableUI
@@ -402,16 +433,20 @@ func (a *AppState) buildManagedSession(
 	}
 
 	// Host confirm_tools are sticky: a session can require more approvals, never drop a host requirement.
+	hostConfirmSet := make(map[string]struct{})
+	for _, n := range a.config.ConfirmTools {
+		if t := strings.TrimSpace(n); t != "" {
+			hostConfirmSet[t] = struct{}{}
+		}
+	}
 	confirmSet := make(map[string]struct{})
 	for _, n := range confirmTools {
 		if t := strings.TrimSpace(n); t != "" {
 			confirmSet[t] = struct{}{}
 		}
 	}
-	for _, n := range a.config.ConfirmTools {
-		if t := strings.TrimSpace(n); t != "" {
-			confirmSet[t] = struct{}{}
-		}
+	for n := range hostConfirmSet {
+		confirmSet[n] = struct{}{}
 	}
 	mergedConfirm := make([]string, 0, len(confirmSet))
 	for n := range confirmSet {
@@ -444,14 +479,15 @@ func (a *AppState) buildManagedSession(
 			return nil, mapSessionError(err)
 		}
 		if err := journal.Initialize(JournalSettings{
-			SessionID:    sessionID,
-			Model:        model,
-			Thinking:     effectiveThinking,
-			SystemPrompt: systemPrompt,
-			ConfirmTools: mergedConfirm,
-			Web:          webEnabled,
-			EnableUI:     enableUI,
-			Extensions:   a.extensions,
+			SessionID:      sessionID,
+			Model:          model,
+			Thinking:       effectiveThinking,
+			SystemPrompt:   systemPrompt,
+			ConfirmTools:   mergedConfirm,
+			PermissionMode: permissionMode,
+			Web:            webEnabled,
+			EnableUI:       enableUI,
+			Extensions:     a.extensions,
 		}); err != nil {
 			return nil, err
 		}
@@ -529,6 +565,7 @@ func (a *AppState) buildManagedSession(
 		Broker:          broker,
 		ApprovalGate:    approvalGate,
 		ConfirmTools:    mergedConfirm,
+		PermissionMode:  permissionMode,
 		SpillDir:        spillDir,
 		SubagentReports: subagentReports,
 		AuditLedger:     a.auditLedger,
@@ -539,7 +576,7 @@ func (a *AppState) buildManagedSession(
 		baseStream = ai.Stream
 	}
 	streamFn := managed.wrapStreamFunc(baseStream, sm)
-	beforeToolCall := managed.buildBeforeToolCallHook(confirmSet)
+	beforeToolCall := managed.buildBeforeToolCallHook(hostConfirmSet, confirmSet, a.config.Cwd)
 
 	comp := a.config.Compaction
 	agentSession, err := session.NewAgentSessionWithExternalLoopGuard(session.AgentSessionConfig{
@@ -731,7 +768,11 @@ func (m *ManagedSession) wrapStreamFunc(base ai.StreamFunc, sm *session.SessionM
 	}
 }
 
-func (m *ManagedSession) buildBeforeToolCallHook(confirmSet map[string]struct{}) agent.BeforeToolCallHook {
+func (m *ManagedSession) buildBeforeToolCallHook(
+	hostConfirmSet map[string]struct{},
+	confirmSet map[string]struct{},
+	cwd string,
+) agent.BeforeToolCallHook {
 	return func(ctx context.Context, toolCallID, toolName string, args map[string]any) (agent.BeforeToolCallResult, error) {
 		// 1. Replay recorded or reconciled receipt without re-executing side effects.
 		if saved, ok := m.Journal.SavedResult(toolCallID); ok {
@@ -760,8 +801,17 @@ func (m *ManagedSession) buildBeforeToolCallHook(confirmSet map[string]struct{})
 			args = prevArgs
 		}
 
-		// 4. HITL approval gate for confirm_tools.
-		if _, requiresConfirm := confirmSet[toolName]; requiresConfirm {
+		// 4. Smart / preset-aware HITL approval gate.
+		requiresConfirm, scopeKey, risk := EvaluateToolApproval(
+			m.GetPermissionMode(),
+			hostConfirmSet,
+			confirmSet,
+			cwd,
+			toolName,
+			args,
+			m.ApprovalGate.IsScopeAllowed,
+		)
+		if requiresConfirm {
 			res, deferred := m.ApprovalGate.Ask(
 				ctx,
 				"",
@@ -771,6 +821,8 @@ func (m *ManagedSession) buildBeforeToolCallHook(confirmSet map[string]struct{})
 				args,
 				m.Journal.PauseCh(),
 				m.Journal.InterruptCh(),
+				scopeKey,
+				risk,
 			)
 			if deferred != "" {
 				m.Journal.Defer(toolCallID)
@@ -901,6 +953,7 @@ func (a *AppState) CreateSession(req CreateSessionRequest) (*ManagedSession, err
 		model,
 		systemPrompt,
 		confirmTools,
+		req.effectivePermissionMode(),
 		req.effectiveEnableWebTools(),
 		req.effectiveEnableUI(),
 		thinkingOverride,
@@ -992,6 +1045,7 @@ func (a *AppState) GetOrOpenSession(id string) (*ManagedSession, error) {
 		model,
 		a.config.DefaultSystemPrompt,
 		a.config.ConfirmTools,
+		PermissionLegacy,
 		nil,
 		false,
 		savedThinking,

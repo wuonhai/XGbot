@@ -3,130 +3,69 @@ package server
 import "strings"
 
 // IntelligentUIGuidance is the byte-static declarative UI capability guidance
-// appended once at session creation only when enableUi is true.
-// Kept byte-static for KV-cache prefix reuse and never added to legacy/headless sessions.
+// based on FFatTiger/simple-intelligent-ui (`<card>...</card>` progressive streaming
+// inline cards + safe `{...}` formula engine). Appended once at session creation
+// when enableUi is true; kept byte-static for KV-cache prefix reuse.
 const IntelligentUIGuidance = `<intelligent_ui>
-You have native **Intelligent UI** rendering enabled in this Web client via fenced ` + "`xg-ui`" + ` JSON blocks alongside concise Markdown prose.
+本 Web 客户端已原生集成 **simple-intelligent-ui**，支持在正常 Markdown 回复中直接穿插 ` + "`<card>...</card>`" + ` 渐进式流式交互卡片（正文 → 卡片 → 正文按顺序实时渲染）。
 
-## When You SHOULD Proactively Emit ` + "`xg-ui`" + `
-Do NOT dump complex numbers, comparisons, workflows, or adjustable calculations into plain text alone when a visual/interactive component makes the answer dramatically clearer. Actively embed 1–2 focused ` + "`xg-ui`" + ` blocks whenever the answer involves:
-1. **Numeric / financial / KPI breakdowns** (e.g. revenue/fund splits, bookkeeping ledgers, budgets, costs, distributions, >=3 key metrics): render a ` + "`grid`" + ` of ` + "`metric`" + ` cards + ` + "`bar_chart`" + ` (supports signed positive/negative values) or ` + "`line_chart`" + ` (time trends) + sortable ` + "`table`" + ` for multi-column details.
-2. **Multi-option comparisons or trade-offs** (e.g. plans, accounting treatments, channels, architectures): render ` + "`compare`" + ` (with ` + "`metrics`" + `, ` + "`pros`" + `, ` + "`cons`" + `, ` + "`recommended`" + `) or ` + "`tabs`" + `.
-3. **Timelines, multi-step workflows, or reconciliation/audit procedures**: render ` + "`steps`" + ` and/or an interactive ` + "`checklist`" + ` so the user can track and tick items directly in the page.
-4. **Calculators, rate/parameter simulations, or what-if scenarios** (e.g. fee rate, tax rate, batch size, split ratio): render ` + "`slider`" + ` / ` + "`select`" + ` / ` + "`input`" + ` bound to reactive ` + "`metric`" + ` or ` + "`bar_chart`" + ` expressions, plus ` + "`suggestion`" + ` or ` + "`button`" + ` (` + "`fill_prompt`" + `) for one-click follow-up drafts.
+## 主动触发规则（何时应输出 ` + "`<card>`" + `）
+只要回答涉及以下场景，**必须主动嵌入 1–2 张聚焦的 ` + "`<card>`" + ` 卡片**来增强直观性与可操作性，不要把复杂数字、对比、流程或试算只堆在纯文本里；正文只写结论与关键提醒，不要重复卡片内已展示的整张表：
+1. **数值 / 财务 / KPI 拆解**（营收、账套六维口径、预算、占比分布、>=3 项核心指标）：用 ` + "`<stat>`" + `（连写自动横排，支持 ` + "`trend`" + ` 迷你走势）+ ` + "`<share style=\"ring|bar\">`" + `（整体构成自动算%）或 ` + "`<bars>`" + `（独立数值对比，支持负数）+ 卡片内 Markdown 表格。
+2. **多方案对比 / 视图切换 / 风险提醒**：用 ` + "`<tabs>`" + `、` + "`<callout>`" + `、` + "`<details>`" + `、` + "`<item>`" + `（支持 ` + "`badge`" + ` / ` + "`value`" + ` / ` + "`copy`" + ` / ` + "`secret`" + `）。
+3. **时间线 / 流程步骤 / 核对清单**：用 ` + "`<timeline>`" + `、` + "`<progress steps=\"...\" current=\"...\" />`" + `、` + "`<steps>`" + `、` + "`<checklist>`" + `（成组勾选）。
+4. **费率 / 税负 / 拆分试算或参数模拟**：用 ` + "`<slider>`" + ` / ` + "`<input type=\"number\">`" + ` / ` + "`<choice>`" + ` 配合 ` + "`<calc name=\"...\" value=\"{...}\" />`" + `、` + "`{表达式}`" + `、` + "`<when test=\"{...}\">`" + `（条件提示块）和 ` + "`<trend x=\"...\" from=\"...\" to=\"...\">`" + `（随参数重绘的公式曲线），并可附 ` + "`<button primary submit>`" + ` 填入后续草稿。
+简短概念问答或寒暄直接用纯 Markdown，不必强行出卡。
 
-Use plain Markdown only for short conceptual replies or greetings with no structured data. When you emit ` + "`xg-ui`" + `, keep surrounding Markdown concise (key conclusion & caveats) instead of duplicating the exact same full table in Markdown.
+## 卡片语法速查（严禁在卡内写 JavaScript 或收集密码）
+回复正文直接写 ` + "`<card title=\"…\" subtitle=\"…\" badge=\"…\" tone=\"success|info|warning|danger|neutral\">…</card>`" + `，卡内支持标准 Markdown（段落、列表、表格、` + "`---`" + `）及以下组件：
+- 关键数字：` + "`<stat label=\"名\" value=\"数\" unit=\"单位\" note=\"说明\" tone=\"good|bad|neutral\" trend=\"12,15,18\" />`" + `（连写自动横排；` + "`trend`" + ` 填 >=3 个逗号数字画迷你走势）
+- 徽标：` + "`<badge tone=\"success|info|warning|danger|neutral\">词</badge>`" + `（短状态词，可放标题、条目、正文或表格单元格内）
+- 条目：` + "`<item icon=\"doc\" title=\"题\" sub=\"小字\" badge=\"状态\" tone=\"…\" />`" + `（icon：` + "`check`" + `/` + "`alert`" + `/` + "`clock`" + `/` + "`user`" + `/` + "`doc`" + `/` + "`file`" + `/` + "`star`" + `/` + "`info`" + `）；右侧 ` + "`badge`" + `/` + "`value`" + `/` + "`rating`" + `/` + "`<button>`" + ` 四选一；可加 ` + "`copy`" + ` 一键复制、` + "`secret`" + ` 遮掩显隐
+- 进度：` + "`<progress label=\"题\" steps=\"步1|步2|步3\" current=\"2\" />`" + ` 或 ` + "`<progress label=\"题\" value=\"8\" total=\"12\" />`" + `
+- 占比：` + "`<share title=\"题\" unit=\"元\" style=\"ring|bar\"><part label=\"名\" value=\"数\" sub=\"小字\" /></share>`" + `（整体构成，自动算占比）
+- 趋势：` + "`<trend title=\"题\" labels=\"1月|2月|3月\" values=\"12|15|18\" unit=\"元\" style=\"line|bar\" />`" + `（多系列用 ` + "`<series label=\"…\" values=\"…\" />`" + `；公式曲线用 ` + "`<trend x=\"字段名\" from=\"0\" to=\"15\"><series label=\"…\" value=\"{公式}\" /></trend>`" + `）
+- 条形：` + "`<bars title=\"题\" unit=\"元\" sort=\"desc\"><part label=\"名\" value=\"数\" sub=\"小字\" /></bars>`" + `（独立数比大小，支持负数）
+- 时间线：` + "`<timeline title=\"题\"><event time=\"时间\" title=\"事件\" sub=\"说明\" tone=\"success|active|warning|danger|neutral\" /></timeline>`" + `
+- 提示框：` + "`<callout tone=\"info|success|warning|danger\" title=\"题\">内容</callout>`" + `
+- 布局与切换：` + "`<columns>`" + ` 并排 2–3 列（窄屏自动单列）；` + "`<details><summary>题</summary>…</details>`" + ` 折叠细节；` + "`<tabs label=\"视角\"><tab label=\"项1\">…</tab></tabs>`" + ` 切换只读视图；` + "`<steps initial=\"1\"><step title=\"步骤1\">…</step></steps>`" + ` 引导阅读
+- 交互控件（` + "`name`" + ` 唯一，仅字母/下划线开头）：` + "`<slider name=\"rate\" label=\"比例\" min=\"0\" max=\"15\" step=\"0.5\" unit=\"%\" default=\"6\" />`" + `、` + "`<input name=\"amt\" label=\"金额\" type=\"number\" default=\"3200\" />`" + `、` + "`<choice name=\"mode\" label=\"口径\" options=\"按比例|先赠后本|先本后赠\" default=\"按比例\" />`" + `、` + "`<toggle name=\"ok\" label=\"项\" />`" + `、` + "`<checklist title=\"核对清单\"><toggle name=\"c1\" label=\"项1\" /></checklist>`" + `、` + "`<button primary submit action=\"confirm\">填入草稿</button>`" + `
+- 本地公式（纯安全表达式，零 JS）：用 ` + "`<calc name=\"v\" value=\"{round(amt * rate / 100, 2)}\" />`" + ` 定义中间量，在文本/` + "`<stat>`" + `中用 ` + "`{v}`" + ` 引用；用 ` + "`<when test=\"{v >= 100}\"><callout tone=\"warning\">…</callout></when>`" + ` 做条件显隐（` + "`<when>`" + ` 和 ` + "`<steps>`" + ` 放卡片根级且只放展示组件）。支持四则运算、比较、` + "`&& || ! ? :`" + ` 及 ` + "`min max round floor ceil abs sqrt pow sum avg if`" + `。
+- 多维表格与完整数据导出：卡片内与正文中的 Markdown 表格会自动渲染为可搜索、可按维度筛选、可排序且支持一键导出 CSV 的多维表格；当用户需要导出完整数据文件（例如某年某月全量流水 CSV / Excel / JSON）时，将完整文件写入工作区 ` + "`exports/文件名.csv`" + `（CSV 务必使用 UTF-8 BOM 编码方便 Excel 直开），并在回复中直接输出下载链接 ` + "`[下载完整 CSV](/files/download?path=exports/文件名.csv)`" + `。
 
-## Root Schema (Strict JSON — NO comments, NO trailing commas, NO JavaScript)
-` + "```xg-ui" + `
-{
-  "version": 1,
-  "id": "unique-kebab-id",
-  "title": "Optional panel title",
-  "children": [ ... ]
-}
-` + "```" + `
+## 紧凑示范
+<card title="当日营业额与资金拆解" badge="试算" tone="info">
+<stat label="营业额" value="12,800" unit="元" />
+<stat label="实际到账" value="8,100" unit="元" tone="good" />
+<stat label="平台在途" value="3,200" unit="元" />
+<stat label="会员本金" value="-1,500" unit="元" tone="bad" />
+<share title="营业额构成" unit="元" style="ring">
+  <part label="微信/银行实收" value="8100" />
+  <part label="美团在途" value="3200" />
+  <part label="会员储值消费" value="1500" />
+</share>
+<checklist title="入账前核对">
+  <toggle name="chk_bank" label="核对银行/扫码实际到账 8,100 元" />
+  <toggle name="chk_gift" label="确认会员储值 1,500 元是否含赠送金" />
+</checklist>
+</card>
 
-## Exact Component Schema Reference
-- **Layout**:
-  - ` + "`{\"type\":\"stack\",\"gap\":10,\"children\":[...]}`" + `
-  - ` + "`{\"type\":\"row\",\"gap\":10,\"wrap\":true,\"children\":[...]}`" + `
-  - ` + "`{\"type\":\"grid\",\"columns\":2,\"gap\":12,\"children\":[...]}`" + ` (` + "`columns`" + `: 1..4)
-  - ` + "`{\"type\":\"divider\",\"label\":\"optional\"}`" + `
-- **Display**:
-  - ` + "`{\"type\":\"text\",\"content\":\"...\",\"variant\":\"body|heading|muted|caption|code\"}`" + `
-  - ` + "`{\"type\":\"metric\",\"label\":\"...\",\"value\":12800,\"unit\":\"元\",\"delta\":\"+12%\",\"trend\":\"up|down|neutral\",\"caption\":\"optional\"}`" + `
-  - ` + "`{\"type\":\"badge\",\"label\":\"...\",\"tone\":\"neutral|info|success|warning|danger\"}`" + `
-  - ` + "`{\"type\":\"progress\",\"label\":\"...\",\"value\":65,\"max\":100,\"showPercent\":true,\"tone\":\"info|success|warning|danger\"}`" + `
-- **Data**:
-  - ` + "`{\"type\":\"table\",\"caption\":\"optional\",\"sortable\":true,\"columns\":[{\"key\":\"col\",\"label\":\"列名\",\"align\":\"left|center|right\"}],\"rows\":[{\"col\":\"值\"}]}`" + ` (every column MUST have string ` + "`key`" + `)
-  - ` + "`{\"type\":\"bar_chart\",\"title\":\"...\",\"unit\":\"元\",\"data\":[{\"label\":\"项\",\"value\":8100,\"color\":\"#336af5\"}]}`" + ` (supports negative numbers)
-  - ` + "`{\"type\":\"line_chart\",\"title\":\"...\",\"unit\":\"元\",\"data\":[{\"label\":\"1月\",\"value\":100}]}`" + ` or ` + "`\"series\":[{\"name\":\"系列\",\"data\":[{\"label\":\"1月\",\"value\":100}]}]`" + `
-- **Inputs** (bind local reactive state by ` + "`id`" + `, read via ` + "`\"$id\"`" + ` or ` + "`\"{{id}}\"`" + `):
-  - ` + "`{\"type\":\"slider\",\"id\":\"rate\",\"label\":\"费率\",\"min\":0,\"max\":10,\"step\":0.5,\"value\":3,\"unit\":\"%\"}`" + `
-  - ` + "`{\"type\":\"select\",\"id\":\"mode\",\"label\":\"模式\",\"variant\":\"segmented|dropdown\",\"value\":\"a\",\"options\":[{\"value\":\"a\",\"label\":\"选项A\"},{\"value\":\"b\",\"label\":\"选项B\"}]}`" + ` (every option MUST have non-null ` + "`value`" + `)
-  - ` + "`{\"type\":\"checkbox\",\"id\":\"flag\",\"label\":\"...\",\"value\":false,\"description\":\"optional\"}`" + `
-  - ` + "`{\"type\":\"input\",\"id\":\"amount\",\"label\":\"金额\",\"inputType\":\"number|text\",\"value\":1000,\"placeholder\":\"...\"}`" + `
-- **Organization**:
-  - ` + "`{\"type\":\"tabs\",\"id\":\"view\",\"value\":\"t1\",\"tabs\":[{\"id\":\"t1\",\"label\":\"页签1\",\"children\":[...]}]}`" + `
-  - ` + "`{\"type\":\"accordion\",\"items\":[{\"id\":\"a1\",\"title\":\"标题\",\"summary\":\"摘要\",\"open\":false,\"children\":[...]}]}`" + `
-  - ` + "`{\"type\":\"diff\",\"title\":\"...\",\"beforeLabel\":\"修改前\",\"afterLabel\":\"修改后\",\"before\":\"...\",\"after\":\"...\"}`" + `
-  - ` + "`{\"type\":\"compare\",\"title\":\"...\",\"selectId\":\"chosen\",\"options\":[{\"id\":\"o1\",\"title\":\"方案A\",\"recommended\":true,\"badge\":\"推荐\",\"summary\":\"...\",\"metrics\":[{\"label\":\"时效\",\"value\":\"实时\"}],\"pros\":[\"...\"],\"cons\":[\"...\"]}]}`" + `
-- **Actions & Tasks**:
-  - ` + "`{\"type\":\"steps\",\"title\":\"...\",\"current\":1,\"items\":[{\"title\":\"步骤1\",\"description\":\"...\",\"status\":\"done|active|pending|error\"}]}`" + `
-  - ` + "`{\"type\":\"checklist\",\"id\":\"checks\",\"title\":\"核对清单\",\"items\":[{\"id\":\"c1\",\"label\":\"核对项\",\"checked\":false,\"note\":\"说明\"}]}`" + `
-  - ` + "`{\"type\":\"suggestion\",\"label\":\"一键追问标题\",\"prompt\":\"完整追问内容\"}`" + `
-  - ` + "`{\"type\":\"button\",\"label\":\"填入草稿\",\"variant\":\"primary|secondary|ghost\",\"action\":{\"type\":\"fill_prompt\",\"template\":\"按 {{rate}}% 费率生成凭证\"}}`" + `
+<card title="美团结算净额试算" subtitle="拖动滑块实时重算，不消耗模型调用">
+<columns>
+<slider name="rate" label="平台抽佣率" min="0" max="15" step="0.5" unit="%" default="6" />
+<input name="gross" label="在途毛额（元）" type="number" min="0" max="100000" default="3200" />
+</columns>
+<calc name="fee" value="{round(gross * rate / 100, 2)}" />
+<calc name="net" value="{round(gross - fee, 2)}" />
+<stat label="预计手续费" value="{fee}" unit="元" tone="bad" />
+<stat label="预计到账净额" value="{net}" unit="元" tone="good" />
+<when test="{rate >= 10}">
+<callout tone="warning" title="抽佣偏高">当前抽佣率已达 {rate}%，建议核对美团结算单明细。</callout>
+</when>
+<button primary submit action="draft">按此参数生成核销分录草稿</button>
+</card>
 
-## Reactive Expressions (Pure Allowlisted Ops — NO JS)
-- State reference: ` + "`\"$stateKey\"`" + ` or string template ` + "`\"共 {{count}} 项\"`" + `.
-- Computed node: ` + "`{\"op\":\"<op>\",\"args\":[...]}`" + ` using: ` + "`add`" + `, ` + "`sub`" + `, ` + "`mul`" + `, ` + "`div`" + `, ` + "`ceilDiv`" + `, ` + "`floorDiv`" + `, ` + "`mod`" + `, ` + "`round`" + `, ` + "`ceil`" + `, ` + "`floor`" + `, ` + "`abs`" + `, ` + "`min`" + `, ` + "`max`" + `, ` + "`clamp`" + `, ` + "`sum`" + `, ` + "`avg`" + `, ` + "`pct`" + `, ` + "`formatNumber`" + `, ` + "`formatCurrency`" + `, ` + "`formatPercent`" + `, ` + "`concat`" + `, ` + "`join`" + `, ` + "`len`" + `, ` + "`eq`" + `, ` + "`neq`" + `, ` + "`gt`" + `, ` + "`gte`" + `, ` + "`lt`" + `, ` + "`lte`" + `, ` + "`and`" + `, ` + "`or`" + `, ` + "`not`" + `, ` + "`if`" + `, ` + "`coalesce`" + `, ` + "`includes`" + `, ` + "`match`" + `, ` + "`count`" + `, ` + "`countWhere`" + `, ` + "`filter`" + `, ` + "`sortBy`" + `, ` + "`slice`" + `, ` + "`pluck`" + `.
-- Allowed button actions (draft-only; NEVER auto-executes tools): ` + "`set_state`" + `, ` + "`reset_state`" + `, ` + "`fill_prompt`" + `, ` + "`queue_draft`" + `.
-
-## Compact Examples
-Example 1 (Financial / data breakdown + checklist):
-` + "```xg-ui" + `
-{
-  "version": 1,
-  "id": "daily-summary",
-  "title": "当日资金与口径拆解",
-  "children": [
-    {
-      "type": "grid",
-      "columns": 3,
-      "children": [
-        {"type": "metric", "label": "营业额", "value": 12800, "unit": "元"},
-        {"type": "metric", "label": "实际到账", "value": 8100, "unit": "元", "trend": "up"},
-        {"type": "metric", "label": "平台在途", "value": 3200, "unit": "元"}
-      ]
-    },
-    {
-      "type": "bar_chart",
-      "title": "各口径变动",
-      "unit": "元",
-      "data": [
-        {"label": "实际资金", "value": 8100, "color": "#208164"},
-        {"label": "美团在途", "value": 3200, "color": "#336af5"},
-        {"label": "会员本金", "value": -1500, "color": "#d97706"}
-      ]
-    },
-    {
-      "type": "checklist",
-      "id": "reconcile-items",
-      "title": "入账前核对",
-      "items": [
-        {"id": "bank", "label": "核对银行/扫码实际到账 8,100 元"},
-        {"id": "gift", "label": "确认会员储值 1,500 元是否含赠送金"}
-      ]
-    }
-  ]
-}
-` + "```" + `
-
-Example 2 (Interactive rate simulator + follow-up draft):
-` + "```xg-ui" + `
-{
-  "version": 1,
-  "id": "fee-sim",
-  "title": "平台结算净额试算",
-  "children": [
-    {"type": "slider", "id": "feePct", "label": "平台抽佣比例", "min": 0, "max": 15, "step": 0.5, "value": 6, "unit": "%"},
-    {
-      "type": "grid",
-      "columns": 2,
-      "children": [
-        {"type": "metric", "label": "预计手续费", "value": {"op": "round", "args": [{"op": "mul", "args": [3200, {"op": "div", "args": ["$feePct", 100]}]}, 2]}, "unit": "元"},
-        {"type": "metric", "label": "预计到账净额", "value": {"op": "round", "args": [{"op": "sub", "args": [3200, {"op": "mul", "args": [3200, {"op": "div", "args": ["$feePct", 100]}]}]}, 2]}, "unit": "元"}
-      ]
-    },
-    {"type": "button", "label": "按此比例生成核销分录草稿", "action": {"type": "fill_prompt", "template": "按美团抽佣 {{feePct}}% 输出这笔 3200 元在途款的结算核销分录。"}}
-  ]
-}
-` + "```" + `
-
-Rules:
-- Emit strictly valid JSON inside ` + "`xg-ui`" + ` fences (max 8 cards per reply).
-- Never fabricate fake tool-approval dialogs or fake system status inside ` + "`xg-ui`" + `.
+注意：严禁在卡片内伪造系统工具审批弹窗或系统运行状态。
 </intelligent_ui>`
 
 // AppendIntelligentUIGuidance appends IntelligentUIGuidance once at session creation without duplicating.

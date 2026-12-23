@@ -37,6 +37,11 @@ const glyphs = {
   key: 'M15 7a4 4 0 1 0-3.5 3.97L4 18.5V21h3v-2h2v-2h2.03A4 4 0 0 0 15 7',
   globe: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10',
   settings: 'M4 7h4m4 0h8M4 17h10m4 0h2M8 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0M14 17a2 2 0 1 0 4 0 2 2 0 1 0-4 0',
+  user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8M4 20a8 8 0 0 1 16 0',
+  sliders: 'M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6',
+  bolt: 'M13 2 4 14h7l-1 8 9-12h-7z',
+  arrowLeft: 'M19 12H5m6-6-6 6 6 6',
+  keyboard: 'M3 6h18q1 0 1 1v10q0 1-1 1H3q-1 0-1-1V7q0-1 1-1M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8',
 }
 export function icon(name) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>XGbot</title>
   <link rel="icon" href="/ui/mark.svg">
+  <link rel="stylesheet" href="/ui/vendor/siu.css">
   <link rel="stylesheet" href="/ui/style.css">
   <script type="module" src="/ui/app.mjs"></script>
 </head>
@@ -12,89 +13,156 @@
   <button id="shade" aria-label="关闭侧栏" tabindex="-1"></button>
   <aside id="sidebar" aria-label="会话侧栏">
     <div class="brand">
-      <img src="/ui/mark.svg" alt="" width="33" height="33"> XGbot
-      <button class="icon fold" aria-label="收起侧栏" data-icon="panel"></button>
+      <button type="button" id="brandToggle" class="brandLogoBtn" aria-label="展开侧栏" data-tip="打开侧边栏 Ctrl+Shift+S">
+        <img src="/ui/mark.svg" alt="" width="26" height="26">
+        <span class="brandExpandIcon" data-icon="panel"></span>
+      </button>
+      <span class="brandName">XGbot</span>
+      <button type="button" class="icon fold" aria-label="收起侧栏" data-tip="关闭侧边栏 Ctrl+Shift+S" data-icon="panel"></button>
     </div>
-    <button id="new" data-icon="new">新会话</button>
-    <nav>
-      <button id="search" data-icon="search">搜索会话</button>
-      <button id="tools" data-icon="blocks">工具列表 <span id="count"></span></button>
-      <button id="memories" data-icon="memory">长期记忆</button>
-      <button id="providers" data-icon="key">模型与密钥</button>
-      <button id="settings" data-icon="settings">设置</button>
-      <button id="demo" data-icon="play">工具调用演示</button>
-    </nav>
-    <div class="section-label">工作区<button id="refresh" class="icon" aria-label="刷新会话" data-icon="refresh"></button></div>
-    <button id="folder" aria-expanded="true" data-icon="folder">默认工作区<span data-icon="chevron"></span></button>
+
+    <div class="sidebarActions">
+      <button type="button" id="new" class="btnPrimary" data-icon="new" data-tip="新会话">
+        <span class="sbText">新会话</span>
+      </button>
+      <button type="button" id="search" class="searchTrigger" data-icon="search" data-tip="搜索会话 Ctrl+K">
+        <span class="sbText">搜索会话</span>
+        <kbd class="sbText">Ctrl K</kbd>
+      </button>
+    </div>
+
+    <div class="sessionsHeader">
+      <span>历史对话</span>
+      <button type="button" id="refresh" class="icon" aria-label="刷新会话" data-icon="refresh"></button>
+    </div>
     <div id="sessions"></div>
-    <div class="connection"><span data-icon="server"></span><span id="server">正在连接</span><i></i></div>
+
+    <div class="sidebarFooter">
+      <div class="popoverAnchor accountAnchor">
+        <button type="button" id="account" class="accountCard" aria-haspopup="menu" aria-expanded="false" aria-label="账号与设置" data-tip="个人空间与设置">
+          <span class="accountAvatar" aria-hidden="true">X</span>
+          <span class="accountMeta sbText">
+            <strong>个人空间</strong>
+            <small>设置与长期记忆</small>
+          </span>
+          <span class="accountChevron sbText" data-icon="chevron"></span>
+        </button>
+        <div id="accountMenu" class="buiPopover accountPopover" role="menu" hidden>
+          <div class="accountPopHead">
+            <span class="accountAvatar small" aria-hidden="true">X</span>
+            <div class="accountMeta">
+              <strong>个人空间</strong>
+              <small>XGbot 本地工作台</small>
+            </div>
+          </div>
+          <div class="popDivider"></div>
+          <button type="button" id="menuMemory" class="popRow" role="menuitem" data-icon="memory">
+            <span>长期记忆</span>
+          </button>
+          <button type="button" id="settings" class="popRow" role="menuitem" data-icon="settings">
+            <span>设置</span>
+          </button>
+          <div class="popDivider"></div>
+          <div class="popShortcutHint">
+            <span>搜索 <kbd>Ctrl K</kbd></span>
+            <span>模型 <kbd>Ctrl Shift M</kbd></span>
+          </div>
+        </div>
+      </div>
+    </div>
   </aside>
 
   <main>
     <header>
       <div class="bar">
-        <button class="icon fold" aria-label="展开侧栏" data-icon="panel"></button>
+        <button type="button" class="icon fold mobileOnly" aria-label="展开侧栏" data-icon="panel"></button>
         <h1>新会话</h1>
         <span id="sample" hidden>本地演示</span>
-        <button id="replay" data-icon="refresh" hidden>重新播放</button>
-        <button id="outline" class="icon" aria-label="会话目录" data-icon="list"></button>
-        <button id="create" class="icon" aria-label="新会话" data-icon="edit"></button>
+        <button type="button" id="replay" data-icon="refresh" hidden>重新播放</button>
+        <div class="headerRight">
+          <button type="button" id="outline" class="icon" aria-label="会话目录" data-icon="list"></button>
+          <button type="button" id="create" class="icon" aria-label="新会话" data-icon="edit"></button>
+        </div>
       </div>
-      <nav aria-label="会话视图">
-        <button id="chatTab" aria-pressed="true">对话</button>
-        <button id="traceTab" aria-pressed="false">轨迹</button>
-      </nav>
     </header>
+    <div id="offlineBanner" role="alert" hidden>服务连接已断开，请确认本地 xgbot 服务正在运行。</div>
     <div id="scroll">
       <div id="chat" class="column">
         <section id="welcome">
-          <img src="/ui/mark.svg" alt="" width="56" height="56">
-          <h2>有什么我可以帮你的？</h2>
-          <button id="watch" data-icon="play">看一次工具调用演示</button>
+          <h2>今天想聊点什么？</h2>
         </section>
-        <button id="older" class="page" hidden>加载更早的消息</button>
+        <button type="button" id="older" class="page" hidden>加载更早的消息</button>
         <div id="messages"></div>
         <div id="attempts" hidden></div>
-        <button id="newer" class="page" hidden>加载后续消息</button>
+        <button type="button" id="newer" class="page" hidden>加载后续消息</button>
         <div id="status" role="status" hidden></div>
         <div id="notice" hidden>
           <div></div>
-          <button id="resume" data-icon="play">从断点继续</button>
-          <button id="reconcile" data-icon="shield" hidden>核实副作用并继续</button>
-          <button id="regenerate" hidden>重新生成这一步</button>
+          <button type="button" id="resume" data-icon="play">从断点继续</button>
+          <button type="button" id="reconcile" data-icon="shield" hidden>核实副作用并继续</button>
+          <button type="button" id="regenerate" hidden>重新生成这一步</button>
         </div>
       </div>
-      <section id="trace" class="column" hidden></section>
     </div>
 
     <footer>
-      <button id="bottom" class="icon" data-icon="down" aria-label="回到最新消息" hidden></button>
-      <form id="composer">
-        <div id="loopGuard" role="status" hidden></div>
-        <div id="queued" hidden aria-live="polite"></div>
-        <textarea id="prompt" aria-label="消息" placeholder="发消息或描述任务" rows="1"></textarea>
-        <div id="queueActions" hidden>
-          <button type="button" id="steer" title="本批工具完成后再调整">下一步调整</button>
-          <button type="button" id="interrupt" title="让已启动的工具收尾，跳过本批剩余工具并按新指令继续">跳过剩余工具</button>
-          <button type="button" id="followUp">完成后再处理</button>
-        </div>
-        <div class="controls">
-          <button type="button" id="attach" class="icon" aria-label="插入文本文件内容" data-icon="plus"></button>
-          <input type="file" id="file" hidden accept="text/*,.md,.json,.rs,.toml,.js,.ts,.py,.csv,.log">
-          <button type="button" id="webMode" class="webToggle" data-icon="globe" role="switch" aria-checked="true" aria-label="联网搜索">
-            <span>联网搜索</span><i class="switchTrack" aria-hidden="true"></i>
-          </button>
-          <button type="button" id="uiMode" data-icon="alert" aria-label="恢复交互状态" hidden>
-            <span>交互状态异常</span>
-          </button>
-          <button type="button" id="model" aria-label="模型与思考强度">
-            <span></span><small></small><i data-icon="chevron"></i>
-          </button>
-          <button type="button" id="pause" title="等待已启动的操作完成后暂停" hidden>暂停</button>
-          <button type="submit" id="send" class="icon" aria-label="发送消息" data-icon="up" disabled></button>
-        </div>
-      </form>
-      <div id="meter" data-icon="meter"><span>新会话</span><button type="button" id="budget">运行预算</button></div>
+      <button type="button" id="bottom" class="icon" data-icon="down" aria-label="回到最新消息" hidden></button>
+      <div id="hitlDock" class="hitlDock" hidden aria-live="polite"></div>
+      <div class="composerShell" id="composerShell">
+        <svg class="bui-composer-loader" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="buiLoaderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stop-color="#5eead4"/>
+              <stop offset="28%" stop-color="#3b82f6"/>
+              <stop offset="56%" stop-color="#8b5cf6"/>
+              <stop offset="82%" stop-color="#ec4899"/>
+              <stop offset="100%" stop-color="#2dd4bf"/>
+            </linearGradient>
+          </defs>
+          <rect class="bui-loader-glow" x="1" y="1" width="98" height="98" rx="12" ry="12" pathLength="100"/>
+          <rect class="bui-loader-ray" x="1" y="1" width="98" height="98" rx="12" ry="12" pathLength="100"/>
+        </svg>
+        <form id="composer">
+          <div id="loopGuard" role="status" hidden></div>
+          <div id="queued" hidden aria-live="polite"></div>
+          <textarea id="prompt" aria-label="消息" placeholder="发消息或描述任务" rows="1"></textarea>
+          <div id="queueActions" hidden>
+            <button type="button" id="steer" title="本批工具完成后再调整">下一步调整</button>
+            <button type="button" id="interrupt" title="让已启动的工具收尾，跳过本批剩余工具并按新指令继续">跳过剩余工具</button>
+            <button type="button" id="followUp">完成后再处理</button>
+          </div>
+          <div class="controls">
+            <button type="button" id="attach" class="icon ctrlIcon" aria-label="插入文本文件内容" data-icon="plus"></button>
+            <input type="file" id="file" hidden accept="text/*,.md,.json,.rs,.toml,.js,.ts,.py,.csv,.log">
+            <button type="button" id="webMode" class="webToggle" data-icon="globe" role="switch" aria-checked="true" aria-label="联网搜索">
+              <span class="ctrlLabel">联网搜索</span>
+            </button>
+            <div class="popoverAnchor permAnchor">
+              <button type="button" id="permMode" class="permToggle" data-icon="shield" aria-haspopup="menu" aria-expanded="false" aria-label="切换权限策略">
+                <span class="permLabel">智能默认</span><i data-icon="chevron"></i>
+              </button>
+              <div id="permPopover" class="buiPopover permPopover" role="menu" hidden></div>
+            </div>
+            <button type="button" id="uiMode" data-icon="alert" aria-label="恢复交互状态" hidden>
+              <span class="ctrlLabel">交互状态异常</span>
+            </button>
+            <div class="popoverAnchor modelAnchor">
+              <button type="button" id="model" class="modelTrigger" aria-haspopup="dialog" aria-expanded="false" aria-label="选择模型与思考强度" data-tip="选择模型 Ctrl+Shift+M">
+                <span class="modelBtnLabel"></span>
+              </button>
+              <div id="modelPopover" class="buiPopover modelPopover" role="dialog" aria-label="选择模型与思考强度" hidden></div>
+            </div>
+            <button type="button" id="pause" title="等待已启动的操作完成后暂停" hidden>暂停</button>
+            <button type="submit" id="send" class="icon btnPrimary" aria-label="发送消息" data-icon="up" disabled></button>
+          </div>
+        </form>
+      </div>
+      <div id="welcomeSuggestions" class="welcomeSuggestions">
+        <button type="button" class="suggestItem" data-icon="file" data-prompt="帮我梳理当前项目的目录结构与核心模块">梳理项目结构与核心模块</button>
+        <button type="button" class="suggestItem" data-icon="globe" data-prompt="帮我联网检索今天的最新行业动态并整理要点">联网检索并汇总要点</button>
+        <button type="button" class="suggestItem" data-icon="sliders" data-prompt="帮我做一份可视化数据分析对比方案">生成交互式分析与方案对比</button>
+      </div>
+      <div id="meter" data-icon="meter" hidden><span></span><button type="button" id="budget">运行预算</button></div>
     </footer>
   </main>
   <dialog>
