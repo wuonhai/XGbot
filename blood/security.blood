@@ -1,0 +1,515 @@
+namespace xgbot.security
+
+// Defense-in-depth security primitives for XGbot in Blood:
+// - Zero-allocation fast-path single-pass secret scanner & redactor (replaces Go's multi-pass regexp)
+// - Credential storage path fence & workspace traversal jail
+// - Two-stage shell command risk classifier (Default / Strict / Yolo)
+// - SSRF host blocker (loopback, RFC1918, metadata IP, numeric IPv4 tricks, IPv6 private)
+
+pub const REDACTED_TOKEN: str = "[REDACTED_SECRET]"
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PermissionMode {
+    Default
+    Strict
+    Yolo
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ShellVerdict {
+    Allow
+    Confirm
+    Block
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PathError {
+    Empty
+    NullByte
+    AbsolutePath
+    Traversal
+    SensitivePath
+}
+
+pub fn parse_permission_mode(raw: str) -> PermissionMode {
+    let trimmed = raw.trim()
+    if trimmed == "yolo" || trimmed == "YOLO" {
+        return .Yolo
+    }
+    if trimmed == "strict" || trimmed == "Strict" || trimmed == "STRICT" {
+        return .Strict
+    }
+    .Default
+}
+
+pub fn permission_mode_name(m: PermissionMode) -> str {
+    match m {
+        .Default => "default"
+        .Strict => "strict"
+        .Yolo => "yolo"
+    }
+}
+
+priv fn is_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_token_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+}
+
+priv fn is_word_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+priv fn match_bytes_at(hay: [u8], at: u64, needle: [u8]) -> bool {
+    if at + needle.len > hay.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < needle.len {
+        if hay[at + i] != needle[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn match_ci_at(hay: [u8], at: u64, needle_lower: [u8]) -> bool {
+    if at + needle_lower.len > hay.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < needle_lower.len {
+        if is_ascii_lower_byte(hay[at + i]) != needle_lower[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn contains_ci(hay: [u8], needle_lower: [u8]) -> bool {
+    if needle_lower.len == 0u64 || needle_lower.len > hay.len {
+        return false
+    }
+    let limit = hay.len - needle_lower.len + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        if match_ci_at(hay, i, needle_lower) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Zero-allocation fast-path scan: returns true iff `bytes` contains any generic
+/// secret token (`sk-*`, `ghp_*`, `github_pat_*`, `AKIA*`, `Bearer <20+ chars>`)
+/// or any explicit configured secret.
+pub fn scan_generic_secret_at(b: [u8], at: u64) -> u64 {
+    let n = b.len
+    let c = b[at]
+
+    // `sk-<16+ token chars>` (OpenAI / DeepSeek / Anthropic sk-ant-*)
+    if c == 115u8 && at + 19u64 <= n && b[at + 1u64] == 107u8 && b[at + 2u64] == 45u8 {
+        let prev_ok = at == 0u64 || !is_word_char(b[at - 1u64])
+        if prev_ok {
+            let j = at + 3u64
+            while j < n && is_token_char(b[j]) && b[j] != 46u8 {
+                j += 1u64
+            }
+            if j - (at + 3u64) >= 16u64 {
+                return j
+            }
+        }
+    }
+
+    // `ghp_` / `gho_` / `ghs_` / `ghu_` + 20+ chars
+    if c == 103u8 && at + 24u64 <= n && b[at + 1u64] == 104u8 && b[at + 3u64] == 95u8 {
+        let k = b[at + 2u64]
+        if k == 112u8 || k == 111u8 || k == 115u8 || k == 117u8 {
+            let j = at + 4u64
+            while j < n && is_token_char(b[j]) {
+                j += 1u64
+            }
+            if j - (at + 4u64) >= 20u64 {
+                return j
+            }
+        }
+    }
+
+    // `github_pat_` + 20+ chars
+    if c == 103u8 && at + 31u64 <= n && match_bytes_at(b, at, "github_pat_") {
+        let j = at + 11u64
+        while j < n && is_token_char(b[j]) {
+            j += 1u64
+        }
+        if j - (at + 11u64) >= 20u64 {
+            return j
+        }
+    }
+
+    // `AKIA` + 16+ uppercase/digit chars (AWS access key)
+    if c == 65u8 && at + 20u64 <= n && match_bytes_at(b, at, "AKIA") {
+        let j = at + 4u64
+        while j < n && is_word_char(b[j]) {
+            j += 1u64
+        }
+        if j - (at + 4u64) >= 16u64 {
+            return j
+        }
+    }
+
+    // Case-insensitive `bearer <20+ token chars>`
+    if (c == 66u8 || c == 98u8) && at + 27u64 <= n && match_ci_at(b, at, "bearer ") {
+        let j = at + 7u64
+        while j < n && b[j] == 32u8 {
+            j += 1u64
+        }
+        let tok_start = j
+        while j < n && is_token_char(b[j]) {
+            j += 1u64
+        }
+        if j - tok_start >= 20u64 {
+            return j
+        }
+    }
+
+    0u64
+}
+
+/// Zero-allocation fast check: does `text` need redaction?
+pub fn has_any_secret(text: str, secrets: [str]) -> bool {
+    let b: [u8] = text
+    let n = b.len
+    if n < 8u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if scan_generic_secret_at(b, i) > 0u64 {
+            return true
+        }
+        let s_idx: u64 = 0u64
+        while s_idx < secrets.len {
+            let sb: [u8] = secrets[s_idx]
+            if sb.len >= 8u64 && b[i] == sb[0u64] && match_bytes_at(b, i, sb) {
+                return true
+            }
+            s_idx += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Single-pass secret redaction into a caller-reusable `Bytes` buffer.
+/// Fast-paths clean text with zero heap allocation when `has_any_secret` is false.
+pub fn redact_secrets_into(text: str, secrets: [str], mut out: std.bytes.Bytes) -> bool {
+    let b: [u8] = text
+    let n = b.len
+    let changed = false
+    let copy_from: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < n {
+        let matched_end: u64 = 0u64
+        let is_bearer = false
+
+        // 1. Check explicit configured secrets first
+        let s_idx: u64 = 0u64
+        while s_idx < secrets.len {
+            let sb: [u8] = secrets[s_idx]
+            if sb.len >= 8u64 && b[i] == sb[0u64] && match_bytes_at(b, i, sb) {
+                matched_end = i + sb.len
+                break
+            }
+            s_idx += 1u64
+        }
+
+        // 2. Check generic token patterns (`sk-*`, `ghp_*`, `AKIA*`, `Bearer *`)
+        if matched_end == 0u64 {
+            let end_pos = scan_generic_secret_at(b, i)
+            if end_pos > 0u64 {
+                matched_end = end_pos
+                if b[i] == 66u8 || b[i] == 98u8 {
+                    is_bearer = true
+                }
+            }
+        }
+
+        if matched_end > 0u64 {
+            if !changed {
+                changed = true
+            }
+            if i > copy_from {
+                out.push_bytes(b[copy_from..i])
+            }
+            if is_bearer {
+                out.push_str("Bearer ")
+            }
+            out.push_str(REDACTED_TOKEN)
+            copy_from = matched_end
+            i = matched_end
+        } else {
+            i += 1u64
+        }
+    }
+
+    if changed {
+        if copy_from < n {
+            out.push_bytes(b[copy_from..n])
+        }
+    }
+    changed
+}
+
+pub fn redact_secrets(text: str, secrets: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    if !redact_secrets_into(text, secrets, mut out) {
+        return text.clone()
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// Validates a relative workspace path against traversal, NUL bytes, absolute escapes,
+/// and sensitive credential/secret paths (`.env`, `.xgbot/config.toml`, `.git`, `.ssh`, `.pem`, `.key`).
+pub fn validate_workspace_path(raw: str) -> str fails { PathError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .Empty
+    }
+    let b: [u8] = trimmed
+    if b[0u64] == 47u8 || b[0u64] == 92u8 {
+        fail .AbsolutePath
+    }
+    // Check Windows drive prefix e.g. C:\ or C:/
+    if b.len >= 2u64 && b[1u64] == 58u8 {
+        fail .AbsolutePath
+    }
+
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 0u8 {
+            fail .NullByte
+        }
+        i += 1u64
+    }
+
+    // Normalize slashes and inspect every path segment
+    let normalized = std.bytes.Bytes.with_capacity(b.len)
+    let seg_start: u64 = 0u64
+    let p: u64 = 0u64
+    let seg_count: u64 = 0u64
+    while p <= b.len {
+        let is_sep = p == b.len || b[p] == 47u8 || b[p] == 92u8
+        if is_sep {
+            let seg_len = p - seg_start
+            if seg_len > 0u64 {
+                let seg = b[seg_start..p]
+                if seg_len == 2u64 && seg[0u64] == 46u8 && seg[1u64] == 46u8 {
+                    fail .Traversal
+                }
+                if !(seg_len == 1u64 && seg[0u64] == 46u8) {
+                    // Block hidden dotfiles/dotdirs (`.env`, `.xgbot`, `.git`, `.ssh`, etc.)
+                    if seg[0u64] == 46u8 {
+                        fail .SensitivePath
+                    }
+                    if seg_count > 0u64 {
+                        normalized.push_byte(47u8)
+                    }
+                    normalized.push_bytes(seg)
+                    seg_count += 1u64
+                }
+            }
+            seg_start = p + 1u64
+        }
+        p += 1u64
+    }
+
+    if seg_count == 0u64 {
+        fail .Empty
+    }
+    let norm_view = normalized.view_of()
+    if is_sensitive_suffix(norm_view) {
+        fail .SensitivePath
+    }
+    normalized.to_str() catch { std.Malformed { .. } => fail .SensitivePath }
+}
+
+priv fn is_sensitive_suffix(p: [u8]) -> bool {
+    let n = p.len
+    if n >= 4u64 && match_ci_at(p, n - 4u64, ".pem") { return true }
+    if n >= 4u64 && match_ci_at(p, n - 4u64, ".key") { return true }
+    if n >= 4u64 && match_ci_at(p, n - 4u64, ".p12") { return true }
+    if contains_ci(p, "secrets") || contains_ci(p, "id_rsa") || contains_ci(p, "id_ed25519") {
+        return true
+    }
+    false
+}
+
+pub fn command_targets_protected_storage(cmd: str) -> bool {
+    let b: [u8] = cmd
+    contains_ci(b, ".xgbot/config.toml")
+        || contains_ci(b, ".xgbot\\config.toml")
+        || contains_ci(b, ".xgbot/secrets")
+        || contains_ci(b, ".xgbot/api-tokens")
+        || contains_ci(b, "/etc/shadow")
+}
+
+/// Two-stage pre-spawn shell command classifier matching XGbot's Default/Strict/Yolo policy.
+pub fn classify_shell_command(cmd: str, mode: PermissionMode) -> ShellVerdict {
+    let trimmed = cmd.trim()
+    if trimmed.is_empty() {
+        return .Block
+    }
+    let b: [u8] = trimmed
+
+    // Stage 1: Hard-blocked catastrophic or credential-exfiltrating patterns (even in YOLO)
+    if command_targets_protected_storage(trimmed)
+        || contains_ci(b, "rm -rf /")
+        || contains_ci(b, "rm -fr /")
+        || contains_ci(b, "mkfs.")
+        || contains_ci(b, "dd if=")
+        || contains_ci(b, ":(){:|:&};:")
+        || contains_ci(b, "shutdown -h")
+        || contains_ci(b, "reboot")
+    {
+        return .Block
+    }
+
+    match mode {
+        .Yolo => .Allow
+        .Strict => .Confirm
+        .Default => {
+            // Stage 2: High-risk commands require HITL approval in Default mode
+            if contains_ci(b, "rm -rf")
+                || contains_ci(b, "rm -r ")
+                || contains_ci(b, "sudo ")
+                || contains_ci(b, "chmod 777")
+                || contains_ci(b, "curl ")
+                || contains_ci(b, "wget ")
+                || contains_ci(b, "git push")
+                || contains_ci(b, "git reset --hard")
+                || contains_ci(b, "| sh")
+                || contains_ci(b, "| bash")
+            {
+                return .Confirm
+            }
+            .Allow
+        }
+    }
+}
+
+/// SSRF host firewall: blocks loopback, RFC1918, cloud metadata (169.254.169.254),
+/// IPv6 private/loopback, and ambiguous numeric/hex IPv4 spellings.
+pub fn is_ssrf_blocked_host(host: str) -> bool {
+    let trimmed = host.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let b: [u8] = trimmed
+    if match_ci_at(b, 0u64, "localhost") && b.len == 9u64 { return true }
+    if contains_ci(b, ".localhost") || contains_ci(b, ".local") || contains_ci(b, ".internal") {
+        return true
+    }
+    // IPv6 loopback / private / link-local
+    if trimmed == "::1" || trimmed == "[::1]" || trimmed == "::" || trimmed == "[::]" {
+        return true
+    }
+    if match_ci_at(b, 0u64, "fe80:") || match_ci_at(b, 0u64, "[fe80:")
+        || match_ci_at(b, 0u64, "fc") || match_ci_at(b, 0u64, "fd")
+        || match_ci_at(b, 0u64, "[fc") || match_ci_at(b, 0u64, "[fd")
+    {
+        return true
+    }
+    // Ambiguous hex/octal/single-integer IPv4 encodings (`0x7f000001`, `2130706433`)
+    if b.len >= 2u64 && b[0u64] == 48u8 && (b[1u64] == 120u8 || b[1u64] == 88u8) {
+        return true
+    }
+    let all_digits = true
+    let k: u64 = 0u64
+    while k < b.len {
+        if !(b[k] >= 48u8 && b[k] <= 57u8) {
+            all_digits = false
+            break
+        }
+        k += 1u64
+    }
+    if all_digits {
+        return true
+    }
+
+    // Standard dotted IPv4 check
+    if match_bytes_at(b, 0u64, "127.")
+        || match_bytes_at(b, 0u64, "10.")
+        || match_bytes_at(b, 0u64, "0.")
+        || match_bytes_at(b, 0u64, "169.254.")
+        || match_bytes_at(b, 0u64, "192.168.")
+    {
+        return true
+    }
+    if match_bytes_at(b, 0u64, "172.") && b.len >= 7u64 {
+        // 172.16.0.0/12 -> second octet 16..=31
+        let d1 = b[4u64]
+        let d2 = b[5u64]
+        if d1 == 49u8 && d2 >= 54u8 && d2 <= 57u8 && b[6u64] == 46u8 { return true }
+        if d1 == 50u8 && d2 >= 48u8 && d2 <= 57u8 && b[6u64] == 46u8 { return true }
+        if d1 == 51u8 && (d2 == 48u8 || d2 == 49u8) && b[6u64] == 46u8 { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_secret_probe(text: str) -> bool {
+    let empty: Vec<str> = []
+    has_any_secret(text, empty.view_of())
+}
+
+test "security: zero-alloc fast path on clean text and single-pass secret redaction" {
+    assert !zero_alloc_secret_probe("Normal assistant output with numbers 12345 and SQL queries.")
+
+    let secrets: Vec<str> = ["my-super-secret-api-key-9999"]
+    let sample = "Auth: Bearer abcdefghijklmnopqrstuvwxyz12345 key=sk-proj-1234567890abcdef1234 raw=my-super-secret-api-key-9999"
+    let clean = redact_secrets(sample, secrets.view_of())
+    assert !clean.contains("my-super-secret-api-key-9999")
+    assert !clean.contains("sk-proj-1234567890abcdef1234")
+    assert !clean.contains("abcdefghijklmnopqrstuvwxyz12345")
+    assert clean.contains("Bearer [REDACTED_SECRET]")
+    assert clean.contains("[REDACTED_SECRET]")
+}
+
+test "security: workspace path jail and credential fence" {
+    assert (try validate_workspace_path("reports/q4.csv")).is_ok()
+    assert (try validate_workspace_path("../etc/passwd")) is .Err(.Traversal)
+    assert (try validate_workspace_path("/etc/passwd")) is .Err(.AbsolutePath)
+    assert (try validate_workspace_path(".env")) is .Err(.SensitivePath)
+    assert (try validate_workspace_path(".xgbot/config.toml")) is .Err(.SensitivePath)
+    assert (try validate_workspace_path("certs/prod.pem")) is .Err(.SensitivePath)
+}
+
+test "security: two-stage shell classifier and SSRF firewall" {
+    assert classify_shell_command("ls -la", .Default) == .Allow
+    assert classify_shell_command("rm -rf dist", .Default) == .Confirm
+    assert classify_shell_command("rm -rf /", .Yolo) == .Block
+    assert classify_shell_command("cat .xgbot/config.toml", .Yolo) == .Block
+    assert classify_shell_command("ls -la", .Strict) == .Confirm
+
+    assert is_ssrf_blocked_host("127.0.0.1")
+    assert is_ssrf_blocked_host("169.254.169.254")
+    assert is_ssrf_blocked_host("172.16.0.1")
+    assert is_ssrf_blocked_host("0x7f000001")
+    assert is_ssrf_blocked_host("2130706433")
+    assert is_ssrf_blocked_host("::1")
+    assert !is_ssrf_blocked_host("api.deepseek.com")
+}

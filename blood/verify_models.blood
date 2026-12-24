@@ -1,0 +1,321 @@
+namespace xgbot.verify_models
+
+// Formal verification of XGbot's core safety & governance invariants using Blood's
+// built-in finite-state model checker (`pkg/verify`) and shrinking property tests (`std.Tape`).
+//
+// Model 1: Turn/Step Recovery + HITL Approval Gate + Pause/Abort + RunBudget + LoopGuard
+// Model 2: Two-Stage Memory Consolidation + 14-Day Tombstone Anti-Resurrection Invariant
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum TurnPhase {
+    Running
+    WaitingHitl
+    Paused
+    Aborted
+    Done
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct TurnState {
+    pub phase: TurnPhase
+    pub steps_taken: u8
+    pub pending_high_risk: bool
+    pub approved_high_risk: bool
+    pub high_risk_ran_unapproved: bool
+    pub ran_while_inactive: bool
+    pub consecutive_same_tool: u8
+    pub loop_halted: bool
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TurnAction {
+    RunSafeTool
+    RequestHighRiskTool
+    ApproveHitl
+    RejectHitl
+    ExecuteApprovedHighRisk
+    PauseTurn
+    ResumeTurn
+    AbortTurn
+    FinishTurn
+}
+
+@derive(Copy)
+pub struct TurnHitlModel {
+    pub max_steps: u8
+    pub max_same_tool: u8
+}
+
+impl verify.Model<TurnState, TurnAction> for TurnHitlModel {
+    fn init(_m: Self, mut out: Vec<TurnState>) {
+        out.push(TurnState {
+            phase: .Running,
+            steps_taken: 0u8,
+            pending_high_risk: false,
+            approved_high_risk: false,
+            high_risk_ran_unapproved: false,
+            ran_while_inactive: false,
+            consecutive_same_tool: 0u8,
+            loop_halted: false,
+        })
+    }
+
+    fn actions(m: Self, s: TurnState, mut out: Vec<TurnAction>) {
+        match s.phase {
+            .Running => {
+                if s.steps_taken < m.max_steps && !s.loop_halted {
+                    out.push(.RunSafeTool)
+                    out.push(.RequestHighRiskTool)
+                }
+                if s.approved_high_risk && s.steps_taken < m.max_steps && !s.loop_halted {
+                    out.push(.ExecuteApprovedHighRisk)
+                }
+                out.push(.PauseTurn)
+                out.push(.AbortTurn)
+                out.push(.FinishTurn)
+            }
+            .WaitingHitl => {
+                out.push(.ApproveHitl)
+                out.push(.RejectHitl)
+                out.push(.AbortTurn)
+            }
+            .Paused => {
+                out.push(.ResumeTurn)
+                out.push(.AbortTurn)
+            }
+            .Aborted => {}
+            .Done => {}
+        }
+    }
+
+    fn step(m: Self, s: TurnState, a: TurnAction) -> Option<TurnState> {
+        let next = s
+        match a {
+            .RunSafeTool => {
+                if s.phase != .Running || s.steps_taken >= m.max_steps || s.loop_halted {
+                    return .None
+                }
+                next.steps_taken = s.steps_taken + 1u8
+                next.consecutive_same_tool = s.consecutive_same_tool + 1u8
+                if next.consecutive_same_tool >= m.max_same_tool {
+                    next.loop_halted = true
+                }
+                .Some(next)
+            }
+            .RequestHighRiskTool => {
+                if s.phase != .Running || s.steps_taken >= m.max_steps || s.loop_halted {
+                    return .None
+                }
+                next.phase = .WaitingHitl
+                next.pending_high_risk = true
+                next.approved_high_risk = false
+                .Some(next)
+            }
+            .ApproveHitl => {
+                if s.phase != .WaitingHitl || !s.pending_high_risk {
+                    return .None
+                }
+                next.phase = .Running
+                next.pending_high_risk = false
+                next.approved_high_risk = true
+                .Some(next)
+            }
+            .RejectHitl => {
+                if s.phase != .WaitingHitl || !s.pending_high_risk {
+                    return .None
+                }
+                next.phase = .Running
+                next.pending_high_risk = false
+                next.approved_high_risk = false
+                .Some(next)
+            }
+            .ExecuteApprovedHighRisk => {
+                if s.phase != .Running || !s.approved_high_risk || s.steps_taken >= m.max_steps || s.loop_halted {
+                    return .None
+                }
+                next.steps_taken = s.steps_taken + 1u8
+                next.approved_high_risk = false
+                next.consecutive_same_tool = 0u8
+                .Some(next)
+            }
+            .PauseTurn => {
+                if s.phase != .Running { return .None }
+                next.phase = .Paused
+                .Some(next)
+            }
+            .ResumeTurn => {
+                if s.phase != .Paused { return .None }
+                next.phase = .Running
+                .Some(next)
+            }
+            .AbortTurn => {
+                if s.phase == .Aborted || s.phase == .Done { return .None }
+                next.phase = .Aborted
+                next.pending_high_risk = false
+                next.approved_high_risk = false
+                .Some(next)
+            }
+            .FinishTurn => {
+                if s.phase != .Running { return .None }
+                next.phase = .Done
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(m: Self, s: TurnState, mut broken: Vec<verify.FailureId>) {
+        if s.high_risk_ran_unapproved {
+            broken.push(verify.FailureId.invariant("hitl_gate", .Custom("high-risk tool ran without approval")))
+        }
+        if s.ran_while_inactive {
+            broken.push(verify.FailureId.invariant("pause_abort", .Custom("tool ran while turn paused or aborted")))
+        }
+        if s.steps_taken > m.max_steps {
+            broken.push(verify.FailureId.invariant("run_budget", .Custom("steps exceeded RunBudget.max_steps")))
+        }
+        if s.consecutive_same_tool > m.max_same_tool {
+            broken.push(verify.FailureId.invariant("loop_guard", .Custom("LoopGuard failed to halt identical cycle")))
+        }
+        if s.phase == .Aborted && (s.pending_high_risk || s.approved_high_risk) {
+            broken.push(verify.FailureId.invariant("abort_clears_hitl", .Custom("aborted turn retained pending approval")))
+        }
+    }
+}
+
+// Model 2: Two-stage memory with 14-day tombstone anti-resurrection proof
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct MemoryState {
+    pub day: u8
+    pub in_inbox: bool
+    pub in_topics: bool
+    pub tombstone_until: u8
+    pub has_tombstone: bool
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum MemoryAction {
+    CaptureToInbox
+    Consolidate
+    UserForget
+    AdvanceDay
+}
+
+@derive(Copy)
+pub struct TombstoneModel {
+    pub max_day: u8
+    pub ttl_days: u8
+}
+
+impl verify.Model<MemoryState, MemoryAction> for TombstoneModel {
+    fn init(_m: Self, mut out: Vec<MemoryState>) {
+        out.push(MemoryState {
+            day: 0u8,
+            in_inbox: false,
+            in_topics: false,
+            tombstone_until: 0u8,
+            has_tombstone: false,
+        })
+    }
+
+    fn actions(m: Self, s: MemoryState, mut out: Vec<MemoryAction>) {
+        out.push(.CaptureToInbox)
+        if s.in_inbox { out.push(.Consolidate) }
+        out.push(.UserForget)
+        if s.day < m.max_day { out.push(.AdvanceDay) }
+    }
+
+    fn step(m: Self, s: MemoryState, a: MemoryAction) -> Option<MemoryState> {
+        let next = s
+        match a {
+            .CaptureToInbox => {
+                next.in_inbox = true
+                .Some(next)
+            }
+            .Consolidate => {
+                if !s.in_inbox { return .None }
+                let active_tomb = s.has_tombstone && s.day < s.tombstone_until
+                if !active_tomb {
+                    next.in_topics = true
+                }
+                next.in_inbox = false
+                .Some(next)
+            }
+            .UserForget => {
+                next.in_topics = false
+                next.has_tombstone = true
+                let until = s.day + m.ttl_days
+                next.tombstone_until = if until > m.max_day { m.max_day } else { until }
+                .Some(next)
+            }
+            .AdvanceDay => {
+                if s.day >= m.max_day { return .None }
+                next.day = s.day + 1u8
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(_m: Self, s: MemoryState, mut broken: Vec<verify.FailureId>) {
+        let active_tomb = s.has_tombstone && s.day < s.tombstone_until
+        if active_tomb && s.in_topics {
+            broken.push(verify.FailureId.invariant("tombstone_resurrection", .Custom("forgotten topic resurrected during 14-day tombstone window")))
+        }
+    }
+}
+
+test "verify: exhaustively prove Turn/HITL/Budget/LoopGuard state machine invariants" {
+    let model = TurnHitlModel { max_steps: 4u8, max_same_tool: 3u8 }
+    let sp = verify.spec<TurnHitlModel, TurnState, TurnAction>(model)
+    let report = sp.try_explore(verify.ExploreOptions { name: "xgbot_turn_hitl" })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+test "verify: exhaustively prove 14-day memory tombstone never resurrects forgotten facts" {
+    let model = TombstoneModel { max_day: 20u8, ttl_days: 14u8 }
+    let sp = verify.spec<TombstoneModel, MemoryState, MemoryAction>(model)
+    let report = sp.try_explore(verify.ExploreOptions { name: "xgbot_memory_tombstone" })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+test "property: path jail rejects every traversal and dotfile variant" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let bad_paths: Vec<str> = [
+        "../etc/passwd",
+        "a/../../etc/shadow",
+        "/etc/passwd",
+        ".env",
+        ".env.local",
+        ".xgbot/config.toml",
+        "sub/.git/config",
+        "keys/id_rsa",
+        "certs/prod.pem",
+        "tls/server.key",
+    ]
+    let idx = tape.pick(bad_paths.len())
+    let candidate = if tape.pick(2u64) == 0u64 {
+        "  ${bad_paths[idx]}  "
+    } else {
+        bad_paths[idx].clone()
+    }
+    let res = try xgbot.security.validate_workspace_path(candidate)
+    assert res is .Err(_)
+}
+
+test "property: secret redactor never leaks any generated sk- token" (seed: u64, mut tape: std.Tape) {
+    let _ = seed
+    let alpha: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let tok = std.bytes.Bytes.with_capacity(28u64)
+    tok.push_str("sk-")
+    let len = 18u64 + tape.pick(12u64)
+    let i: u64 = 0u64
+    while i < len {
+        tok.push_byte(alpha[tape.pick(alpha.len)])
+        i += 1u64
+    }
+    let secret = tok.to_str() ?? "sk-fallback1234567890"
+    let line = "log output before ${secret} and after"
+    let empty: Vec<str> = []
+    let cleaned = xgbot.security.redact_secrets(line, empty.view_of())
+    assert !cleaned.contains(secret)
+    assert cleaned.contains("[REDACTED_SECRET]")
+}

@@ -1,0 +1,73 @@
+namespace xgbot.bench
+
+// Official `blood bench` microbenchmarks (`mut b: std.perf.Bencher -> u64`)
+// measuring XGbot-Blood's zero-GC hot paths directly.
+
+pub fn bench_secret_scan_clean(mut b: std.perf.Bencher) -> u64 {
+    let sample = "Assistant output: Q4 settlement net=3008 CNY, fee=192 CNY, retention=94%, audit verified cleanly without any tokens."
+    let empty: Vec<str> = []
+    let acc: u64 = 0u64
+    while b.step() {
+        if !xgbot.security.has_any_secret(sample, empty.view_of()) {
+            acc = acc.wrapping_add(1u64)
+        }
+    }
+    acc
+}
+
+pub fn bench_secret_redact_hit(mut b: std.perf.Bencher) -> u64 {
+    let sample = "Log line: Authorization: Bearer abcdefghijklmnopqrstuvwxyz1234567890 key=sk-proj-1234567890abcdef123456 end."
+    let secrets: Vec<str> = ["my-configured-provider-secret-9876"]
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        if xgbot.security.redact_secrets_into(sample, secrets.view_of(), mut out) {
+            acc = acc.wrapping_add(out.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_sse_cursor_parse(mut b: std.perf.Bencher) -> u64 {
+    let payload = "{\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Platform fee updated to 6%\",\"reasoning_content\":\"compute\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":240}}"
+    let acc: u64 = 0u64
+    while b.step() {
+        let d = xgbot.sse.parse_llm_sse_data(payload)
+        acc = acc.wrapping_add(d.text.len() + d.output_tokens)
+    }
+    acc
+}
+
+pub fn bench_partial_json_repair(mut b: std.perf.Bencher) -> u64 {
+    let truncated = "{\"path\":\"src/server/router.blood\",\"edits\":[{\"old\":\"foo\",\"new\":\"bar\"},{\"old\":\"baz\",\"new\":\"qux"
+    let acc: u64 = 0u64
+    while b.step() {
+        let repaired = xgbot.sse.repair_partial_json(truncated)
+        acc = acc.wrapping_add(repaired.len())
+    }
+    acc
+}
+
+pub fn bench_sha256_audit_entry(mut b: std.perf.Bencher) -> u64 {
+    let prev = xgbot.audit.GENESIS_HASH
+    let acc: u64 = 0u64
+    while b.step() {
+        let h = xgbot.audit.compute_entry_hash(1u64, 1735000000000i64, "sess-bench", "tool.confirm", "bash:approved", prev)
+        acc = acc.wrapping_add(h.len())
+    }
+    acc
+}
+
+pub fn bench_path_jail_validate(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        if (try xgbot.security.validate_workspace_path("reports/2026/q4_settlement.csv")) is .Ok(p) {
+            acc = acc.wrapping_add(p.len())
+        }
+        if (try xgbot.security.validate_workspace_path("../.xgbot/config.toml")) is .Err(_) {
+            acc = acc.wrapping_add(1u64)
+        }
+    }
+    acc
+}

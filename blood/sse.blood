@@ -1,0 +1,381 @@
+namespace xgbot.sse
+
+// High-throughput zero-reflection streaming SSE parser, partial JSON tool-call
+// argument repairer, and KV-cache byte-stable prefix guard (NanoBot #2463 + XGbot).
+
+@derive(std.Eq, std.Show)
+pub struct SseFrame {
+    pub event: str
+    pub data: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct StreamDelta {
+    pub text: str
+    pub thinking: str
+    pub tool_call_id: str
+    pub tool_name: str
+    pub tool_args_delta: str
+    pub done: bool
+    pub input_tokens: u64
+    pub output_tokens: u64
+}
+
+pub fn StreamDelta.empty() -> StreamDelta {
+    StreamDelta {
+        text: "",
+        thinking: "",
+        tool_call_id: "",
+        tool_name: "",
+        tool_args_delta: "",
+        done: false,
+        input_tokens: 0u64,
+        output_tokens: 0u64,
+    }
+}
+
+pub struct SseBuffer {
+    priv buf: std.bytes.Bytes
+    priv event_name: str
+    priv data_buf: std.bytes.Bytes
+    priv has_data: bool
+}
+
+pub fn SseBuffer.new() -> SseBuffer {
+    SseBuffer {
+        buf: std.bytes.Bytes.with_capacity(4096u64),
+        event_name: "",
+        data_buf: std.bytes.Bytes.with_capacity(4096u64),
+        has_data: false,
+    }
+}
+
+priv fn trim_cr(line: [u8]) -> [u8] {
+    if line.len > 0u64 && line[line.len - 1u64] == 13u8 {
+        line[0u64..(line.len - 1u64)]
+    } else {
+        line
+    }
+}
+
+/// Feeds an arbitrary byte chunk (even 1-byte splits across UTF-8 or CRLF boundaries)
+/// and appends every completed SSE frame into `out`.
+pub fn SseBuffer.feed(mut s: SseBuffer, chunk: [u8], mut out: Vec<SseFrame>) {
+    s.buf.push_bytes(chunk)
+    let raw = s.buf.view_of()
+    let n = raw.len
+    let pos: u64 = 0u64
+    let line_start: u64 = 0u64
+
+    while pos < n {
+        if raw[pos] == 10u8 {
+            let line = trim_cr(raw[line_start..pos])
+            if line.len == 0u64 {
+                if s.has_data {
+                    let data_str = s.data_buf.to_str() ?? ""
+                    out.push(SseFrame {
+                        event: s.event_name.clone(),
+                        data: data_str,
+                    })
+                    s.event_name = ""
+                    s.data_buf.clear()
+                    s.has_data = false
+                }
+            } else if line[0u64] == 58u8 {
+                // SSE comment line (`: keepalive`) — skip
+            } else if line.len >= 5u64
+                && line[0u64] == 100u8
+                && line[1u64] == 97u8
+                && line[2u64] == 116u8
+                && line[3u64] == 97u8
+                && line[4u64] == 58u8
+            {
+                let val_start: u64 = if line.len > 5u64 && line[5u64] == 32u8 { 6u64 } else { 5u64 }
+                if s.has_data {
+                    s.data_buf.push_byte(10u8)
+                }
+                s.data_buf.push_bytes(line[val_start..line.len])
+                s.has_data = true
+            } else if line.len >= 6u64
+                && line[0u64] == 101u8
+                && line[1u64] == 118u8
+                && line[2u64] == 101u8
+                && line[3u64] == 110u8
+                && line[4u64] == 116u8
+                && line[5u64] == 58u8
+            {
+                let val_start: u64 = if line.len > 6u64 && line[6u64] == 32u8 { 7u64 } else { 6u64 }
+                s.event_name = std.text.from_utf8_slice(line[val_start..line.len]) ?? ""
+            }
+            line_start = pos + 1u64
+        }
+        pos += 1u64
+    }
+
+    // Compact remaining partial line without reallocating buffer capacity
+    if line_start > 0u64 {
+        let rem_len = n - line_start
+        if rem_len == 0u64 {
+            s.buf.clear()
+        } else {
+            let tail = std.bytes.Bytes.with_capacity(rem_len)
+            tail.push_bytes(raw[line_start..n])
+            s.buf.clear()
+            s.buf.push_bytes(tail.view_of())
+        }
+    }
+}
+
+pub fn SseBuffer.flush(mut s: SseBuffer, mut out: Vec<SseFrame>) {
+    if s.buf.len() > 0u64 {
+        let nl: [u8] = "\n\n"
+        s.feed(nl, mut out)
+    } else if s.has_data {
+        let data_str = s.data_buf.to_str() ?? ""
+        out.push(SseFrame {
+            event: s.event_name.clone(),
+            data: data_str,
+        })
+        s.event_name = ""
+        s.data_buf.clear()
+        s.has_data = false
+    }
+}
+
+/// Zero-reflection OpenAI Chat Completions & Anthropic Messages SSE JSON delta parser
+/// powered by Blood's `std.json.Cursor` (1.42x faster than simdjson).
+pub fn parse_llm_sse_data(data: str) -> StreamDelta {
+    let trimmed = data.trim()
+    if trimmed.is_empty() {
+        return StreamDelta.empty()
+    }
+    if trimmed == "[DONE]" {
+        let d = StreamDelta.empty()
+        d.done = true
+        return d
+    }
+
+    let d = StreamDelta.empty()
+    let raw: [u8] = trimmed
+    let root = std.json.Cursor.new(raw)
+
+    // 1. OpenAI Chat Completions: choices[0].delta.{content, reasoning_content, tool_calls}
+    let choices_opt = try { root.opt_field("choices")? } catch { std.json.Bad { .. } => .None }
+    if choices_opt is .Some(choices_c) {
+        if (try choices_c.index(0u64)) is .Ok(choice) {
+            let delta_opt = try { choice.opt_field("delta")? } catch { std.json.Bad { .. } => .None }
+            if delta_opt is .Some(delta_c) {
+                d.text = try { delta_c.str_or("content", "")? } catch { std.json.Bad { .. } => "" }
+                d.thinking = try { delta_c.str_or("reasoning_content", "")? } catch { std.json.Bad { .. } => "" }
+                let tcs_opt = try { delta_c.opt_field("tool_calls")? } catch { std.json.Bad { .. } => .None }
+                if tcs_opt is .Some(tcs_c) {
+                    if (try tcs_c.index(0u64)) is .Ok(tc0) {
+                        d.tool_call_id = try { tc0.str_or("id", "")? } catch { std.json.Bad { .. } => "" }
+                        let fn_opt = try { tc0.opt_field("function")? } catch { std.json.Bad { .. } => .None }
+                        if fn_opt is .Some(fn_c) {
+                            d.tool_name = try { fn_c.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+                            d.tool_args_delta = try { fn_c.str_or("arguments", "")? } catch { std.json.Bad { .. } => "" }
+                        }
+                    }
+                }
+            }
+            let fr = try { choice.str_or("finish_reason", "")? } catch { std.json.Bad { .. } => "" }
+            if fr == "stop" || fr == "tool_calls" || fr == "length" {
+                d.done = true
+            }
+        }
+    }
+
+    // 2. Anthropic Messages SSE: type == "content_block_delta" / "message_stop"
+    let ev_type = try { root.str_or("type", "")? } catch { std.json.Bad { .. } => "" }
+    if ev_type == "message_stop" {
+        d.done = true
+    } else if ev_type == "content_block_delta" {
+        let delta_opt = try { root.opt_field("delta")? } catch { std.json.Bad { .. } => .None }
+        if delta_opt is .Some(delta_c) {
+            let txt = try { delta_c.str_or("text", "")? } catch { std.json.Bad { .. } => "" }
+            if !txt.is_empty() { d.text = txt }
+            let th = try { delta_c.str_or("thinking", "")? } catch { std.json.Bad { .. } => "" }
+            if !th.is_empty() { d.thinking = th }
+            let pj = try { delta_c.str_or("partial_json", "")? } catch { std.json.Bad { .. } => "" }
+            if !pj.is_empty() { d.tool_args_delta = pj }
+        }
+    }
+
+    // 3. Usage telemetry (OpenAI / Anthropic)
+    let u_opt = try { root.opt_field("usage")? } catch { std.json.Bad { .. } => .None }
+    if u_opt is .Some(u_c) {
+        let pt = try { u_c.u64_or("prompt_tokens", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+        let ct = try { u_c.u64_or("completion_tokens", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+        let it = try { u_c.u64_or("input_tokens", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+        let ot = try { u_c.u64_or("output_tokens", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+        if pt > 0u64 { d.input_tokens = pt } else if it > 0u64 { d.input_tokens = it }
+        if ct > 0u64 { d.output_tokens = ct } else if ot > 0u64 { d.output_tokens = ot }
+    }
+    d
+}
+
+/// Single-pass O(N) streaming partial JSON repairer for mid-stream tool-call arguments.
+/// Closes open strings, strips trailing dangling commas/colons, and balances `{}` / `[]`.
+pub fn repair_partial_json(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let b: [u8] = trimmed
+    let out = std.bytes.Bytes.with_capacity(b.len + 16u64)
+    let stack: Vec<u8> = Vec.with_capacity(16u64)
+    let in_str = false
+    let esc = false
+    let i: u64 = 0u64
+
+    while i < b.len {
+        let c = b[i]
+        if in_str {
+            if esc {
+                out.push_byte(c)
+                esc = false
+            } else if c == 92u8 {
+                // Only keep backslash if not the very last truncated byte
+                if i + 1u64 < b.len {
+                    out.push_byte(c)
+                    esc = true
+                }
+            } else if c == 34u8 {
+                out.push_byte(c)
+                in_str = false
+            } else {
+                out.push_byte(c)
+            }
+        } else {
+            out.push_byte(c)
+            if c == 34u8 {
+                in_str = true
+            } else if c == 123u8 {
+                stack.push(125u8)
+            } else if c == 91u8 {
+                stack.push(93u8)
+            } else if (c == 125u8 || c == 93u8) && !stack.is_empty() {
+                let _ = stack.pop() catch { std.NotFound { .. } => 0u8 }
+            }
+        }
+        i += 1u64
+    }
+
+    if in_str {
+        out.push_byte(34u8)
+    }
+
+    // Trim trailing whitespace and dangling commas/colons before closing containers
+    let cur = out.view_of()
+    let end_len = cur.len
+    while end_len > 0u64 {
+        let last = cur[end_len - 1u64]
+        if last == 32u8 || last == 9u8 || last == 10u8 || last == 13u8 || last == 44u8 {
+            end_len -= 1u64
+        } else {
+            break
+        }
+    }
+    let final_buf = std.bytes.Bytes.with_capacity(end_len + stack.len() + 8u64)
+    final_buf.push_bytes(cur[0u64..end_len])
+    if end_len > 0u64 && cur[end_len - 1u64] == 58u8 {
+        final_buf.push_str("null")
+    }
+    while !stack.is_empty() {
+        let closer = stack.pop() catch { std.NotFound { .. } => 125u8 }
+        final_buf.push_byte(closer)
+    }
+    final_buf.to_str() ?? "{}"
+}
+
+/// Byte-stable KV-cache prompt prefix guard (inspired by NanoBot #2463 & XGbot).
+/// Freezes system prompt + lexicographically sorted tool names + daily date + memory block
+/// and computes a deterministic SHA-256 fingerprint so cross-turn cache drift is impossible.
+pub struct PrefixGuard {
+    pub frozen_prefix: str
+    pub prefix_hash: str
+}
+
+pub fn PrefixGuard.freeze(
+    system_prompt: str,
+    tool_names: [str],
+    daily_date: str,
+    memory_block: str,
+) -> PrefixGuard {
+    let sorted: Vec<str> = Vec.with_capacity(tool_names.len)
+    let k: u64 = 0u64
+    while k < tool_names.len {
+        sorted.push(tool_names[k].clone())
+        k += 1u64
+    }
+    sorted.sort()
+    let buf = std.bytes.Bytes.with_capacity(
+        system_prompt.len() + memory_block.len() + daily_date.len() + 256u64
+    )
+    buf.push_str(system_prompt)
+    buf.push_str("\n\n<date>")
+    buf.push_str(daily_date)
+    buf.push_str("</date>\n<tools>")
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        if i > 0u64 { buf.push_byte(44u8) }
+        buf.push_str(sorted[i])
+        i += 1u64
+    }
+    buf.push_str("</tools>")
+    if !memory_block.is_empty() {
+        buf.push_str("\n<workspace_memory>\n")
+        buf.push_str(memory_block)
+        buf.push_str("\n</workspace_memory>")
+    }
+    let hash = xgbot.audit.sha256_hex(buf.view_of())
+    let frozen = buf.to_str() ?? ""
+    PrefixGuard {
+        frozen_prefix: frozen,
+        prefix_hash: hash,
+    }
+}
+
+pub fn PrefixGuard.matches(g: PrefixGuard, candidate_prefix: str) -> bool {
+    let cb: [u8] = candidate_prefix
+    xgbot.audit.sha256_hex(cb) == g.prefix_hash
+}
+
+test "sse: parses arbitrary 1-byte split OpenAI and Anthropic streams accurately" {
+    let stream = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"世界\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":45}}\n\ndata: [DONE]\n\n"
+    let raw: [u8] = stream
+    let sb = SseBuffer.new()
+    let frames: Vec<SseFrame> = []
+    let i: u64 = 0u64
+    while i < raw.len {
+        sb.feed(raw[i..(i + 1u64)], mut frames)
+        i += 1u64
+    }
+    assert frames.len() == 3u64
+    let d0 = parse_llm_sse_data(frames[0u64].data)
+    let d1 = parse_llm_sse_data(frames[1u64].data)
+    let d2 = parse_llm_sse_data(frames[2u64].data)
+    assert d0.text == "你好"
+    assert d1.text == "世界"
+    assert d1.done
+    assert d1.input_tokens == 120u64
+    assert d1.output_tokens == 45u64
+    assert d2.done
+}
+
+test "sse: repairs truncated streaming JSON tool arguments in single pass" {
+    let fixed1 = repair_partial_json("{\"path\":\"src/main.blood\",\"content\":\"hello")
+    assert fixed1 == "{\"path\":\"src/main.blood\",\"content\":\"hello\"}"
+    let fixed2 = repair_partial_json("{\"items\":[1,2,")
+    assert fixed2 == "{\"items\":[1,2]}"
+    let fixed3 = repair_partial_json("{\"key\":")
+    assert fixed3 == "{\"key\":null}"
+}
+
+test "sse: KV-cache prefix guard stays byte-stable regardless of tool order" {
+    let g1 = PrefixGuard.freeze("You are XGbot", ["write", "grep", "read"], "2026-12-24", "user prefers Blood")
+    let g2 = PrefixGuard.freeze("You are XGbot", ["read", "write", "grep"], "2026-12-24", "user prefers Blood")
+    assert g1.prefix_hash == g2.prefix_hash
+    assert g1.matches(g2.frozen_prefix)
+}

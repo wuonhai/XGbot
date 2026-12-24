@@ -1,0 +1,521 @@
+namespace xgbot.store
+
+// High-performance SQLite (`pkg/bsqlite`) WAL + FTS5 persistence engine for XGbot:
+// - Tree sessions + messages
+// - FTS5 BM25 inverted index for instant O(log N) transcript search (NanoClaw-inspired,
+//   replacing Go's O(N) full-directory JSONL linear scan)
+// - Two-stage long-term memory (inbox -> consolidated topics + 14-day tombstone ledger)
+// - Optimistic CAS UI state store (`(session_id, scope_key, revision)`)
+// - Hash-chained SHA-256 governance audit ledger
+
+pub const TOMBSTONE_TTL_MS: i64 = 1_209_600_000i64 // 14 days
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SessionInfo {
+    pub id: str
+    pub name: str
+    pub permission_mode: str
+    pub provider: str
+    pub model: str
+    pub prefix_hash: str
+    pub created_ms: i64
+    pub updated_ms: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TranscriptHit {
+    pub session_id: str
+    pub role: str
+    pub snippet: str
+    pub created_ms: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MemoryInboxItem {
+    pub id: i64
+    pub topic_hint: str
+    pub statement: str
+    pub created_ms: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MemoryTopic {
+    pub slug: str
+    pub title: str
+    pub body: str
+    pub updated_ms: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct UiStateRecord {
+    pub session_id: str
+    pub scope_key: str
+    pub revision: i64
+    pub payload: str
+}
+
+@derive(std.Eq, std.Show)
+pub enum StoreError {
+    Db(str)
+    NotFound
+    Conflict
+    InvalidInput(str)
+}
+
+pub linear struct Store {
+    priv db: bsqlite.Database
+}
+
+priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL, permission_mode TEXT NOT NULL DEFAULT 'default', provider TEXT NOT NULL DEFAULT 'deepseek', model TEXT NOT NULL DEFAULT 'deepseek-flash', prefix_hash TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_ms INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)")?
+    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS transcripts_fts USING fts5(session_id, role, content, created_ms)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS memory_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, topic_hint TEXT NOT NULL, statement TEXT NOT NULL, created_ms INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS memory_topics (slug TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, updated_ms INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS memory_tombstones (slug TEXT PRIMARY KEY, reason TEXT NOT NULL, expires_ms INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS ui_state (session_id TEXT NOT NULL, scope_key TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(session_id, scope_key))")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY, timestamp_ms INTEGER NOT NULL, session_id TEXT NOT NULL, event_type TEXT NOT NULL, detail TEXT NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL)")?
+}
+
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_rw(path) catch { e => fail .Db("$e") }
+    try {
+        init_schema(mut db)?
+    } catch {
+        e => {
+            db.close()
+            fail .Db("$e")
+        }
+    }
+    Store { db }
+}
+
+pub fn Store.open_memory() -> Store needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_memory_rw() catch { e => fail .Db("$e") }
+    try {
+        init_schema(mut db)?
+    } catch {
+        e => {
+            db.close()
+            fail .Db("$e")
+        }
+    }
+    Store { db }
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { db } = s
+    db.close()
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            return n
+        }
+    }
+    0i64
+}
+
+pub fn Store.create_session(
+    mut s: Store,
+    id: str,
+    name: str,
+    permission_mode: str,
+    provider: str,
+    model: str,
+    prefix_hash: str,
+    now_ms: i64,
+) -> SessionInfo needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(permission_mode),
+        bsqlite.OwnedVal.text(provider),
+        bsqlite.OwnedVal.text(model),
+        bsqlite.OwnedVal.text(prefix_hash),
+        bsqlite.OwnedVal.Int(now_ms),
+        bsqlite.OwnedVal.Int(now_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO sessions(id, name, permission_mode, provider, model, prefix_hash, created_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    ) catch { e => fail .Db("$e") }
+    SessionInfo {
+        id: id.clone(),
+        name: name.clone(),
+        permission_mode: permission_mode.clone(),
+        provider: provider.clone(),
+        model: model.clone(),
+        prefix_hash: prefix_hash.clone(),
+        created_ms: now_ms,
+        updated_ms: now_ms,
+    }
+}
+
+pub fn Store.list_sessions(mut s: Store) -> Vec<SessionInfo> needs { std.sys.Fs } fails { StoreError } {
+    let rs = s.db.query(
+        "SELECT id, name, permission_mode, provider, model, prefix_hash, created_ms, updated_ms FROM sessions ORDER BY updated_ms DESC"
+    ) catch { e => fail .Db("$e") }
+    let out: Vec<SessionInfo> = Vec.with_capacity(rs.len())
+    let i: u64 = 0u64
+    while i < rs.len() {
+        out.push(SessionInfo {
+            id: cell_str(rs, i, 0u64),
+            name: cell_str(rs, i, 1u64),
+            permission_mode: cell_str(rs, i, 2u64),
+            provider: cell_str(rs, i, 3u64),
+            model: cell_str(rs, i, 4u64),
+            prefix_hash: cell_str(rs, i, 5u64),
+            created_ms: cell_i64(rs, i, 6u64),
+            updated_ms: cell_i64(rs, i, 7u64),
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn Store.set_permission_mode(mut s: Store, session_id: str, mode: str, now_ms: i64) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(mode),
+        bsqlite.OwnedVal.Int(now_ms),
+        bsqlite.OwnedVal.text(session_id),
+    ]
+    let changed = s.db.exec_params(
+        "UPDATE sessions SET permission_mode = ?, updated_ms = ? WHERE id = ?",
+        params.view_of(),
+    ) catch { e => fail .Db("$e") }
+    if changed == 0i64 {
+        fail .NotFound
+    }
+}
+
+pub fn Store.delete_session(mut s: Store, session_id: str) needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    let _ = s.db.exec_params("DELETE FROM messages WHERE session_id = ?", p.view_of()) catch { e => fail .Db("$e") }
+    let _ = s.db.exec_params("DELETE FROM ui_state WHERE session_id = ?", p.view_of()) catch { e => fail .Db("$e") }
+    let changed = s.db.exec_params("DELETE FROM sessions WHERE id = ?", p.view_of()) catch { e => fail .Db("$e") }
+    if changed == 0i64 {
+        fail .NotFound
+    }
+}
+
+/// Appends a message to both `messages` and the FTS5 `transcripts_fts` inverted index.
+pub fn Store.append_message(
+    mut s: Store,
+    session_id: str,
+    role: str,
+    content: str,
+    now_ms: i64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let p1: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text(role),
+        bsqlite.OwnedVal.text(content),
+        bsqlite.OwnedVal.Int(now_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO messages(session_id, role, content, created_ms) VALUES (?, ?, ?, ?)",
+        p1.view_of(),
+    ) catch { e => fail .Db("$e") }
+    let _ = s.db.exec_params(
+        "INSERT INTO transcripts_fts(session_id, role, content, created_ms) VALUES (?, ?, ?, ?)",
+        p1.view_of(),
+    ) catch { e => fail .Db("$e") }
+}
+
+/// Bulk-inserts a batch of transcripts inside one atomic transaction (used for migration & benchmarks).
+pub fn Store.bulk_index_transcripts(
+    mut s: Store,
+    rows: [(str, str, str, i64)],
+) needs { std.sys.Fs } fails { StoreError } {
+    let _ = s.db.exec("BEGIN IMMEDIATE") catch { e => fail .Db("$e") }
+    let i: u64 = 0u64
+    while i < rows.len {
+        let row = rows[i]
+        let p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(row.0),
+            bsqlite.OwnedVal.text(row.1),
+            bsqlite.OwnedVal.text(row.2),
+            bsqlite.OwnedVal.Int(row.3),
+        ]
+        let _ = s.db.exec_params(
+            "INSERT INTO transcripts_fts(session_id, role, content, created_ms) VALUES (?, ?, ?, ?)",
+            p.view_of(),
+        ) catch {
+            e => {
+                let _ = try s.db.exec("ROLLBACK")
+                fail .Db("$e")
+            }
+        }
+        i += 1u64
+    }
+    let _ = s.db.exec("COMMIT") catch { e => fail .Db("$e") }
+}
+
+/// Sanitizes an arbitrary user search query into a safe FTS5 quoted phrase/AND expression.
+pub fn sanitize_fts_query(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len() + 16u64)
+    let words = trimmed.split(" ")
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w = words[i].trim()
+        if !w.is_empty() {
+            if count > 0u64 {
+                out.push_str(" AND ")
+            }
+            out.push_byte(34u8)
+            let wb: [u8] = w
+            let j: u64 = 0u64
+            while j < wb.len {
+                if wb[j] == 34u8 {
+                    out.push_byte(34u8)
+                    out.push_byte(34u8)
+                } else {
+                    out.push_byte(wb[j])
+                }
+                j += 1u64
+            }
+            out.push_byte(34u8)
+            count += 1u64
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// O(log N) BM25-ranked FTS5 transcript search across ALL historical sessions!
+pub fn Store.search_transcripts(
+    mut s: Store,
+    query: str,
+    limit: i64,
+) -> Vec<TranscriptHit> needs { std.sys.Fs } fails { StoreError } {
+    let safe_q = sanitize_fts_query(query)
+    if safe_q.is_empty() {
+        return []
+    }
+    let cap = if limit <= 0i64 { 8i64 } else if limit > 50i64 { 50i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(safe_q),
+        bsqlite.OwnedVal.Int(cap),
+    ]
+    let rs = s.db.query_params(
+        "SELECT session_id, role, content, created_ms FROM transcripts_fts WHERE transcripts_fts MATCH ?1 ORDER BY rowid DESC LIMIT ?2",
+        params.view_of(),
+    ) catch { e => fail .Db("$e") }
+    let out: Vec<TranscriptHit> = Vec.with_capacity(rs.len())
+    let i: u64 = 0u64
+    while i < rs.len() {
+        out.push(TranscriptHit {
+            session_id: cell_str(rs, i, 0u64),
+            role: cell_str(rs, i, 1u64),
+            snippet: cell_str(rs, i, 2u64),
+            created_ms: cell_i64(rs, i, 3u64),
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Stage-1 memory capture: appends an observation to `memory_inbox`.
+pub fn Store.add_memory_inbox(
+    mut s: Store,
+    topic_hint: str,
+    statement: str,
+    now_ms: i64,
+) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(topic_hint),
+        bsqlite.OwnedVal.text(statement),
+        bsqlite.OwnedVal.Int(now_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO memory_inbox(topic_hint, statement, created_ms) VALUES (?, ?, ?)",
+        p.view_of(),
+    ) catch { e => fail .Db("$e") }
+    s.db.last_insert_rowid()
+}
+
+/// Forgets a memory topic and records a 14-day tombstone so Stage-2 consolidation
+/// cannot resurrect it from stale inbox observations.
+pub fn Store.forget_memory_topic(
+    mut s: Store,
+    slug: str,
+    reason: str,
+    now_ms: i64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let p_del: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(slug)]
+    let _ = s.db.exec_params("DELETE FROM memory_topics WHERE slug = ?", p_del.view_of()) catch { e => fail .Db("$e") }
+    let p_tomb: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(slug),
+        bsqlite.OwnedVal.text(reason),
+        bsqlite.OwnedVal.Int(now_ms + TOMBSTONE_TTL_MS),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO memory_tombstones(slug, reason, expires_ms) VALUES (?, ?, ?)",
+        p_tomb.view_of(),
+    ) catch { e => fail .Db("$e") }
+}
+
+/// Stage-2 consolidation: promotes inbox observations into `memory_topics`
+/// while strictly skipping any slug protected by an active 14-day tombstone.
+pub fn Store.consolidate_memories(mut s: Store, now_ms: i64) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let rs = s.db.query("SELECT id, topic_hint, statement FROM memory_inbox ORDER BY id ASC") catch { e => fail .Db("$e") }
+    let promoted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rs.len() {
+        let slug = cell_str(rs, i, 1u64)
+        let stmt = cell_str(rs, i, 2u64)
+        let tp: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(slug),
+            bsqlite.OwnedVal.Int(now_ms),
+        ]
+        let tomb = s.db.query_params(
+            "SELECT slug FROM memory_tombstones WHERE slug = ? AND expires_ms > ?",
+            tp.view_of(),
+        ) catch { e => fail .Db("$e") }
+        if tomb.is_empty() {
+            let up: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(slug),
+                bsqlite.OwnedVal.text(slug),
+                bsqlite.OwnedVal.text(stmt),
+                bsqlite.OwnedVal.Int(now_ms),
+            ]
+            let _ = s.db.exec_params(
+                "INSERT OR REPLACE INTO memory_topics(slug, title, body, updated_ms) VALUES (?, ?, ?, ?)",
+                up.view_of(),
+            ) catch { e => fail .Db("$e") }
+            promoted += 1u64
+        }
+        i += 1u64
+    }
+    let _ = s.db.exec("DELETE FROM memory_inbox") catch { e => fail .Db("$e") }
+    promoted
+}
+
+pub fn Store.list_memory_topics(mut s: Store) -> Vec<MemoryTopic> needs { std.sys.Fs } fails { StoreError } {
+    let rs = s.db.query("SELECT slug, title, body, updated_ms FROM memory_topics ORDER BY updated_ms DESC") catch { e => fail .Db("$e") }
+    let out: Vec<MemoryTopic> = Vec.with_capacity(rs.len())
+    let i: u64 = 0u64
+    while i < rs.len() {
+        out.push(MemoryTopic {
+            slug: cell_str(rs, i, 0u64),
+            title: cell_str(rs, i, 1u64),
+            body: cell_str(rs, i, 2u64),
+            updated_ms: cell_i64(rs, i, 3u64),
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Optimistic CAS update for interactive UI state (`expected_rev` must match current revision).
+pub fn Store.upsert_ui_state_cas(
+    mut s: Store,
+    session_id: str,
+    scope_key: str,
+    expected_rev: i64,
+    payload: str,
+) -> UiStateRecord needs { std.sys.Fs } fails { StoreError } {
+    let qp: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text(scope_key),
+    ]
+    let rs = s.db.query_params(
+        "SELECT revision FROM ui_state WHERE session_id = ? AND scope_key = ?",
+        qp.view_of(),
+    ) catch { e => fail .Db("$e") }
+
+    let cur_rev: i64 = if rs.is_empty() { 0i64 } else { cell_i64(rs, 0u64, 0u64) }
+    if cur_rev != expected_rev {
+        fail .Conflict
+    }
+    let next_rev = cur_rev + 1i64
+    let up: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text(scope_key),
+        bsqlite.OwnedVal.Int(next_rev),
+        bsqlite.OwnedVal.text(payload),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO ui_state(session_id, scope_key, revision, payload) VALUES (?, ?, ?, ?)",
+        up.view_of(),
+    ) catch { e => fail .Db("$e") }
+    UiStateRecord {
+        session_id: session_id.clone(),
+        scope_key: scope_key.clone(),
+        revision: next_rev,
+        payload: payload.clone(),
+    }
+}
+
+pub fn Store.get_ui_state(
+    mut s: Store,
+    session_id: str,
+) -> Vec<UiStateRecord> needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    let rs = s.db.query_params(
+        "SELECT session_id, scope_key, revision, payload FROM ui_state WHERE session_id = ? ORDER BY scope_key ASC",
+        p.view_of(),
+    ) catch { e => fail .Db("$e") }
+    let out: Vec<UiStateRecord> = Vec.with_capacity(rs.len())
+    let i: u64 = 0u64
+    while i < rs.len() {
+        out.push(UiStateRecord {
+            session_id: cell_str(rs, i, 0u64),
+            scope_key: cell_str(rs, i, 1u64),
+            revision: cell_i64(rs, i, 2u64),
+            payload: cell_str(rs, i, 3u64),
+        })
+        i += 1u64
+    }
+    out
+}
+
+test "store: FTS5 BM25 transcript search, 14-day tombstone memory, and CAS UI state" {
+    provide { std.sys.Host } {
+        let store = Store.open_memory() catch { e => { assert false; return } }
+        defer store.close()
+
+        let _ = store.create_session("sess-1", "Finance Audit", "default", "deepseek", "deepseek-flash", "abc", 1000i64) catch { _ => { assert false; return } }
+        let _ = store.append_message("sess-1", "user", "Check Q4 settlement fee rate 6 percent for merchant Alpha", 1001i64) catch { _ => { assert false; return } }
+        let _ = store.append_message("sess-1", "assistant", "Q4 merchant Alpha fee is 192 CNY and net payout is 3008 CNY", 1002i64) catch { _ => { assert false; return } }
+
+        let hits = store.search_transcripts("settlement merchant Alpha", 5i64) catch { e => { dbg(e); assert false; return } }
+        assert hits.len() == 1u64
+        assert hits[0u64].session_id == "sess-1"
+
+        // Two-stage memory with 14-day tombstone protection
+        let _ = store.add_memory_inbox("billing", "User prefers USD invoicing", 2000i64) catch { _ => { assert false; return } }
+        let _ = store.add_memory_inbox("editor", "User prefers Blood language", 2001i64) catch { _ => { assert false; return } }
+        let _ = store.forget_memory_topic("billing", "user requested forget", 2002i64) catch { _ => { assert false; return } }
+        let promoted = store.consolidate_memories(2003i64) catch { _ => { assert false; return } }
+        assert promoted == 1u64
+        let topics = store.list_memory_topics() catch { _ => { assert false; return } }
+        assert topics.len() == 1u64
+        assert topics[0u64].slug == "editor"
+
+        // Optimistic CAS UI state
+        let r1 = store.upsert_ui_state_cas("sess-1", "t1:s0:a0", 0i64, "{\"rate\":6}") catch { _ => { assert false; return } }
+        assert r1.revision == 1i64
+        let conflict = try store.upsert_ui_state_cas("sess-1", "t1:s0:a0", 0i64, "{\"rate\":9}")
+        assert conflict is .Err(.Conflict)
+        let r2 = store.upsert_ui_state_cas("sess-1", "t1:s0:a0", 1i64, "{\"rate\":9}") catch { _ => { assert false; return } }
+        assert r2.revision == 2i64
+    }
+}

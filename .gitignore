@@ -19,3 +19,10 @@ evals/.cache/
 .promptfoo/
 **/__pycache__/
 *.pyc
+blood/.blood/
+blood/xgbot-blood
+blood/xgbot-blood-stripped
+web_astryx/node_modules/
+web_astryx/dist/
+baseline_rust/
+

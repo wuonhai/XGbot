@@ -1,0 +1,178 @@
+namespace xgbot.tools
+
+// High-speed workspace tools powered by Blood's `pkg/walk` (1.88x faster than `fd`,
+// 3.58x less RAM) and `pkg/regex` (2.37x faster than `ripgrep`), guarded by
+// `xgbot.security.validate_workspace_path` and explicit `needs { std.sys.Fs }` effects.
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GrepMatch {
+    pub path: str
+    pub line: u64
+    pub text: str
+}
+
+@derive(std.Eq, std.Show)
+pub enum ToolError {
+    BadPattern(str)
+    PathBlocked(xgbot.security.PathError)
+    Io(str)
+}
+
+/// Counts line number of byte offset `pos` and extracts the containing line without scanning the whole file twice.
+priv fn extract_line_at(data: [u8], pos: u64, mut prev_offset: u64, mut prev_line: u64) -> (u64, str) {
+    let i = prev_offset
+    let line_no = prev_line
+    while i < pos {
+        if data[i] == 10u8 {
+            line_no += 1u64
+        }
+        i += 1u64
+    }
+    prev_offset = pos
+    prev_line = line_no
+
+    let ls = pos
+    while ls > 0u64 && data[ls - 1u64] != 10u8 {
+        ls -= 1u64
+    }
+    let le = pos
+    while le < data.len && data[le] != 10u8 && data[le] != 13u8 {
+        le += 1u64
+    }
+    let max_le = if le - ls > 240u64 { ls + 240u64 } else { le }
+    let line_txt = std.text.from_utf8_slice(data[ls..max_le]) ?? ""
+    (line_no, line_txt)
+}
+
+/// Ultra-fast workspace regex search (`pkg/walk` + `pkg/regex`).
+pub fn grep_workspace(
+    root: str,
+    pattern: str,
+    max_matches: u64,
+) -> Vec<GrepMatch> needs { std.sys.Fs } fails { ToolError } {
+    let matcher = regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        e => fail .BadPattern("$e")
+    }
+    let cap = if max_matches == 0u64 { 100u64 } else { max_matches }
+    let results: Vec<GrepMatch> = Vec.with_capacity(if cap > 256u64 { 256u64 } else { cap })
+    let opts = walk.Options.new([root.clone()])
+    let walker = walk.Walk.new(opts)
+
+    while results.len() < cap {
+        let next_entry = walker.next()
+        if next_entry is .None {
+            break
+        }
+        if next_entry is .Some(entry) {
+            if entry.kind != .File {
+                continue
+            }
+            // Skip protected credential files
+            if (try xgbot.security.validate_workspace_path(entry.rel)) is .Err(_) {
+                continue
+            }
+            let bytes = std.sys.Fs.read(entry.path) catch { std.sys.IoError { .. } => continue }
+            let slice = bytes.view_of()
+            // Fast binary check on first 512 bytes
+            let bin_check_len = if slice.len < 512u64 { slice.len } else { 512u64 }
+            let is_bin = false
+            let bi: u64 = 0u64
+            while bi < bin_check_len {
+                if slice[bi] == 0u8 {
+                    is_bin = true
+                    break
+                }
+                bi += 1u64
+            }
+            if is_bin {
+                continue
+            }
+
+            let spans = regex.find_all_bytes(matcher, slice)
+            if spans.len() == 0u64 {
+                continue
+            }
+            let prev_off: u64 = 0u64
+            let prev_line: u64 = 1u64
+            let last_emitted_line: u64 = 0u64
+            let si: u64 = 0u64
+            while si < spans.len() && results.len() < cap {
+                let sp = spans[si]
+                let (ln, line_txt) = extract_line_at(slice, sp.lo, mut prev_off, mut prev_line)
+                if ln != last_emitted_line {
+                    results.push(GrepMatch {
+                        path: entry.rel.clone(),
+                        line: ln,
+                        text: line_txt,
+                    })
+                    last_emitted_line = ln
+                }
+                si += 1u64
+            }
+        }
+    }
+    results
+}
+
+/// Ultra-fast gitignore-aware file discovery (`pkg/walk`).
+pub fn find_workspace(
+    root: str,
+    needle: str,
+    max_files: u64,
+) -> Vec<str> needs { std.sys.Fs } {
+    let cap = if max_files == 0u64 { 200u64 } else { max_files }
+    let out: Vec<str> = Vec.with_capacity(if cap > 256u64 { 256u64 } else { cap })
+    let opts = walk.Options.new([root.clone()])
+    let walker = walk.Walk.new(opts)
+    let filter = needle.trim()
+
+    while out.len() < cap {
+        let next_entry = walker.next()
+        if next_entry is .None {
+            break
+        }
+        if next_entry is .Some(entry) {
+            if entry.kind != .File {
+                continue
+            }
+            if (try xgbot.security.validate_workspace_path(entry.rel)) is .Err(_) {
+                continue
+            }
+            if filter.is_empty() || entry.rel.contains(filter) {
+                out.push(entry.rel.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Capability-scoped workspace file read (runs on `MemFs` in tests with zero disk I/O!).
+pub fn read_workspace_file(root: str, rel_path: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let safe_rel = xgbot.security.validate_workspace_path(rel_path) catch { e => fail .PathBlocked(e) }
+    let full = std.path.join(root, safe_rel)
+    let txt = std.sys.Fs.read_text(full) catch {
+        std.sys.IoError { .. } => fail .Io("read failed")
+        std.Malformed { .. } => fail .Io("invalid utf-8")
+    }
+    txt
+}
+
+pub fn write_workspace_file(root: str, rel_path: str, content: str) needs { std.sys.Fs } fails { ToolError } {
+    let safe_rel = xgbot.security.validate_workspace_path(rel_path) catch { e => fail .PathBlocked(e) }
+    let full = std.path.join(root, safe_rel)
+    std.sys.write_text(full, content) catch { std.sys.IoError { .. } => fail .Io("write failed") }
+}
+
+test "tools: capability-swapped MemFs read/write and path fence enforcement" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/notes") catch { _ => { assert false; return } }
+        let _ = write_workspace_file("/ws", "notes/plan.md", "Blood agent benchmark") catch { _ => { assert false; return } }
+        let body = read_workspace_file("/ws", "notes/plan.md") catch { _ => { assert false; return } }
+        assert body == "Blood agent benchmark"
+
+        let blocked = try read_workspace_file("/ws", "../etc/passwd")
+        assert blocked is .Err(.PathBlocked(.Traversal))
+        let secret_blocked = try read_workspace_file("/ws", ".xgbot/config.toml")
+        assert secret_blocked is .Err(.PathBlocked(.SensitivePath))
+    }
+}

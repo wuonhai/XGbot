@@ -1,0 +1,213 @@
+namespace xgbot
+
+// XGbot-Blood CLI entrypoint:
+//   xgbot serve [--port 3000 --cwd . --db .xgbot/xgbot_blood.db --web-dir web_astryx/dist]
+//   xgbot grep <pattern> <dir> [limit]
+//   xgbot find <dir> [filter]
+//   xgbot bench-fts <db_path> <num_docs> <query> [iters]
+//   xgbot bench-redact <iters>
+//   xgbot bench-sse <iters>
+
+priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+        "xgbot (Blood 0.0.22 zero-GC personal agent)\nCommands:\n  serve [--port N] [--cwd DIR] [--db PATH] [--web-dir DIR]\n  grep <pattern> <dir> [limit]\n  find <dir> [filter]\n  bench-fts <db_path> <num_docs> <query> [iters]\n  bench-redact <iters>\n  bench-sse <iters>\n"
+    )?
+}
+
+priv fn run_serve(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
+    let cfg = xgbot.server.ServerConfig {}
+    let i: u64 = 1u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--port" && i + 1u64 < args.len {
+            let p = std.num.parse_u64(args[i + 1u64]) ?? 3000u64
+            cfg.port = p.to_u16()
+            i += 2u64
+        } else if a == "--cwd" && i + 1u64 < args.len {
+            cfg.cwd = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--db" && i + 1u64 < args.len {
+            cfg.db_path = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--web-dir" && i + 1u64 < args.len {
+            cfg.web_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--provider" && i + 1u64 < args.len {
+            cfg.provider = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--model" && i + 1u64 < args.len {
+            cfg.model = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    // Ensure DB parent directory exists
+    if (try std.path.parent(cfg.db_path)) is .Ok(parent_dir) {
+        if !parent_dir.is_empty() && parent_dir != "." {
+            let _ = try std.sys.Fs.make_dir_all(parent_dir)
+        }
+    }
+
+    let port = cfg.port
+    std.sys.Stdio.eprintln("xgbot-blood listening on http://127.0.0.1:${port} (zero-GC, bsqlite FTS5, web=${cfg.web_dir})")
+    provide { xgbot.server.LiveRuntime(cfg), xgbot.server.XgbotApp } {
+        http.serve_with(port, http.ServeOptions { addr: http.LOOPBACK }, { _ => .Continue })?
+    }
+    0u8
+}
+
+priv fn run_grep(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len < 3u64 {
+        std.sys.Stdio.eprintln("usage: xgbot grep <pattern> <dir> [limit]")
+        return 2u8
+    }
+    let pat = args[1u64]
+    let dir = args[2u64]
+    let lim = if args.len >= 4u64 { std.num.parse_u64(args[3u64]) ?? 500u64 } else { 500u64 }
+    let t0 = std.sys.Clock.now()
+    let matches = xgbot.tools.grep_workspace(dir, pat, lim) catch {
+        e => {
+            std.sys.Stdio.eprintln("grep error: $e")
+            return 1u8
+        }
+    }
+    let elapsed_us = (std.sys.Clock.now() - t0) / 1000u64
+    std.sys.Stdio.write_out("{\"count\":${matches.len()},\"elapsed_us\":${elapsed_us}}\n")?
+    0u8
+}
+
+priv fn run_find(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len < 2u64 {
+        std.sys.Stdio.eprintln("usage: xgbot find <dir> [filter]")
+        return 2u8
+    }
+    let dir = args[1u64]
+    let needle = if args.len >= 3u64 { args[2u64] } else { "" }
+    let t0 = std.sys.Clock.now()
+    let files = xgbot.tools.find_workspace(dir, needle, 10000u64)
+    let elapsed_us = (std.sys.Clock.now() - t0) / 1000u64
+    std.sys.Stdio.write_out("{\"count\":${files.len()},\"elapsed_us\":${elapsed_us}}\n")?
+    0u8
+}
+
+priv fn run_bench_fts(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let db_path = if args.len >= 2u64 { args[1u64] } else { "/tmp/xgbot_fts_bench.db" }
+    let num_docs = if args.len >= 3u64 { std.num.parse_u64(args[2u64]) ?? 2000u64 } else { 2000u64 }
+    let query = if args.len >= 4u64 { args[3u64] } else { "settlement merchant alpha" }
+    let iters = if args.len >= 5u64 { std.num.parse_u64(args[4u64]) ?? 100u64 } else { 100u64 }
+
+    let store = xgbot.store.Store.open(db_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("db open failed: $e")
+            return 1u8
+        }
+    }
+    defer store.close()
+
+    // Populate N historical turns if requested (> 0)
+    let t_idx0 = std.sys.Clock.now()
+    if num_docs > 0u64 {
+        let rows: Vec<(str, str, str, i64)> = Vec.with_capacity(num_docs)
+        let i: u64 = 0u64
+        while i < num_docs {
+            let sid = "sess-${i / 20u64}"
+            let txt = if i % 250u64 == 7u64 {
+                "Turn ${i}: Q4 settlement fee audit for merchant alpha net payout 3008 CNY rate 6 percent"
+            } else {
+                "Turn ${i}: routine workspace check compiling module ${i} with latency telemetry and status ok"
+            }
+            rows.push((sid, "assistant", txt, 1735000000000i64 + i.to_i64()))
+            i += 1u64
+        }
+        store.bulk_index_transcripts(rows.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("bulk index failed: $e")
+                return 1u8
+            }
+        }
+    }
+    let idx_us = (std.sys.Clock.now() - t_idx0) / 1000u64
+
+    let t_q0 = std.sys.Clock.now()
+    let total_hits: u64 = 0u64
+    let r: u64 = 0u64
+    while r < iters {
+        let hits = store.search_transcripts(query, 8i64) catch { _ => [] }
+        total_hits += hits.len()
+        r += 1u64
+    }
+    let q_total_us = (std.sys.Clock.now() - t_q0) / 1000u64
+    let q_avg_us = if iters > 0u64 { q_total_us / iters } else { 0u64 }
+    std.sys.Stdio.write_out("{\"docs\":${num_docs},\"index_us\":${idx_us},\"iters\":${iters},\"total_hits\":${total_hits},\"query_total_us\":${q_total_us},\"query_avg_us\":${q_avg_us}}\n")?
+    0u8
+}
+
+priv fn run_bench_redact(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let iters = if args.len >= 2u64 { std.num.parse_u64(args[1u64]) ?? 50000u64 } else { 50000u64 }
+    let sample = "Tool output: Authorization: Bearer abcdefghijklmnopqrstuvwxyz1234567890 key=sk-proj-1234567890abcdef123456 custom=my-configured-provider-secret-9876 done."
+    let secrets: Vec<str> = ["my-configured-provider-secret-9876"]
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let t0 = std.sys.Clock.now()
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < iters {
+        out.clear()
+        if xgbot.security.redact_secrets_into(sample, secrets.view_of(), mut out) {
+            acc += out.len()
+        }
+        i += 1u64
+    }
+    let elapsed_us = (std.sys.Clock.now() - t0) / 1000u64
+    std.sys.Stdio.write_out("{\"iters\":${iters},\"elapsed_us\":${elapsed_us},\"checksum\":${acc}}\n")?
+    0u8
+}
+
+priv fn run_bench_sse(args: [str]) -> u8 needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let iters = if args.len >= 2u64 { std.num.parse_u64(args[1u64]) ?? 50000u64 } else { 50000u64 }
+    let payload = "{\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Platform fee updated to 6%\",\"reasoning_content\":\"compute\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":240}}"
+    let t0 = std.sys.Clock.now()
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < iters {
+        let d = xgbot.sse.parse_llm_sse_data(payload)
+        acc += d.text.len() + d.output_tokens
+        i += 1u64
+    }
+    let elapsed_us = (std.sys.Clock.now() - t0) / 1000u64
+    std.sys.Stdio.write_out("{\"iters\":${iters},\"elapsed_us\":${elapsed_us},\"checksum\":${acc}}\n")?
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let cmd = if args.len() > 0u64 { args[0u64] } else { "serve" }
+    try {
+        if cmd == "serve" {
+            return run_serve(args.view_of())?
+        } else if cmd == "grep" {
+            return run_grep(args.view_of())?
+        } else if cmd == "find" {
+            return run_find(args.view_of())?
+        } else if cmd == "bench-fts" {
+            return run_bench_fts(args.view_of())?
+        } else if cmd == "bench-redact" {
+            return run_bench_redact(args.view_of())?
+        } else if cmd == "bench-sse" {
+            return run_bench_sse(args.view_of())?
+        } else {
+            print_usage()?
+            return 0u8
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("xgbot io error")
+            1u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("xgbot route conflict")
+            1u8
+        }
+    }
+}

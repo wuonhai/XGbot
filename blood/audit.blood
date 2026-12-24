@@ -1,0 +1,170 @@
+namespace xgbot.audit
+
+// Tamper-evident SHA-256 hash-chained governance audit ledger.
+// Pure Blood with zero GC overhead, deterministic hex encoding, and O(N) chain verification.
+
+pub const GENESIS_HASH: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AuditEntry {
+    pub seq: u64
+    pub timestamp_ms: i64
+    pub session_id: str
+    pub event_type: str
+    pub detail: str
+    pub prev_hash: str
+    pub entry_hash: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AuditVerifyReport {
+    pub valid: bool
+    pub count: u64
+    pub broken_at: Option<u64>
+    pub head_hash: str
+}
+
+pub fn hex_encode_32(digest: [u8; 32]) -> str {
+    let hex: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let byte = digest[i]
+        out.push_byte(hex[(byte >> 4u8).to_u64()])
+        out.push_byte(hex[(byte & 15u8).to_u64()])
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    hex_encode_32(std.crypto.sha256(data))
+}
+
+pub fn compute_entry_hash(
+    seq: u64,
+    timestamp_ms: i64,
+    session_id: str,
+    event_type: str,
+    detail: str,
+    prev_hash: str,
+) -> str {
+    let buf = std.bytes.Bytes.with_capacity(128u64 + session_id.len() + event_type.len() + detail.len())
+    buf.push_u64(seq)
+    buf.push_byte(124u8)
+    buf.push_i64(timestamp_ms)
+    buf.push_byte(124u8)
+    buf.push_str(session_id)
+    buf.push_byte(124u8)
+    buf.push_str(event_type)
+    buf.push_byte(124u8)
+    buf.push_str(detail)
+    buf.push_byte(124u8)
+    buf.push_str(prev_hash)
+    sha256_hex(buf.view_of())
+}
+
+pub struct AuditLedger {
+    pub entries: Vec<AuditEntry>
+    pub head_hash: str
+}
+
+pub fn AuditLedger.new() -> AuditLedger {
+    AuditLedger {
+        entries: [],
+        head_hash: GENESIS_HASH,
+    }
+}
+
+pub fn AuditLedger.append(
+    mut l: AuditLedger,
+    timestamp_ms: i64,
+    session_id: str,
+    event_type: str,
+    detail: str,
+) -> AuditEntry {
+    let seq = l.entries.len() + 1u64
+    let prev = l.head_hash.clone()
+    let hash = compute_entry_hash(seq, timestamp_ms, session_id, event_type, detail, prev)
+    let entry = AuditEntry {
+        seq,
+        timestamp_ms,
+        session_id: session_id.clone(),
+        event_type: event_type.clone(),
+        detail: detail.clone(),
+        prev_hash: prev,
+        entry_hash: hash.clone(),
+    }
+    l.head_hash = hash
+    l.entries.push(entry.clone())
+    entry
+}
+
+pub fn verify_entries(entries: [AuditEntry]) -> AuditVerifyReport {
+    let expected_prev = GENESIS_HASH
+    let i: u64 = 0u64
+    while i < entries.len {
+        let e = entries[i]
+        if e.seq != i + 1u64 || e.prev_hash != expected_prev {
+            return AuditVerifyReport {
+                valid: false,
+                count: entries.len,
+                broken_at: .Some(i),
+                head_hash: expected_prev,
+            }
+        }
+        let recomputed = compute_entry_hash(
+            e.seq,
+            e.timestamp_ms,
+            e.session_id,
+            e.event_type,
+            e.detail,
+            e.prev_hash,
+        )
+        if recomputed != e.entry_hash {
+            return AuditVerifyReport {
+                valid: false,
+                count: entries.len,
+                broken_at: .Some(i),
+                head_hash: expected_prev,
+            }
+        }
+        expected_prev = e.entry_hash.clone()
+        i += 1u64
+    }
+    AuditVerifyReport {
+        valid: true,
+        count: entries.len,
+        broken_at: .None,
+        head_hash: expected_prev,
+    }
+}
+
+test "audit: sha256 hash chain verifies intact ledger and catches 1-byte tamper" {
+    let ledger = AuditLedger.new()
+    let _ = ledger.append(1700000001000i64, "s-1", "permission.mode", "default->strict")
+    let _ = ledger.append(1700000002000i64, "s-1", "tool.confirm", "bash:approved")
+    let _ = ledger.append(1700000003000i64, "s-1", "memory.forget", "topic:billing")
+
+    let ok = verify_entries(ledger.entries.view_of())
+    assert ok.valid
+    assert ok.count == 3u64
+    assert ok.broken_at is .None
+
+    // Tamper 1 byte in entry #2
+    let tampered = ledger.entries
+    let bad_entry = tampered[1u64].clone()
+    let mod_entry = AuditEntry {
+        seq: bad_entry.seq,
+        timestamp_ms: bad_entry.timestamp_ms,
+        session_id: bad_entry.session_id,
+        event_type: bad_entry.event_type,
+        detail: "bash:rejected",
+        prev_hash: bad_entry.prev_hash,
+        entry_hash: bad_entry.entry_hash,
+    }
+    tampered[1u64] = mod_entry
+    let bad = verify_entries(tampered.view_of())
+    assert !bad.valid
+    assert bad.broken_at == .Some(1u64)
+}
