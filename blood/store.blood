@@ -54,6 +54,35 @@ pub struct UiStateRecord {
     pub payload: str
 }
 
+@derive(std.Json, std.Eq, std.Show)
+pub struct MessageRecord {
+    pub id: i64
+    pub session_id: str
+    pub role: str
+    pub content: str
+    pub created_ms: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TaskRecord {
+    pub id: str
+    pub title: str
+    pub session_id: str
+    pub status: str
+    pub summary: str
+    pub created_ms: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ScheduleRecord {
+    pub id: str
+    pub name: str
+    pub cron: str
+    pub prompt: str
+    pub enabled: bool
+    pub last_run_ms: i64
+}
+
 @derive(std.Eq, std.Show)
 pub enum StoreError {
     Db(str)
@@ -76,6 +105,9 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqli
     let _ = db.exec("CREATE TABLE IF NOT EXISTS memory_tombstones (slug TEXT PRIMARY KEY, reason TEXT NOT NULL, expires_ms INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS ui_state (session_id TEXT NOT NULL, scope_key TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(session_id, scope_key))")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS audit_log (seq INTEGER PRIMARY KEY, timestamp_ms INTEGER NOT NULL, session_id TEXT NOT NULL, event_type TEXT NOT NULL, detail TEXT NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS kv_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, session_id TEXT NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL, created_ms INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS schedules (id TEXT PRIMARY KEY, name TEXT NOT NULL, cron TEXT NOT NULL, prompt TEXT NOT NULL, enabled INTEGER NOT NULL, last_run_ms INTEGER NOT NULL)")?
 }
 
 pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { StoreError } {
@@ -485,6 +517,210 @@ pub fn Store.get_ui_state(
         i += 1u64
     }
     out
+}
+
+pub fn Store.list_messages(
+    mut s: Store,
+    session_id: str,
+    limit: i64,
+) -> Vec<MessageRecord> needs { std.sys.Fs } fails { StoreError } {
+    let cap = if limit <= 0i64 { 200i64 } else if limit > 500i64 { 500i64 } else { limit }
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.Int(cap),
+    ]
+    let rs = s.db.query_params(
+        "SELECT id, session_id, role, content, created_ms FROM messages WHERE session_id = ?1 ORDER BY id ASC LIMIT ?2",
+        p.view_of(),
+    ) catch { e => fail .Db("$e") }
+    let out: Vec<MessageRecord> = Vec.with_capacity(rs.len())
+    let i: u64 = 0u64
+    while i < rs.len() {
+        out.push(MessageRecord {
+            id: cell_i64(rs, i, 0u64),
+            session_id: cell_str(rs, i, 1u64),
+            role: cell_str(rs, i, 2u64),
+            content: cell_str(rs, i, 3u64),
+            created_ms: cell_i64(rs, i, 4u64),
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn Store.list_memory_inbox(
+    mut s: Store,
+) -> Vec<MemoryInboxItem> needs { std.sys.Fs } fails { StoreError } {
+    let rs = s.db.query("SELECT id, topic_hint, statement, created_ms FROM memory_inbox ORDER BY id DESC LIMIT 100") catch {
+        e => fail .Db("$e")
+    }
+    let out: Vec<MemoryInboxItem> = Vec.with_capacity(rs.len())
+    let i: u64 = 0u64
+    while i < rs.len() {
+        out.push(MemoryInboxItem {
+            id: cell_i64(rs, i, 0u64),
+            topic_hint: cell_str(rs, i, 1u64),
+            statement: cell_str(rs, i, 2u64),
+            created_ms: cell_i64(rs, i, 3u64),
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn Store.delete_memory_inbox(
+    mut s: Store,
+    id: i64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(id)]
+    let _ = s.db.exec_params("DELETE FROM memory_inbox WHERE id = ?1", p.view_of()) catch {
+        e => fail .Db("$e")
+    }
+}
+
+pub fn Store.get_setting(
+    mut s: Store,
+    key: str,
+) -> Option<str> needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(key)]
+    let rs = s.db.query_params("SELECT value FROM kv_settings WHERE key = ?1", p.view_of()) catch {
+        e => fail .Db("$e")
+    }
+    if rs.is_empty() {
+        return .None
+    }
+    .Some(cell_str(rs, 0u64, 0u64))
+}
+
+pub fn Store.put_setting(
+    mut s: Store,
+    key: str,
+    val: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.text(val),
+    ]
+    let _ = s.db.exec_params("INSERT OR REPLACE INTO kv_settings(key, value) VALUES (?1, ?2)", p.view_of()) catch {
+        e => fail .Db("$e")
+    }
+}
+
+pub fn Store.list_tasks(
+    mut s: Store,
+) -> Vec<TaskRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rs = s.db.query("SELECT id, title, session_id, status, summary, created_ms FROM tasks ORDER BY created_ms DESC LIMIT 50") catch {
+        e => fail .Db("$e")
+    }
+    let out: Vec<TaskRecord> = Vec.with_capacity(rs.len())
+    let i: u64 = 0u64
+    while i < rs.len() {
+        out.push(TaskRecord {
+            id: cell_str(rs, i, 0u64),
+            title: cell_str(rs, i, 1u64),
+            session_id: cell_str(rs, i, 2u64),
+            status: cell_str(rs, i, 3u64),
+            summary: cell_str(rs, i, 4u64),
+            created_ms: cell_i64(rs, i, 5u64),
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn Store.create_task(
+    mut s: Store,
+    id: str,
+    title: str,
+    session_id: str,
+    status: str,
+    summary: str,
+    created_ms: i64,
+) -> TaskRecord needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(title),
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text(status),
+        bsqlite.OwnedVal.text(summary),
+        bsqlite.OwnedVal.Int(created_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO tasks(id, title, session_id, status, summary, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        p.view_of(),
+    ) catch { e => fail .Db("$e") }
+    TaskRecord {
+        id: id.clone(),
+        title: title.clone(),
+        session_id: session_id.clone(),
+        status: status.clone(),
+        summary: summary.clone(),
+        created_ms,
+    }
+}
+
+pub fn Store.list_schedules(
+    mut s: Store,
+) -> Vec<ScheduleRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rs = s.db.query("SELECT id, name, cron, prompt, enabled, last_run_ms FROM schedules ORDER BY id DESC LIMIT 50") catch {
+        e => fail .Db("$e")
+    }
+    let out: Vec<ScheduleRecord> = Vec.with_capacity(rs.len())
+    let i: u64 = 0u64
+    while i < rs.len() {
+        out.push(ScheduleRecord {
+            id: cell_str(rs, i, 0u64),
+            name: cell_str(rs, i, 1u64),
+            cron: cell_str(rs, i, 2u64),
+            prompt: cell_str(rs, i, 3u64),
+            enabled: cell_i64(rs, i, 4u64) != 0i64,
+            last_run_ms: cell_i64(rs, i, 5u64),
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn Store.create_schedule(
+    mut s: Store,
+    id: str,
+    name: str,
+    cron: str,
+    prompt: str,
+    enabled: bool,
+    last_run_ms: i64,
+) -> ScheduleRecord needs { std.sys.Fs } fails { StoreError } {
+    let en_i = if enabled { 1i64 } else { 0i64 }
+    let p: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(cron),
+        bsqlite.OwnedVal.text(prompt),
+        bsqlite.OwnedVal.Int(en_i),
+        bsqlite.OwnedVal.Int(last_run_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT OR REPLACE INTO schedules(id, name, cron, prompt, enabled, last_run_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        p.view_of(),
+    ) catch { e => fail .Db("$e") }
+    ScheduleRecord {
+        id: id.clone(),
+        name: name.clone(),
+        cron: cron.clone(),
+        prompt: prompt.clone(),
+        enabled,
+        last_run_ms,
+    }
+}
+
+pub fn Store.delete_schedule(
+    mut s: Store,
+    id: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+    let _ = s.db.exec_params("DELETE FROM schedules WHERE id = ?1", p.view_of()) catch {
+        e => fail .Db("$e")
+    }
 }
 
 test "store: FTS5 BM25 transcript search, 14-day tombstone memory, and CAS UI state" {

@@ -365,6 +365,11 @@ pub fn command_targets_protected_storage(cmd: str) -> bool {
         || contains_ci(b, ".xgbot/secrets")
         || contains_ci(b, ".xgbot/api-tokens")
         || contains_ci(b, "/etc/shadow")
+        || contains_ci(b, ".env")
+        || contains_ci(b, ".ssh/")
+        || contains_ci(b, "id_rsa")
+        || contains_ci(b, "id_ed25519")
+        || contains_ci(b, ".pem")
 }
 
 /// Two-stage pre-spawn shell command classifier matching XGbot's Default/Strict/Yolo policy.

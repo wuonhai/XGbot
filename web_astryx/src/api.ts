@@ -1,4 +1,4 @@
-// Typed client for the XGbot Blood zero-GC HTTP/1.1 API.
+// Complete typed client for the Go-aligned XGbot Blood zero-GC HTTP/1.1 API.
 
 export interface HealthResponse {
   status: string;
@@ -12,6 +12,31 @@ export interface HealthResponse {
   web_dir: string;
 }
 
+export interface BotProfile {
+  name: string;
+  bio: string;
+  greeting: string;
+  system_prompt: string;
+  thinking_effort: string;
+  web_search: boolean;
+}
+
+export interface ProviderProfile {
+  id: string;
+  label: string;
+  model: string;
+  models: string[];
+  base_url: string;
+  status: string;
+}
+
+export interface ProvidersResponse {
+  active_provider: string;
+  active_model: string;
+  thinking_effort: string;
+  providers: ProviderProfile[];
+}
+
 export interface SessionInfo {
   id: string;
   name: string;
@@ -21,6 +46,14 @@ export interface SessionInfo {
   prefix_hash: string;
   created_ms: number;
   updated_ms: number;
+}
+
+export interface MessageRecord {
+  id: number;
+  session_id: string;
+  role: 'user' | 'assistant' | string;
+  content: string;
+  created_ms: number;
 }
 
 export interface ToolCallTrace {
@@ -67,16 +100,31 @@ export interface GrepResponse {
   matches: GrepMatch[];
 }
 
+export interface MemoryInboxItem {
+  id: number;
+  topic_hint: string;
+  statement: string;
+  created_ms: number;
+}
+
 export interface MemoryTopic {
   slug: string;
   title: string;
-  summary: string;
+  body: string;
   updated_ms: number;
 }
 
 export interface MemoryOverviewResponse {
   topics: MemoryTopic[];
+  inbox: MemoryInboxItem[];
   tombstone_ttl_days: number;
+}
+
+export interface UiStateRecord {
+  session_id: string;
+  scope_key: string;
+  revision: number;
+  payload: string;
 }
 
 export interface AuditEntry {
@@ -103,6 +151,50 @@ export interface ToolSpec {
   engine: string;
 }
 
+export interface SkillSpec {
+  name: string;
+  label: string;
+  description: string;
+  category: string;
+}
+
+export interface TaskRecord {
+  id: string;
+  title: string;
+  session_id: string;
+  status: string;
+  summary: string;
+  created_ms: number;
+}
+
+export interface TimelineResponse {
+  chat_session_id: string;
+  tasks: TaskRecord[];
+}
+
+export interface ScheduleRecord {
+  id: string;
+  name: string;
+  cron: string;
+  prompt: string;
+  enabled: boolean;
+  last_run_ms: number;
+}
+
+export interface TopicItem {
+  id: string;
+  title: string;
+  count: number;
+  sample: string;
+}
+
+export interface ShellCheckResponse {
+  command: string;
+  mode: string;
+  decision: 'allow' | 'confirm' | 'block' | string;
+  targets_protected: boolean;
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -120,13 +212,30 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () => fetchJson<HealthResponse>('/health'),
+  getBot: () => fetchJson<BotProfile>('/bot'),
+  putBot: (profile: BotProfile) =>
+    fetchJson<BotProfile>('/bot', {method: 'PUT', body: JSON.stringify(profile)}),
+  getProviders: () => fetchJson<ProvidersResponse>('/providers'),
+  setActiveProvider: (provider: string, model: string, thinkingEffort?: string) =>
+    fetchJson<ProvidersResponse>('/providers/active', {
+      method: 'PUT',
+      body: JSON.stringify({provider, model, thinking_effort: thinkingEffort}),
+    }),
   tools: () => fetchJson<ToolSpec[]>('/tools'),
+  skills: () => fetchJson<SkillSpec[]>('/skills'),
+  extensions: () => fetchJson<SkillSpec[]>('/extensions'),
   listSessions: () => fetchJson<SessionInfo[]>('/sessions'),
   createSession: (name?: string, permissionMode = 'default') =>
     fetchJson<SessionInfo>('/sessions', {
       method: 'POST',
       body: JSON.stringify({name, permission_mode: permissionMode}),
     }),
+  deleteSession: (sessionId: string) =>
+    fetchJson<{ok: boolean; detail: string}>(`/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    }),
+  listMessages: (sessionId: string) =>
+    fetchJson<MessageRecord[]>(`/sessions/${encodeURIComponent(sessionId)}/messages`),
   setPermissionMode: (sessionId: string, permissionMode: string) =>
     fetchJson<{sessionId: string; permissionMode: string}>(
       `/sessions/${encodeURIComponent(sessionId)}/permission-mode`,
@@ -136,24 +245,49 @@ export const api = {
       },
     ),
   sendPrompt: (sessionId: string, message: string) =>
-    fetchJson<PromptResponse>(
-      `/sessions/${encodeURIComponent(sessionId)}/prompt`,
+    fetchJson<PromptResponse>(`/sessions/${encodeURIComponent(sessionId)}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({message}),
+    }),
+  confirmTool: (sessionId: string, toolCallId: string, toolName: string, decision: string) =>
+    fetchJson<{ok: boolean; detail: string}>(
+      `/sessions/${encodeURIComponent(sessionId)}/confirm`,
       {
         method: 'POST',
-        body: JSON.stringify({message}),
+        body: JSON.stringify({tool_call_id: toolCallId, tool_name: toolName, decision}),
       },
     ),
-  searchTranscripts: (q: string, limit = 12) =>
+  getUiState: (sessionId: string) =>
+    fetchJson<UiStateRecord[]>(`/sessions/${encodeURIComponent(sessionId)}/ui-state`),
+  putUiState: (sessionId: string, scopeKey: string, expectedRevision: number, payload: string) =>
+    fetchJson<UiStateRecord>(`/sessions/${encodeURIComponent(sessionId)}/ui-state`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        scope_key: scopeKey,
+        expected_revision: expectedRevision,
+        payload,
+      }),
+    }),
+  searchTranscripts: (q: string, limit = 15) =>
     fetchJson<TranscriptSearchResponse>(
       `/transcripts/search?q=${encodeURIComponent(q)}&limit=${limit}`,
     ),
   grepWorkspace: (q: string) =>
     fetchJson<GrepResponse>(`/tools/grep?q=${encodeURIComponent(q)}`),
+  checkShell: (command: string, mode?: string) =>
+    fetchJson<ShellCheckResponse>('/security/check-shell', {
+      method: 'POST',
+      body: JSON.stringify({command, mode}),
+    }),
   memoriesOverview: () => fetchJson<MemoryOverviewResponse>('/memories/overview'),
   addMemoryInbox: (topicHint: string, statement: string) =>
     fetchJson<{ok: boolean; detail: string}>('/memories/inbox', {
       method: 'POST',
       body: JSON.stringify({topic_hint: topicHint, statement}),
+    }),
+  deleteMemoryInbox: (id: number) =>
+    fetchJson<{ok: boolean; detail: string}>(`/memories/inbox/${id}`, {
+      method: 'DELETE',
     }),
   consolidateMemories: () =>
     fetchJson<{ok: boolean; detail: string}>('/memories/consolidate', {
@@ -166,4 +300,22 @@ export const api = {
     ),
   auditList: () => fetchJson<AuditEntry[]>('/audit'),
   auditVerify: () => fetchJson<AuditVerifyReport>('/audit/verify'),
+  getTimeline: () => fetchJson<TimelineResponse>('/timeline'),
+  createTask: (title: string, summary?: string) =>
+    fetchJson<TaskRecord>('/tasks', {
+      method: 'POST',
+      body: JSON.stringify({title, summary}),
+    }),
+  listSchedules: () => fetchJson<ScheduleRecord[]>('/schedules'),
+  createSchedule: (name: string, cron: string, prompt: string) =>
+    fetchJson<ScheduleRecord>('/schedules', {
+      method: 'POST',
+      body: JSON.stringify({name, cron, prompt}),
+    }),
+  deleteSchedule: (id: string) =>
+    fetchJson<{ok: boolean; detail: string}>(`/schedules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  listTopics: () => fetchJson<TopicItem[]>('/topics'),
+  extractTopics: () => fetchJson<TopicItem[]>('/topics/extract', {method: 'POST'}),
 };

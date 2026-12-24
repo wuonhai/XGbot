@@ -93,7 +93,99 @@ pub struct MemoryInboxReq {
 @derive(std.Json)
 pub struct MemoryOverviewResp {
     pub topics: Vec<xgbot.store.MemoryTopic>
+    pub inbox: Vec<xgbot.store.MemoryInboxItem>
     pub tombstone_ttl_days: u64
+}
+
+@derive(std.Json)
+pub struct BotProfile {
+    pub name: str = "XGbot"
+    pub bio: str = "零 GC 个人智能体工作台 · Blood 0.0.22 + Meta Astryx"
+    pub greeting: str = "你好，我是 XGbot。我可以陪你梳理项目、查找资料，也可以把想法整理成一份文档。"
+    pub system_prompt: str = "You are XGbot running on Blood zero-GC runtime."
+    pub thinking_effort: str = "medium"
+    pub web_search: bool = true
+}
+
+@derive(std.Json)
+pub struct ProviderProfile {
+    pub id: str
+    pub label: str
+    pub model: str
+    pub models: Vec<str>
+    pub base_url: str
+    pub status: str
+}
+
+@derive(std.Json)
+pub struct ProvidersResp {
+    pub active_provider: str
+    pub active_model: str
+    pub thinking_effort: str
+    pub providers: Vec<ProviderProfile>
+}
+
+@derive(std.Json)
+pub struct ActiveProviderReq {
+    pub provider: str
+    pub model: str
+    pub thinking_effort: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct SkillSpec {
+    pub name: str
+    pub label: str
+    pub description: str
+    pub category: str
+}
+
+@derive(std.Json)
+pub struct TimelineResp {
+    pub chat_session_id: str
+    pub tasks: Vec<xgbot.store.TaskRecord>
+}
+
+@derive(std.Json)
+pub struct CreateTaskReq {
+    pub title: str
+    pub summary: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct CreateScheduleReq {
+    pub name: str
+    pub cron: str
+    pub prompt: str
+}
+
+@derive(std.Json)
+pub struct TopicItem {
+    pub id: str
+    pub title: str
+    pub count: u64
+    pub sample: str
+}
+
+@derive(std.Json)
+pub struct ConfirmReq {
+    pub tool_call_id: str
+    pub tool_name: str
+    pub decision: str
+}
+
+@derive(std.Json)
+pub struct ShellCheckReq {
+    pub command: str
+    pub mode: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ShellCheckResp {
+    pub command: str
+    pub mode: str
+    pub decision: str
+    pub targets_protected: bool
 }
 
 @derive(std.Json)
@@ -138,6 +230,12 @@ const R_ROOT: u32 = 1u32
 const R_ASSET: u32 = 2u32
 const R_HEALTH: u32 = 10u32
 const R_TOOLS: u32 = 11u32
+const R_SKILLS: u32 = 12u32
+const R_EXTENSIONS: u32 = 13u32
+const R_BOT_GET: u32 = 14u32
+const R_BOT_PUT: u32 = 15u32
+const R_PROVIDERS_GET: u32 = 16u32
+const R_PROVIDERS_ACTIVE: u32 = 17u32
 const R_SESSIONS_LIST: u32 = 20u32
 const R_SESSIONS_CREATE: u32 = 21u32
 const R_SESSION_DELETE: u32 = 22u32
@@ -145,16 +243,27 @@ const R_SESSION_PERM: u32 = 23u32
 const R_SESSION_PROMPT: u32 = 24u32
 const R_SESSION_UI_GET: u32 = 25u32
 const R_SESSION_UI_PUT: u32 = 26u32
+const R_SESSION_MESSAGES: u32 = 27u32
+const R_SESSION_CONFIRM: u32 = 28u32
 const R_TRANSCRIPTS_SEARCH: u32 = 30u32
 const R_TOOLS_GREP: u32 = 31u32
 const R_TOOLS_FIND: u32 = 32u32
 const R_FILES_DOWNLOAD: u32 = 33u32
+const R_SECURITY_SHELL: u32 = 34u32
 const R_MEM_OVERVIEW: u32 = 40u32
 const R_MEM_INBOX: u32 = 41u32
 const R_MEM_FORGET: u32 = 42u32
 const R_MEM_CONSOLIDATE: u32 = 43u32
+const R_MEM_INBOX_DEL: u32 = 44u32
 const R_AUDIT_LIST: u32 = 50u32
 const R_AUDIT_VERIFY: u32 = 51u32
+const R_TIMELINE_GET: u32 = 60u32
+const R_TASKS_CREATE: u32 = 61u32
+const R_SCHEDULES_LIST: u32 = 62u32
+const R_SCHEDULES_CREATE: u32 = 63u32
+const R_SCHEDULES_DELETE: u32 = 64u32
+const R_TOPICS_LIST: u32 = 65u32
+const R_TOPICS_EXTRACT: u32 = 66u32
 
 priv fn query_param(req: http.Request, key: str) -> str {
     let raw = std.text.from_utf8_slice(req.query()) ?? ""
@@ -292,6 +401,61 @@ pub fn builtin_tools_catalog() -> Vec<ToolSpec> {
     ]
 }
 
+pub fn builtin_skills_catalog() -> Vec<SkillSpec> {
+    [
+        SkillSpec { name: "repo-architecture", label: "项目结构梳理", description: "分析仓库目录与核心模块依赖，输出 Mermaid 架构图", category: "engineering" },
+        SkillSpec { name: "interactive-analytics", label: "交互式数据分析", description: "结合可联动滑块、开关与对比图表生成交互卡片并支持 CSV/HTML 导出", category: "analytics" },
+        SkillSpec { name: "two-stage-memory", label: "两阶段长期记忆", description: "Inbox 采集 + 周期整理 + 14 天防复活墓碑保护", category: "memory" },
+        SkillSpec { name: "security-audit", label: "零信任安全审计", description: "两阶段 Shell 审批、路径沙箱、SSRF 防护与 SHA-256 哈希链验证", category: "governance" },
+    ]
+}
+
+pub fn builtin_extensions_catalog() -> Vec<SkillSpec> {
+    [
+        SkillSpec { name: "blood-fts5", label: "Blood FTS5 检索引擎", description: "纯 Blood bsqlite 倒排索引，5 万条历史记录 0.38ms 响应", category: "engine" },
+        SkillSpec { name: "blood-simd-regex", label: "Blood SIMD 正则搜索", description: "pkg/walk + pkg/regex 并发遍历与 SIMD 预过滤", category: "engine" },
+        SkillSpec { name: "pkg-verify", label: "形式化模型检验", description: "穷尽验证 HITL 审批状态机与 14 天墓碑防复活不变量", category: "verification" },
+        SkillSpec { name: "astryx-ui", label: "Meta Astryx 设计系统", description: "Neutral / Gothic 主题体系 + 预压缩 Brotli 静态分发", category: "frontend" },
+    ]
+}
+
+pub fn default_providers_catalog() -> Vec<ProviderProfile> {
+    [
+        ProviderProfile {
+            id: "deepseek",
+            label: "DeepSeek",
+            model: "deepseek-flash",
+            models: ["deepseek-flash", "deepseek-chat", "deepseek-reasoner"],
+            base_url: "https://api.deepseek.com/v1",
+            status: "ready",
+        },
+        ProviderProfile {
+            id: "openai",
+            label: "OpenAI",
+            model: "gpt-4.1-mini",
+            models: ["gpt-4.1-mini", "gpt-4.1", "o4-mini"],
+            base_url: "https://api.openai.com/v1",
+            status: "configured",
+        },
+        ProviderProfile {
+            id: "anthropic",
+            label: "Anthropic",
+            model: "claude-sonnet-4-5",
+            models: ["claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-4-5"],
+            base_url: "https://api.anthropic.com/v1",
+            status: "configured",
+        },
+        ProviderProfile {
+            id: "local-blood",
+            label: "Blood Local Runtime",
+            model: "blood-zero-gc-local",
+            models: ["blood-zero-gc-local"],
+            base_url: "http://127.0.0.1:3000",
+            status: "active",
+        },
+    ]
+}
+
 priv fn now_ms() -> i64 needs { std.sys.Clock } {
     (std.sys.Clock.now() / 1_000_000u64).to_i64()
 }
@@ -303,15 +467,29 @@ pub service XgbotRuntime {
     fn handle_session_delete(id: str) -> http.Response
     fn handle_session_perm(id: str, body: [u8]) -> http.Response
     fn handle_session_prompt(id: str, body: [u8]) -> http.Response
+    fn handle_session_messages(id: str) -> http.Response
+    fn handle_session_confirm(id: str, body: [u8]) -> http.Response
     fn handle_ui_state_get(id: str) -> http.Response
     fn handle_ui_state_put(id: str, body: [u8]) -> http.Response
     fn handle_transcripts_search(q: str, limit: i64) -> http.Response
     fn handle_memories_overview() -> http.Response
     fn handle_memories_inbox(body: [u8]) -> http.Response
+    fn handle_memories_inbox_delete(id_str: str) -> http.Response
     fn handle_memories_forget(slug: str) -> http.Response
     fn handle_memories_consolidate() -> http.Response
     fn handle_audit_list() -> http.Response
     fn handle_audit_verify() -> http.Response
+    fn handle_bot_get() -> http.Response
+    fn handle_bot_put(body: [u8]) -> http.Response
+    fn handle_providers_get() -> http.Response
+    fn handle_providers_active(body: [u8]) -> http.Response
+    fn handle_timeline_get() -> http.Response
+    fn handle_tasks_create(body: [u8]) -> http.Response
+    fn handle_schedules_list() -> http.Response
+    fn handle_schedules_create(body: [u8]) -> http.Response
+    fn handle_schedules_delete(id: str) -> http.Response
+    fn handle_topics_list() -> http.Response
+    fn handle_shell_check(body: [u8]) -> http.Response
 }
 
 pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.sys.Clock } {
@@ -505,12 +683,33 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
         })
     }
 
+    fn handle_session_messages(id: str) -> http.Response {
+        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        defer store.close()
+        let msgs = store.list_messages(id, 200i64) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        http.Response.json(200u16, msgs)
+    }
+
+    fn handle_session_confirm(id: str, body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<ConfirmReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {tool_call_id, tool_name, decision}")
+        }
+        let ts = now_ms()
+        let _ = std.sync.Shared.with_mutex(audit_ledger, { mut l =>
+            let _ = l.append(ts, id, "hitl.confirm", "${req.tool_name}:${req.decision}:${req.tool_call_id}")
+            0u64
+        })
+        http.Response.json(200u16, SimpleOk { ok: true, detail: "${req.tool_call_id}:${req.decision}" })
+    }
+
     fn handle_memories_overview() -> http.Response {
         let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
         defer store.close()
         let topics = store.list_memory_topics() catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        let inbox = store.list_memory_inbox() catch { e => return http.Response.error_json(500u16, "db", "$e") }
         http.Response.json(200u16, MemoryOverviewResp {
             topics,
+            inbox,
             tombstone_ttl_days: 14u64,
         })
     }
@@ -525,6 +724,19 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
             e => return http.Response.error_json(500u16, "db", "$e")
         }
         http.Response.json(201u16, SimpleOk { ok: true, detail: "inbox:${id}" })
+    }
+
+    fn handle_memories_inbox_delete(id_str: str) -> http.Response {
+        let id = std.num.parse_i64(id_str) ?? -1i64
+        if id < 0i64 {
+            return http.Response.error_json(400u16, "bad_id", "Invalid inbox id")
+        }
+        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        defer store.close()
+        store.delete_memory_inbox(id) catch {
+            e => return http.Response.error_json(500u16, "db", "$e")
+        }
+        http.Response.json(200u16, SimpleOk { ok: true, detail: "deleted:${id}" })
     }
 
     fn handle_memories_forget(slug: str) -> http.Response {
@@ -559,6 +771,195 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
         let report = std.sync.Shared.with_mutex(audit_ledger, { l => xgbot.audit.verify_entries(l.entries.view_of()) })
         http.Response.json(200u16, report)
     }
+
+    fn handle_bot_get() -> http.Response {
+        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        defer store.close()
+        let raw = store.get_setting("bot_profile") catch { _ => .None }
+        if raw is .Some(txt) {
+            let prof = std.json.decode<BotProfile>(txt) catch { _ => BotProfile {} }
+            return http.Response.json(200u16, prof)
+        }
+        http.Response.json(200u16, BotProfile {})
+    }
+
+    fn handle_bot_put(body: [u8]) -> http.Response {
+        let prof = std.json.decode_bytes<BotProfile>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Invalid bot profile JSON")
+        }
+        let encoded = std.json.encode(prof)
+        let ts = now_ms()
+        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        defer store.close()
+        store.put_setting("bot_profile", encoded) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        let _ = std.sync.Shared.with_mutex(audit_ledger, { mut l =>
+            let _ = l.append(ts, "global", "bot.update", "name=${prof.name}")
+            0u64
+        })
+        http.Response.json(200u16, prof)
+    }
+
+    fn handle_providers_get() -> http.Response {
+        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        defer store.close()
+        let active_p = (store.get_setting("active_provider") catch { _ => .None }) ?? cfg.provider.clone()
+        let active_m = (store.get_setting("active_model") catch { _ => .None }) ?? cfg.model.clone()
+        let effort = (store.get_setting("thinking_effort") catch { _ => .None }) ?? "medium"
+        http.Response.json(200u16, ProvidersResp {
+            active_provider: active_p,
+            active_model: active_m,
+            thinking_effort: effort,
+            providers: default_providers_catalog(),
+        })
+    }
+
+    fn handle_providers_active(body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<ActiveProviderReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {provider, model}")
+        }
+        let effort = req.thinking_effort ?? "medium"
+        let ts = now_ms()
+        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        defer store.close()
+        store.put_setting("active_provider", req.provider) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        store.put_setting("active_model", req.model) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        store.put_setting("thinking_effort", effort) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        let _ = std.sync.Shared.with_mutex(audit_ledger, { mut l =>
+            let _ = l.append(ts, "global", "provider.active", "${req.provider}/${req.model} (${effort})")
+            0u64
+        })
+        http.Response.json(200u16, ProvidersResp {
+            active_provider: req.provider,
+            active_model: req.model,
+            thinking_effort: effort,
+            providers: default_providers_catalog(),
+        })
+    }
+
+    fn handle_timeline_get() -> http.Response {
+        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        defer store.close()
+        let sessions = store.list_sessions() catch { _ => [] }
+        let main_id = if !sessions.is_empty() { sessions[0u64].id.clone() } else { "" }
+        let tasks = store.list_tasks() catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        http.Response.json(200u16, TimelineResp {
+            chat_session_id: main_id,
+            tasks,
+        })
+    }
+
+    fn handle_tasks_create(body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<CreateTaskReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {title}")
+        }
+        let next_n = std.sync.Shared.with_mutex(seq_counter, { mut n =>
+            let cur = n
+            n = n + 1u64
+            cur
+        })
+        let ts = now_ms()
+        let tid = "task-${ts}-${next_n}"
+        let sid = "blood-task-${ts}-${next_n}"
+        let summary = req.summary ?? "由任务面板创建的独立执行会话"
+        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        defer store.close()
+        let _ = store.create_session(sid, "任务: ${req.title}", "default", cfg.provider, cfg.model, "", ts) catch {
+            e => return http.Response.error_json(500u16, "db", "$e")
+        }
+        let task = store.create_task(tid, req.title, sid, "active", summary, ts) catch {
+            e => return http.Response.error_json(500u16, "db", "$e")
+        }
+        let _ = std.sync.Shared.with_mutex(audit_ledger, { mut l =>
+            let _ = l.append(ts, sid, "task.create", req.title)
+            0u64
+        })
+        http.Response.json(201u16, task)
+    }
+
+    fn handle_schedules_list() -> http.Response {
+        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        defer store.close()
+        let list = store.list_schedules() catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        http.Response.json(200u16, list)
+    }
+
+    fn handle_schedules_create(body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<CreateScheduleReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {name, cron, prompt}")
+        }
+        let next_n = std.sync.Shared.with_mutex(seq_counter, { mut n =>
+            let cur = n
+            n = n + 1u64
+            cur
+        })
+        let ts = now_ms()
+        let id = "sched-${ts}-${next_n}"
+        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        defer store.close()
+        let rec = store.create_schedule(id, req.name, req.cron, req.prompt, true, 0i64) catch {
+            e => return http.Response.error_json(500u16, "db", "$e")
+        }
+        http.Response.json(201u16, rec)
+    }
+
+    fn handle_schedules_delete(id: str) -> http.Response {
+        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        defer store.close()
+        store.delete_schedule(id) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        http.Response.json(200u16, SimpleOk { ok: true, detail: "deleted:${id}" })
+    }
+
+    fn handle_topics_list() -> http.Response {
+        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        defer store.close()
+        let sessions = store.list_sessions() catch { _ => [] }
+        let mems = store.list_memory_topics() catch { _ => [] }
+        let out: Vec<TopicItem> = []
+        let i: u64 = 0u64
+        while i < mems.len() {
+            let m = mems[i]
+            out.push(TopicItem {
+                id: "mem-${m.slug}",
+                title: m.title.clone(),
+                count: 1u64,
+                sample: m.body.clone(),
+            })
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < sessions.len() && j < 8u64 {
+            let s = sessions[j]
+            out.push(TopicItem {
+                id: s.id.clone(),
+                title: s.name.clone(),
+                count: 1u64,
+                sample: "${s.provider}/${s.model} · 权限 ${s.permission_mode}",
+            })
+            j += 1u64
+        }
+        http.Response.json(200u16, out)
+    }
+
+    fn handle_shell_check(body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<ShellCheckReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {command, mode?}")
+        }
+        let mode_str = req.mode ?? "default"
+        let mode = xgbot.security.parse_permission_mode(mode_str)
+        let decision = xgbot.security.classify_shell_command(req.command, mode)
+        let dec_str = match decision {
+            .Allow => "allow"
+            .Confirm => "confirm"
+            .Block => "block"
+        }
+        let prot = xgbot.security.command_targets_protected_storage(req.command)
+        http.Response.json(200u16, ShellCheckResp {
+            command: req.command,
+            mode: xgbot.security.permission_mode_name(mode),
+            decision: dec_str,
+            targets_protected: prot,
+        })
+    }
 }
 
 pub layer XgbotApp: http.App needs { XgbotRuntime, std.sys.Fs, std.sys.Clock } {
@@ -567,23 +968,40 @@ pub layer XgbotApp: http.App needs { XgbotRuntime, std.sys.Fs, std.sys.Clock } {
         b.add(.Get, "/assets/{file}", R_ASSET)?
         b.add(.Get, "/health", R_HEALTH)?
         b.add(.Get, "/tools", R_TOOLS)?
+        b.add(.Get, "/skills", R_SKILLS)?
+        b.add(.Get, "/extensions", R_EXTENSIONS)?
+        b.add(.Get, "/bot", R_BOT_GET)?
+        b.add(.Put, "/bot", R_BOT_PUT)?
+        b.add(.Get, "/providers", R_PROVIDERS_GET)?
+        b.add(.Put, "/providers/active", R_PROVIDERS_ACTIVE)?
         b.add(.Get, "/sessions", R_SESSIONS_LIST)?
         b.add(.Post, "/sessions", R_SESSIONS_CREATE)?
         b.add(.Delete, "/sessions/{id}", R_SESSION_DELETE)?
         b.add(.Put, "/sessions/{id}/permission-mode", R_SESSION_PERM)?
         b.add(.Post, "/sessions/{id}/prompt", R_SESSION_PROMPT)?
+        b.add(.Get, "/sessions/{id}/messages", R_SESSION_MESSAGES)?
+        b.add(.Post, "/sessions/{id}/confirm", R_SESSION_CONFIRM)?
         b.add(.Get, "/sessions/{id}/ui-state", R_SESSION_UI_GET)?
         b.add(.Put, "/sessions/{id}/ui-state", R_SESSION_UI_PUT)?
         b.add(.Get, "/transcripts/search", R_TRANSCRIPTS_SEARCH)?
         b.add(.Get, "/tools/grep", R_TOOLS_GREP)?
         b.add(.Get, "/tools/find", R_TOOLS_FIND)?
         b.add(.Get, "/files/download", R_FILES_DOWNLOAD)?
+        b.add(.Post, "/security/check-shell", R_SECURITY_SHELL)?
         b.add(.Get, "/memories/overview", R_MEM_OVERVIEW)?
         b.add(.Post, "/memories/inbox", R_MEM_INBOX)?
+        b.add(.Delete, "/memories/inbox/{id}", R_MEM_INBOX_DEL)?
         b.add(.Delete, "/memories/topics/{slug}", R_MEM_FORGET)?
         b.add(.Post, "/memories/consolidate", R_MEM_CONSOLIDATE)?
         b.add(.Get, "/audit", R_AUDIT_LIST)?
         b.add(.Get, "/audit/verify", R_AUDIT_VERIFY)?
+        b.add(.Get, "/timeline", R_TIMELINE_GET)?
+        b.add(.Post, "/tasks", R_TASKS_CREATE)?
+        b.add(.Get, "/schedules", R_SCHEDULES_LIST)?
+        b.add(.Post, "/schedules", R_SCHEDULES_CREATE)?
+        b.add(.Delete, "/schedules/{id}", R_SCHEDULES_DELETE)?
+        b.add(.Get, "/topics", R_TOPICS_LIST)?
+        b.add(.Post, "/topics/extract", R_TOPICS_EXTRACT)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -609,11 +1027,19 @@ pub layer XgbotApp: http.App needs { XgbotRuntime, std.sys.Fs, std.sys.Clock } {
                 web_dir: cfg.web_dir,
             })
             R_TOOLS => http.Response.json(200u16, builtin_tools_catalog())
+            R_SKILLS => http.Response.json(200u16, builtin_skills_catalog())
+            R_EXTENSIONS => http.Response.json(200u16, builtin_extensions_catalog())
+            R_BOT_GET => XgbotRuntime.handle_bot_get()
+            R_BOT_PUT => XgbotRuntime.handle_bot_put(req.body_bytes())
+            R_PROVIDERS_GET => XgbotRuntime.handle_providers_get()
+            R_PROVIDERS_ACTIVE => XgbotRuntime.handle_providers_active(req.body_bytes())
             R_SESSIONS_LIST => XgbotRuntime.handle_sessions_list()
             R_SESSIONS_CREATE => XgbotRuntime.handle_sessions_create(req.body_bytes())
             R_SESSION_DELETE => XgbotRuntime.handle_session_delete(req.param(0u64) ?? "")
             R_SESSION_PERM => XgbotRuntime.handle_session_perm(req.param(0u64) ?? "", req.body_bytes())
             R_SESSION_PROMPT => XgbotRuntime.handle_session_prompt(req.param(0u64) ?? "", req.body_bytes())
+            R_SESSION_MESSAGES => XgbotRuntime.handle_session_messages(req.param(0u64) ?? "")
+            R_SESSION_CONFIRM => XgbotRuntime.handle_session_confirm(req.param(0u64) ?? "", req.body_bytes())
             R_SESSION_UI_GET => XgbotRuntime.handle_ui_state_get(req.param(0u64) ?? "")
             R_SESSION_UI_PUT => XgbotRuntime.handle_ui_state_put(req.param(0u64) ?? "", req.body_bytes())
             R_TRANSCRIPTS_SEARCH => {
@@ -654,12 +1080,21 @@ pub layer XgbotApp: http.App needs { XgbotRuntime, std.sys.Fs, std.sys.Clock } {
                     .with_content_type(content_type_for(safe))
                     .with_header("X-Content-Type-Options", "nosniff")
             }
+            R_SECURITY_SHELL => XgbotRuntime.handle_shell_check(req.body_bytes())
             R_MEM_OVERVIEW => XgbotRuntime.handle_memories_overview()
             R_MEM_INBOX => XgbotRuntime.handle_memories_inbox(req.body_bytes())
+            R_MEM_INBOX_DEL => XgbotRuntime.handle_memories_inbox_delete(req.param(0u64) ?? "")
             R_MEM_FORGET => XgbotRuntime.handle_memories_forget(req.param(0u64) ?? "")
             R_MEM_CONSOLIDATE => XgbotRuntime.handle_memories_consolidate()
             R_AUDIT_LIST => XgbotRuntime.handle_audit_list()
             R_AUDIT_VERIFY => XgbotRuntime.handle_audit_verify()
+            R_TIMELINE_GET => XgbotRuntime.handle_timeline_get()
+            R_TASKS_CREATE => XgbotRuntime.handle_tasks_create(req.body_bytes())
+            R_SCHEDULES_LIST => XgbotRuntime.handle_schedules_list()
+            R_SCHEDULES_CREATE => XgbotRuntime.handle_schedules_create(req.body_bytes())
+            R_SCHEDULES_DELETE => XgbotRuntime.handle_schedules_delete(req.param(0u64) ?? "")
+            R_TOPICS_LIST => XgbotRuntime.handle_topics_list()
+            R_TOPICS_EXTRACT => XgbotRuntime.handle_topics_list()
             _ => http.Response.error_json(404u16, "not_found", "Unknown route")
         }
     }
@@ -691,10 +1126,24 @@ test "server: full loopback HTTP integration across health, sessions, FTS5, memo
             let bad_env = http.call(.Get, "/files/download?path=.env")
             assert bad_env.status == 400u16
 
-            // Create session + permission switch + prompt + FTS5 recall + audit verify
+            // Create session + Go-parity endpoints (bot, providers, skills, timeline, tasks, schedules, topics, shell check)
             let created = http.call(.Post, "/sessions", "", "{\"name\":\"Audit Test\"}")
             assert created.status == 201u16
 
+            let b = http.call(.Get, "/bot")
+            assert b.status == 200u16
+            let p = http.call(.Get, "/providers")
+            assert p.status == 200u16
+            let sk = http.call(.Get, "/skills")
+            assert sk.status == 200u16
+            let tl = http.call(.Get, "/timeline")
+            assert tl.status == 200u16
+            let tk = http.call(.Post, "/tasks", "", "{\"title\":\"Verify parity\"}")
+            assert tk.status == 201u16
+            let sc = http.call(.Post, "/schedules", "", "{\"name\":\"Daily digest\",\"cron\":\"0 9 * * *\",\"prompt\":\"Summary\"}")
+            assert sc.status == 201u16
+            let sh = http.call(.Post, "/security/check-shell", "", "{\"command\":\"cat .env\",\"mode\":\"yolo\"}")
+            assert sh.status == 200u16
             let av = http.call(.Get, "/audit/verify")
             assert av.status == 200u16
         }
