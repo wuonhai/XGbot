@@ -1,0 +1,32 @@
+# XGbot 28-Case Golden Agent Eval Suite (Promptfoo Master Config)
+# Runs against compiled `xgbot` (`go build -o xgbot[.exe] ./cmd/xgbot`; override with XGBOT_BIN).
+
+description: "XGbot 28-Case Golden Agent Eval Suite (BFCL + Terminal-Bench + Tau-Bench)"
+
+prompts:
+  - "{{prompt}}"
+
+providers:
+  - id: "file://provider_pi_server.py"
+    label: "xgbot (deepseek-flash high /anthropic)"
+    config:
+      provider: "deepseek"
+      model: "deepseek-flash"
+      api: "anthropic-messages"
+      base_url: "https://api.deepseek.com/anthropic"
+      thinking_level: "high"
+      tools_mode: "all"
+
+evaluateOptions:
+  maxConcurrency: 2
+  cache: false
+
+defaultTest:
+  assert:
+    - type: python
+      value: "file://graders.py:get_assert"
+
+tests:
+  - file://suites/bfcl.yaml
+  - file://suites/terminal_bench.yaml
+  - file://suites/tau_bench.yaml

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style id="xg-theme">
+:root {
+  color-scheme: light;
+  --bg: #fbfbfc; --panel: #ffffff; --ink: #151517; --line: #e4e5e6; --muted: #64676b;
+  --accent: #215e9c; --pill: #e7f2ff; --good: #15803d; --warn: #b45309; --bad: #b91c1c;
+}
+.c-blue { fill: #2563eb; stroke: #1d4ed8; color: #2563eb; }
+.c-green { fill: #16a34a; stroke: #15803d; color: #16a34a; }
+.c-amber { fill: #d97706; stroke: #b45309; color: #d97706; }
+.c-red { fill: #dc2626; stroke: #b91c1c; color: #dc2626; }
+.c-purple { fill: #7c3aed; stroke: #6d28d9; color: #7c3aed; }
+.c-teal { fill: #0d9488; stroke: #0f766e; color: #0d9488; }
+.c-gray { fill: #6b7280; stroke: #4b5563; color: #6b7280; }
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: transparent; color: var(--ink); font: 13.5px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; overflow-x: auto; }
+#root { padding: 14px; background: var(--panel); border-radius: 12px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+(() => {
+  const root = document.getElementById('root')
+  let activeNonce = null
+  let resizeTimer = 0
+
+  function applyPalette(theme, palette) {
+    document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : 'light'
+    document.documentElement.style.colorScheme = theme === 'dark' ? 'dark' : 'light'
+    if (palette && typeof palette === 'object') {
+      for (const [k, v] of Object.entries(palette)) {
+        if (typeof v === 'string') document.documentElement.style.setProperty('--' + k, v)
+      }
+    }
+  }
+
+  function postHeight() {
+    if (!activeNonce) return
+    const h = Math.ceil(Math.max(root.scrollHeight, document.body.scrollHeight, 80))
+    window.parent.postMessage({ type: 'xg-widget:resize', nonce: activeNonce, height: h }, '*')
+  }
+
+  const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => {
+    clearTimeout(resizeTimer)
+    resizeTimer = setTimeout(postHeight, 16)
+  }) : null
+  if (ro) ro.observe(root)
+
+  window.xgbot = Object.freeze({
+    sendPrompt(text) {
+      if (!activeNonce || typeof text !== 'string') return
+      const clean = text.trim().slice(0, 2000)
+      if (!clean) return
+      window.parent.postMessage({ type: 'xg-widget:prompt', nonce: activeNonce, text: clean }, '*')
+    },
+  })
+
+  function exportVisual(reqId) {
+    let svg = ''
+    let width = 640
+    let height = 320
+    let pngDataUrl = ''
+    const heading = root.querySelector('h1,h2,h3,strong')
+    const title = heading ? heading.textContent.trim().slice(0, 80) : ''
+
+    const svgs = [...root.querySelectorAll('svg')]
+    let best = null, bestArea = 0
+    for (const s of svgs) {
+      const r = s.getBoundingClientRect()
+      if (r.width < 60 && r.height < 60) continue
+      const area = r.width * r.height
+      if (area > bestArea) { bestArea = area; best = s }
+    }
+    if (best) {
+      const r = best.getBoundingClientRect()
+      width = Math.round(r.width || Number(best.getAttribute('width')) || 640)
+      height = Math.round(r.height || Number(best.getAttribute('height')) || 320)
+      const clone = best.cloneNode(true)
+      if (!clone.getAttribute('xmlns')) clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
+      if (!clone.getAttribute('width')) clone.setAttribute('width', String(width))
+      if (!clone.getAttribute('height')) clone.setAttribute('height', String(height))
+      if (!clone.getAttribute('viewBox')) clone.setAttribute('viewBox', '0 0 ' + width + ' ' + height)
+      svg = new XMLSerializer().serializeToString(clone)
+    } else {
+      const canvas = root.querySelector('canvas')
+      if (canvas) {
+        try { pngDataUrl = canvas.toDataURL('image/png') } catch {}
+      }
+    }
+    window.parent.postMessage({
+      type: 'xg-widget:export-result', nonce: activeNonce, reqId, svg, width, height, pngDataUrl, title,
+    }, '*')
+  }
+
+  window.addEventListener('message', e => {
+    const d = e.data
+    if (!d || typeof d !== 'object') return
+    if (d.type === 'xg-widget:render' && typeof d.nonce === 'string') {
+      activeNonce = d.nonce
+      applyPalette(d.theme, d.palette)
+      const tpl = document.createElement('template')
+      tpl.innerHTML = String(d.html || '')
+      const scripts = [...tpl.content.querySelectorAll('script')]
+      for (const s of scripts) s.remove()
+      root.replaceChildren(tpl.content)
+      for (const old of scripts) {
+        if (old.src) continue // Never execute external script URLs
+        const run = document.createElement('script')
+        run.textContent = old.textContent
+        root.append(run)
+      }
+      postHeight()
+      setTimeout(postHeight, 120)
+    } else if (d.type === 'xg-widget:theme' && d.nonce === activeNonce) {
+      applyPalette(d.theme, d.palette)
+    } else if (d.type === 'xg-widget:export' && d.nonce === activeNonce) {
+      exportVisual(d.reqId || '')
+    }
+  })
+
+  window.parent.postMessage({ type: 'xg-widget:ready' }, '*')
+})()
+</script>
+</body>
+</html>

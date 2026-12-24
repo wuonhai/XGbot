@@ -1,0 +1,29 @@
+OpenBlocks UI
+Copyright (c) 2026 XiaoDuoYa and OpenBlocks UI contributors.
+
+Original OpenBlocks UI material is licensed under the MIT + NO CLAUDE
+License (MITNC-1.0). SPDX-License-Identifier: LicenseRef-MITNC-1.0
+The full terms, including the Section 2 exclusion, are in LICENSE.
+The template is from https://github.com/the-shop/mitnc (LICENSE blob
+52c7eee9b8e8f71d992f3824ba33809580a2261d). Only the copyright line changed.
+
+Third-party and pre-existing materials keep their original terms. Nothing
+in the project license changes the permissions in the upstream licenses.
+
+src/components/controls.jsx, controls.css, graphics.jsx, and point-cloud.tsx
+adapt MIT-licensed @solo/ui guest components, including previously
+unreleased changes by the same author. Original copyright (c) 2026
+XiaoDuoYa and SOLO contributors. See src/components/LICENSE.
+
+demo/ adapts https://github.com/deepseek-ai/chat-demo,
+commit cdf9617c5f265d58e0e1805635b2c10a3d41284d (v0.1.4).
+The original DeepSeek code retains its MIT license, copyright (c) 2026
+DeepSeek. See demo/LICENSE and demo/LICENSING.md. This distribution is
+independent of DeepSeek. No provider endorsement is implied.
+
+The footer in demo/src/components/ProjectLinks.tsx uses Lucide icon paths
+(ISC and MIT). See the corresponding license text in THIRD_PARTY_NOTICES.txt.
+
+Binary distributions include THIRD_PARTY_NOTICES.txt. Preserve the
+applicable licenses and notices when redistributing material. No rights
+in third-party trademarks are claimed.

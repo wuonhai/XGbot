@@ -1,0 +1,18 @@
+# XGbot Trusted MCP Server Configuration Example
+#
+# Quick start:
+#   1. Copy this file to `.xgbot/mcp.toml` and replace the sample endpoints/commands with your own MCP servers.
+#   2. Launch XGbot with `--mcp-config .xgbot/mcp.toml`.
+#   3. Enable individual servers per workspace from the BOT profile panel (all servers start disabled by default).
+#
+# Schema rules (strictly validated at startup):
+#   - Define servers under `[servers.<name>]` where `<name>` matches `^[a-zA-Z][a-zA-Z0-9_-]{0,31}$`.
+#   - Each server must configure EITHER `command` (+ optional `args`) for stdio transport
+#     OR `url` (`http://` / `https://`, without `args`) for Streamable HTTP transport.
+
+[servers.local_stdio_example]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+
+[servers.remote_http_example]
+url = "https://mcp.example.com/v1"

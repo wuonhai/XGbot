@@ -1,0 +1,74 @@
+# XGbot Provider Configuration Example
+#
+# Quick start:
+#   1. Copy this file to `.xgbot/config.toml` (workspace-scoped) or `~/.xgbot/config.toml` (user-global),
+#      or pass an explicit path via `--config <file>` / `XGBOT_CONFIG=<file>`.
+#   2. Set the corresponding environment variable (e.g. `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`).
+#   3. Switch active providers anytime in the Web UI model selector or by editing `model_provider` below.
+#
+# Security note:
+#   Prefer `env_key` over a literal `api_key`. Plaintext keys are never returned to the Web UI,
+#   and `.xgbot/` is ignored by `.gitignore` and fenced off from agent file tools.
+
+# Active provider profile key under [model_providers.<id>]
+model_provider = "deepseek"
+
+# Default reasoning depth: off | minimal | low | medium | high | xhigh | max
+thinking = "high"
+
+# --- DeepSeek (Anthropic-compatible endpoint, 400K context / 128K max output) ---
+[model_providers.deepseek]
+name = "DeepSeek Official"
+provider = "deepseek"
+api = "anthropic-messages"
+base_url = "https://api.deepseek.com/anthropic"
+model = "deepseek-flash"
+env_key = "DEEPSEEK_API_KEY"
+context_window = 400000
+max_tokens = 128000
+
+# --- DeepSeek (OpenAI Chat Completions endpoint) ---
+[model_providers.deepseek_chat]
+name = "DeepSeek Chat (OpenAI API)"
+provider = "deepseek"
+api = "openai-completions"
+base_url = "https://api.deepseek.com"
+model = "deepseek-chat"
+env_key = "DEEPSEEK_API_KEY"
+context_window = 128000
+max_tokens = 8192
+
+# --- OpenAI (Responses API) ---
+[model_providers.openai]
+name = "OpenAI"
+provider = "openai"
+api = "openai-responses"
+base_url = "https://api.openai.com/v1"
+model = "gpt-4.1"
+env_key = "OPENAI_API_KEY"
+context_window = 200000
+max_tokens = 32768
+
+# --- Anthropic (Messages API) ---
+[model_providers.anthropic]
+name = "Anthropic Claude"
+provider = "anthropic"
+api = "anthropic-messages"
+base_url = "https://api.anthropic.com"
+model = "claude-sonnet-4-20250514"
+env_key = "ANTHROPIC_API_KEY"
+context_window = 200000
+max_tokens = 64000
+
+# --- Custom OpenAI-compatible gateway (Ollama / vLLM / LiteLLM / self-hosted proxy) ---
+[model_providers.local_gateway]
+name = "Local OpenAI-Compatible Gateway"
+provider = "openai"
+api = "openai-completions"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:32b"
+env_key = "LOCAL_LLM_API_KEY"
+# Or, if your local endpoint uses a static token and you do not want an env var:
+# api_key = "sk-local-placeholder"
+context_window = 65536
+max_tokens = 8192
