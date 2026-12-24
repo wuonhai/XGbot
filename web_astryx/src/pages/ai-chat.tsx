@@ -844,7 +844,14 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
                       }
                       headerContext={
                         <HStack gap={2} vAlign="center">
-                          <Badge label="Blood Zero-GC" variant="success" />
+                          <Badge
+                            label={
+                              health?.engine?.startsWith('rust')
+                                ? 'Rust Ultra Zero-GC'
+                                : 'Blood Zero-GC'
+                            }
+                            variant="success"
+                          />
                           <Text type="supporting" color="secondary">
                             {auditReport?.valid
                               ? `Audit OK (${auditReport.count})`
@@ -867,9 +874,16 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
                           {bot.greeting}
                         </Text>
                         <HStack gap={2} wrap="wrap">
-                          <Badge label="Blood 0.0.22 Zero-GC" variant="success" />
-                          <Badge label="bsqlite FTS5" variant="blue" />
-                          <Badge label="pkg/verify Formal Verified" variant="purple" />
+                          <Badge
+                            label={
+                              health?.engine?.startsWith('rust')
+                                ? 'Rust Ultra Zero-GC'
+                                : 'Blood 0.0.22 Zero-GC'
+                            }
+                            variant="success"
+                          />
+                          <Badge label="SQLite FTS5" variant="blue" />
+                          <Badge label="Formal Verified" variant="purple" />
                         </HStack>
                       </VStack>
 

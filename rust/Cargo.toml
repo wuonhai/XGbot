@@ -1,0 +1,20 @@
+[package]
+name = "xgbot-rust"
+version = "0.2.0"
+edition = "2024"
+description = "Ultra-low-RSS, zero-GC, Blood-architecture-inspired Rust rewrite of XGbot with SQLite FTS5, SIMD grep/redaction, exhaustive formal model checking, and Meta Astryx workbench"
+
+[dependencies]
+libc = "0.2"
+memchr = "2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

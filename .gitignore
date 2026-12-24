@@ -25,4 +25,6 @@ blood/xgbot-blood-stripped
 web_astryx/node_modules/
 web_astryx/dist/
 baseline_rust/
+rust/target/
+
 
