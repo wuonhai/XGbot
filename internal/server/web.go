@@ -1,20 +1,25 @@
 package server
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/wuonhai/XGbot/web"
 )
 
 const (
-	webCSP              = "default-src 'self'; worker-src 'self'; child-src 'self'; frame-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
-	openBlocksWorkerCSP = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'none'; img-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
-	vendorCacheControl  = "public, max-age=86400"
+	webCSP               = "default-src 'self'; worker-src 'self'; child-src 'self'; frame-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+	openBlocksWorkerCSP  = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'none'; img-src 'none'; style-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+	vendorCacheControl   = "public, max-age=31536000, immutable"
+	minCompressAssetSize = 512
 )
 
 type staticAsset struct {
@@ -47,15 +52,112 @@ var staticAssets = []staticAsset{
 	{route: "/ui/vendor/openblocks/chunks/chunk-VC46IEJQ.js", file: "vendor/openblocks/chunks/chunk-VC46IEJQ.js", mime: "text/javascript", cacheControl: vendorCacheControl},
 }
 
+// acceptsEncoding checks RFC 9110 Accept-Encoding headers for a specific coding
+// (e.g. "br" or "gzip"), rejecting explicit q=0 opt-outs and partial token matches.
+func acceptsEncoding(header, coding string) bool {
+	if header == "" {
+		return false
+	}
+	for _, part := range strings.Split(header, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		token := item
+		params := ""
+		if idx := strings.IndexByte(item, ';'); idx >= 0 {
+			token = strings.TrimSpace(item[:idx])
+			params = item[idx+1:]
+		}
+		if !strings.EqualFold(token, coding) {
+			continue
+		}
+		q := 1.0
+		for _, param := range strings.Split(params, ";") {
+			kv := strings.SplitN(strings.TrimSpace(param), "=", 2)
+			if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "q") {
+				if parsed, err := strconv.ParseFloat(strings.TrimSpace(kv[1]), 64); err == nil {
+					q = parsed
+				}
+			}
+		}
+		return q > 0
+	}
+	return false
+}
+
+// etagMatches checks an RFC 9110 If-None-Match header against a strong ETag,
+// supporting "*", comma-separated tag lists, and weak "W/" prefixes.
+func etagMatches(ifNoneMatch, etag string) bool {
+	header := strings.TrimSpace(ifNoneMatch)
+	if header == "" {
+		return false
+	}
+	if header == "*" {
+		return true
+	}
+	for _, part := range strings.Split(header, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "" {
+			continue
+		}
+		cand = strings.TrimPrefix(cand, "W/")
+		if cand == etag {
+			return true
+		}
+	}
+	return false
+}
+
+func compressGzipBytes(raw []byte) []byte {
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
+	if err != nil {
+		return nil
+	}
+	if _, err := gw.Write(raw); err != nil {
+		return nil
+	}
+	if err := gw.Close(); err != nil {
+		return nil
+	}
+	if buf.Len() >= len(raw) {
+		return nil
+	}
+	return buf.Bytes()
+}
+
 func registerWebRoutes(mux *http.ServeMux) {
 	for _, asset := range staticAssets {
 		a := asset
-		body, err := fs.ReadFile(web.FS, a.file)
+		rawBody, err := fs.ReadFile(web.FS, a.file)
 		if err != nil {
 			continue
 		}
-		sum := sha256.Sum256(body)
-		etag := fmt.Sprintf("\"%s\"", hex.EncodeToString(sum[:8]))
+		var brBody []byte
+		if b, err := fs.ReadFile(web.FS, a.file+".br"); err == nil && len(b) > 0 && len(b) < len(rawBody) {
+			brBody = b
+		}
+		var (
+			gzOnce sync.Once
+			gzBody []byte
+		)
+		getGzip := func() []byte {
+			if len(rawBody) < minCompressAssetSize {
+				return nil
+			}
+			gzOnce.Do(func() {
+				gzBody = compressGzipBytes(rawBody)
+			})
+			return gzBody
+		}
+
+		sum := sha256.Sum256(rawBody)
+		hashHex := hex.EncodeToString(sum[:8])
+		etagRaw := fmt.Sprintf("\"%s\"", hashHex)
+		etagBr := fmt.Sprintf("\"%s-br\"", hashHex)
+		etagGz := fmt.Sprintf("\"%s-gz\"", hashHex)
+
 		csp := a.csp
 		if csp == "" {
 			csp = webCSP
@@ -64,22 +166,45 @@ func registerWebRoutes(mux *http.ServeMux) {
 		if cc == "" {
 			cc = "no-cache"
 		}
+		contentType := fmt.Sprintf("%s; charset=utf-8", a.mime)
 		pattern := "GET " + a.route
 		if a.route == "/" {
 			pattern = "GET /{$}"
 		}
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			ae := r.Header.Get("Accept-Encoding")
+			payload := rawBody
+			etag := etagRaw
+			encoding := ""
+
+			if len(brBody) > 0 && acceptsEncoding(ae, "br") {
+				payload = brBody
+				etag = etagBr
+				encoding = "br"
+			} else if acceptsEncoding(ae, "gzip") {
+				if gz := getGzip(); len(gz) > 0 {
+					payload = gz
+					etag = etagGz
+					encoding = "gzip"
+				}
+			}
+
+			w.Header().Add("Vary", "Accept-Encoding")
 			w.Header().Set("ETag", etag)
 			w.Header().Set("Cache-Control", cc)
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Content-Security-Policy", csp)
-			if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match != "" && (match == etag || match == "W/"+etag) {
+			if encoding != "" {
+				w.Header().Set("Content-Encoding", encoding)
+			}
+			if etagMatches(r.Header.Get("If-None-Match"), etag) {
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}
-			w.Header().Set("Content-Type", fmt.Sprintf("%s; charset=utf-8", a.mime))
+			w.Header().Set("Content-Type", contentType)
+			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(body)
+			_, _ = w.Write(payload)
 		})
 	}
 }
