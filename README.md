@@ -221,3 +221,9 @@ uv run --with playwright python tests/browser/intelligent_ui_e2e_perf.py --bin .
 - [Run Budgets & Cooperative Pause](docs/run-budget.md)
 - [LoopGuard & Batch Interruption](docs/loop-guard.md)
 - [Extension Runtime](docs/extension-runtime.md)
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
