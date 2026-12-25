@@ -112,3 +112,35 @@ func TestStoreWALFTS5CJKPrecheckAndConversationRead(t *testing.T) {
 		t.Fatalf("VerifyAuditChain failed: n=%d ok=%v err=%v", n, ok, err)
 	}
 }
+
+// TestStorePM415SingleConnNoDeadlock enforces Alma PM-415: with SetMaxOpenConns(1) on both
+// read and write handles, concurrent reads + writes + rare-word prechecks MUST NEVER deadlock
+// by issuing nested queries while a *sql.Rows cursor is still open.
+func TestStorePM415SingleConnNoDeadlock(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "pm415.db")
+	st, err := OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenStore failed: %v", err)
+	}
+	defer st.Close()
+	st.readDB.SetMaxOpenConns(1)
+
+	now := int64(1_760_000_000_000)
+	for i := 0; i < 20; i++ {
+		if err := st.AppendTurnPair(
+			"pm415-sess",
+			fmt.Sprintf("u-%d", i), fmt.Sprintf("PM415_TOKEN_%d concurrent WAL test", i),
+			fmt.Sprintf("a-%d", i), fmt.Sprintf("ack %d", i),
+			now+int64(i*10),
+		); err != nil {
+			t.Fatalf("AppendTurnPair %d failed: %v", i, err)
+		}
+		if _, err := st.PrecheckRareWords("check PM415_TOKEN_0", nil, 0); err != nil {
+			t.Fatalf("PrecheckRareWords %d failed: %v", i, err)
+		}
+		if _, err := st.ConversationRead("pm415-sess", "u-0", 3); err != nil {
+			t.Fatalf("ConversationRead %d failed: %v", i, err)
+		}
+	}
+}
+

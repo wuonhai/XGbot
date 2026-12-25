@@ -56,6 +56,8 @@ func buildHealthJSON(state *AppState) []byte {
 		"simd_isa":           simdaccel.ISAName(),
 		"simd_avx2":          simdaccel.HasAVX2(),
 		"bunny_always_on":    true,
+		"origin_guard":       true,
+		"formal_models":      5,
 	}
 	b, _ := json.Marshal(payload)
 	return b

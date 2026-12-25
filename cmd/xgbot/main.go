@@ -14,8 +14,10 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/wuonhai/XGbot/internal/bunny"
+	"github.com/wuonhai/XGbot/internal/gctune"
 	"github.com/wuonhai/XGbot/internal/server"
 	"github.com/wuonhai/XGbot/internal/simdaccel"
 	"github.com/wuonhai/XGbot/internal/store"
@@ -104,6 +106,9 @@ func run() error {
 	if cli == nil {
 		return nil
 	}
+
+	tuner := gctune.Start(0, 0)
+	defer tuner.Stop()
 
 	state, err := cli.IntoAppState()
 	if err != nil {

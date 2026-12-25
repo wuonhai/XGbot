@@ -163,10 +163,18 @@ def run_live_bunny_and_playwright_e2e() -> dict:
     try:
         wait_health(port, timeout=10.0)
 
-        # 1. Health check
+        # 1. Health check + Alma PM-448 live cross-origin guard check
         st, h = http_json(f"{base}/health")
-        assert st == 200 and h["simd_avx2"] is True and h["bunny_always_on"] is True, h
-        checks["health_simd_bunny"] = True
+        assert st == 200 and h["simd_avx2"] is True and h["bunny_always_on"] is True and h["origin_guard"] is True and h["formal_models"] == 5, h
+        req_evil = urllib.request.Request(f"{base}/health", headers={"Origin": "https://evil.example.com"})
+        evil_status = 200
+        try:
+            with urllib.request.urlopen(req_evil, timeout=3.0) as resp:
+                evil_status = resp.status
+        except urllib.error.HTTPError as e:
+            evil_status = e.code
+        assert evil_status == 403, f"PM-448 expected 403 for cross-origin request, got {evil_status}"
+        checks["health_simd_bunny_originguard"] = True
 
         # 2. Space Brief OCC 409 + 200
         st, sp = http_json(f"{base}/bunny/spaces/default/brief")
@@ -279,11 +287,12 @@ def run_live_bunny_and_playwright_e2e() -> dict:
             page.screenshot(path=str(p2), full_page=False)
             screenshots["bunny_panel"] = str(p2)
 
-            # Click 4 模型 BFS 验证 button inside Bunny panel -> verify modal!
+            # Click 5 模型 BFS 验证 button inside Bunny panel -> verify modal!
             page.click("#bunnyVerifyBtn")
             page.wait_for_selector("dialog[open] .bunnyVerifyList", timeout=5000)
+            page.wait_for_timeout(320)
             modal_text = page.locator("dialog[open]").inner_text()
-            assert "BunnyCoalesceAndGateModel" in modal_text and "BunnyVerdictGateModel" in modal_text, modal_text
+            assert "BunnyCoalesceAndGateModel" in modal_text and "BunnyVerdictGateModel" in modal_text and "CompactionAntiThrashModel" in modal_text, modal_text
             p3 = OUT_DIR / "go_v2_bunny_verify_modal.png"
             page.screenshot(path=str(p3), full_page=False)
             screenshots["bunny_verify_modal"] = str(p3)

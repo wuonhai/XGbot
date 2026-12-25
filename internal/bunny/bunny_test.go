@@ -13,12 +13,12 @@ import (
 	"github.com/wuonhai/XGbot/internal/store"
 )
 
-func TestFourFormalVerificationModels(t *testing.T) {
+func TestFiveFormalVerificationModels(t *testing.T) {
 	rep := RunAllFormalModels()
 	if !rep.AllPassed {
 		t.Fatalf("formal verification failed: %+v", rep)
 	}
-	if len(rep.Models) != 4 || rep.TotalStates < 100 {
+	if len(rep.Models) != 5 || rep.TotalStates < 100 {
 		t.Fatalf("unexpected verification report: %+v", rep)
 	}
 	for _, m := range rep.Models {

@@ -106,6 +106,38 @@ func extractPathArg(args map[string]any) string {
 	return ""
 }
 
+// IsDestructiveShellCommand detects high-impact destructive shell commands that MUST NEVER
+// be auto-approved via a broad session-wide AllowSession scope (Alma PM-411 / tool-approval fence).
+func IsDestructiveShellCommand(cmd string) bool {
+	low := " " + strings.ToLower(strings.TrimSpace(cmd)) + " "
+	if low == "  " {
+		return false
+	}
+	for _, pat := range []string{
+		" rm -rf ", " rm -fr ", " rm -r ", " find ",
+		" git reset --hard", " git clean -f", " git push -f", " git push --force",
+		" git branch -d ", " sudo ", " dd of=", " mkfs.", " shred ", " rimraf ",
+	} {
+		if pat == " find " {
+			if strings.Contains(low, " find ") && strings.Contains(low, " -delete") {
+				return true
+			}
+			continue
+		}
+		if pat == " git branch -d " {
+			// Match uppercase -D (force delete) specifically on original cmd.
+			if strings.Contains(cmd, "git branch -D") || strings.Contains(cmd, "git branch --delete --force") {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(low, pat) {
+			return true
+		}
+	}
+	return false
+}
+
 // EvaluateToolApproval decides whether a tool invocation needs HITL confirmation under the
 // session's PermissionMode, host confirmSet, and session allowlist.
 // Returns (needsApproval, scopeKey, riskLevel).
@@ -125,16 +157,21 @@ func EvaluateToolApproval(
 	}
 
 	cmd := extractCommandArg(args)
+	destructiveShell := isShellToolName(toolName) && IsDestructiveShellCommand(cmd)
 	scopeKey := tools.ShellAllowScopeKey(toolName, cmd)
+	if destructiveShell {
+		// Destructive commands never receive a reusable broad session scope key!
+		scopeKey = ""
+	}
 
 	// Host-level --confirm-tool overrides are sticky unless explicitly allowed in session.
 	_, hostPinned := hostConfirmSet[toolName]
 	if hostPinned {
-		if sessionAllowed != nil && sessionAllowed(scopeKey) {
+		if !destructiveShell && sessionAllowed != nil && sessionAllowed(scopeKey) {
 			return false, scopeKey, ""
 		}
 		risk := "medium"
-		if isShellToolName(toolName) && tools.IsHighRiskShellCommand(cmd) {
+		if destructiveShell || (isShellToolName(toolName) && tools.IsHighRiskShellCommand(cmd)) {
 			risk = "high"
 		}
 		return true, scopeKey, risk
@@ -143,11 +180,11 @@ func EvaluateToolApproval(
 	// Legacy mode (explicit confirm_tools without permissionMode).
 	if mode == PermissionLegacy {
 		if _, req := sessionConfirmSet[toolName]; req {
-			if sessionAllowed != nil && sessionAllowed(scopeKey) {
+			if !destructiveShell && sessionAllowed != nil && sessionAllowed(scopeKey) {
 				return false, scopeKey, ""
 			}
 			risk := "medium"
-			if isShellToolName(toolName) && tools.IsHighRiskShellCommand(cmd) {
+			if destructiveShell || (isShellToolName(toolName) && tools.IsHighRiskShellCommand(cmd)) {
 				risk = "high"
 			}
 			return true, scopeKey, risk
@@ -155,8 +192,9 @@ func EvaluateToolApproval(
 		return false, scopeKey, ""
 	}
 
-	// Session allowlist bypasses repeated prompts for matching safe/medium scopes.
-	if sessionAllowed != nil && sessionAllowed(scopeKey) {
+	// Session allowlist bypasses repeated prompts for matching safe/medium scopes,
+	// EXCEPT destructive shell commands which always require explicit per-call confirmation!
+	if !destructiveShell && sessionAllowed != nil && sessionAllowed(scopeKey) {
 		return false, scopeKey, ""
 	}
 
@@ -173,7 +211,7 @@ func EvaluateToolApproval(
 	case PermissionStrict:
 		if isShellToolName(toolName) {
 			risk := "medium"
-			if tools.IsHighRiskShellCommand(cmd) {
+			if destructiveShell || tools.IsHighRiskShellCommand(cmd) {
 				risk = "high"
 			}
 			return true, scopeKey, risk
@@ -193,11 +231,11 @@ func EvaluateToolApproval(
 
 	default: // PermissionDefault (and legacy aliases PermissionSmart / PermissionWorkspaceAuto)
 		if isShellToolName(toolName) {
-			if tools.IsReadOnlyShellCommand(cmd) || tools.IsSafeDefaultShellCommand(cmd) {
+			if !destructiveShell && (tools.IsReadOnlyShellCommand(cmd) || tools.IsSafeDefaultShellCommand(cmd)) {
 				return false, scopeKey, ""
 			}
 			risk := "medium"
-			if tools.IsHighRiskShellCommand(cmd) {
+			if destructiveShell || tools.IsHighRiskShellCommand(cmd) {
 				risk = "high"
 			}
 			return true, scopeKey, risk

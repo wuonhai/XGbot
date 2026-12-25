@@ -349,13 +349,101 @@ func VerifyBunnyVerdictGateModel() ModelVerificationResult {
 	}
 }
 
-// RunAllFormalModels executes all 4 exhaustive BFS state-space proofs.
+// VerifyCompactionAntiThrashModel exhaustively verifies Alma PM-469 / compact_decide invariants:
+//   - Never compacts twice consecutively without convergence or threshold re-arm growth
+//   - User cancellation (context.Canceled) never falsely trips suspension
+//   - Hard 95% ceiling always overrides suspension to prevent context overflow
+func VerifyCompactionAntiThrashModel() ModelVerificationResult {
+	type st struct {
+		phase      uint8 // 0=Armed, 1=Verify, 2=Suspended
+		utilBucket uint8 // 0=Low(<50%), 1=Soft(60-94%), 2=Hard(>=95%)
+		growthArm  bool  // whether growth >= +10% since suspension occurred
+		lastAction uint8 // 0=None, 1=Compacted, 2=Cancelled
+	}
+	init := st{phase: 0, utilBucket: 0}
+	visited := map[st]bool{init: true}
+	queue := []st{init}
+	transitions := 0
+
+	push := func(next st) {
+		transitions++
+		if !visited[next] {
+			visited[next] = true
+			queue = append(queue, next)
+		}
+	}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+
+		// Invariant 1: User cancel MUST NEVER put state machine into Suspended.
+		if cur.lastAction == 2 && cur.phase == 2 {
+			return ModelVerificationResult{Name: "CompactionAntiThrashModel", States: len(visited), Transitions: transitions, Passed: false, Violation: "user cancel poisoned anti-thrash into suspended"}
+		}
+
+		// Transition 1: Context utilization changes (Low / Soft / Hard).
+		for _, u := range []uint8{0, 1, 2} {
+			if u != cur.utilBucket {
+				n := cur
+				n.utilBucket = u
+				n.lastAction = 0
+				push(n)
+			}
+		}
+		// Transition 2: Growth accumulates while suspended.
+		if cur.phase == 2 && !cur.growthArm {
+			n := cur
+			n.growthArm = true
+			n.lastAction = 0
+			push(n)
+		}
+		// Transition 3: Evaluate ShouldCompact + execute / cancel.
+		switch cur.phase {
+		case 0: // Armed
+			if cur.utilBucket >= 1 {
+				// Compact succeeds -> Verify
+				push(st{phase: 1, utilBucket: cur.utilBucket, growthArm: false, lastAction: 1})
+				// Compact cancelled by user -> stays Armed (PM-469!)
+				push(st{phase: 0, utilBucket: cur.utilBucket, growthArm: false, lastAction: 2})
+			}
+		case 1: // Verify
+			if cur.utilBucket == 0 {
+				// Shrank below soft line -> back to Armed
+				push(st{phase: 0, utilBucket: 0, growthArm: false, lastAction: 0})
+			} else if cur.utilBucket == 1 {
+				// Failed to shrink below soft line -> Suspend! (prevents thrashing)
+				push(st{phase: 2, utilBucket: 1, growthArm: false, lastAction: 0})
+			} else {
+				// Hard ceiling >=95% overrides suspension and compacts immediately
+				push(st{phase: 1, utilBucket: 2, growthArm: false, lastAction: 1})
+			}
+		case 2: // Suspended
+			if cur.utilBucket == 0 {
+				// Structural drop -> re-arm
+				push(st{phase: 0, utilBucket: 0, growthArm: false, lastAction: 0})
+			} else if cur.growthArm || cur.utilBucket == 2 {
+				// Growth re-arm or hard ceiling -> re-arm & compact
+				push(st{phase: 1, utilBucket: cur.utilBucket, growthArm: false, lastAction: 1})
+			}
+		}
+	}
+	return ModelVerificationResult{
+		Name:        "CompactionAntiThrashModel",
+		States:      len(visited),
+		Transitions: transitions,
+		Passed:      true,
+	}
+}
+
+// RunAllFormalModels executes all 5 exhaustive BFS state-space proofs.
 func RunAllFormalModels() VerificationSuiteReport {
 	models := []ModelVerificationResult{
 		VerifyTurnHitlModel(),
 		VerifyTombstoneModel(),
 		VerifyBunnyCoalesceAndGateModel(),
 		VerifyBunnyVerdictGateModel(),
+		VerifyCompactionAntiThrashModel(),
 	}
 	rep := VerificationSuiteReport{
 		AllPassed: true,

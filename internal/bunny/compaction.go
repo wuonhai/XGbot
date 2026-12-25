@@ -75,9 +75,10 @@ type CompactionResult struct {
 	SavedTokens       int                 `json:"saved_tokens"`
 	DroppedMessages   int                 `json:"dropped_messages"`
 	TrimmedToolBlocks int                 `json:"trimmed_tool_blocks"`
-	LedgerSummary     string              `json:"ledger_summary"`
-	HistorySummary    string              `json:"history_summary"`
-	RetainedMessages  []CompactionMessage `json:"retained_messages"`
+	LedgerSummary          string              `json:"ledger_summary"`
+	HistorySummary         string              `json:"history_summary"`
+	BackstoppedIdentifiers []string            `json:"backstopped_identifiers,omitempty"`
+	RetainedMessages       []CompactionMessage `json:"retained_messages"`
 }
 
 // EvaluateContextHealth measures context pressure using AVX2-accelerated token estimation.
@@ -252,12 +253,15 @@ func Compact6Share(messages []CompactionMessage, ledger []LedgerEntry, contextWi
 		histToks += t
 	}
 	historySummary := hist.String()
+	extractedIdents := ExtractIdentifiers(cleaned[:keepStart])
+	combinedCheckpoint := ledgerSummary + "\n" + historySummary
+	combinedCheckpoint, backstopped := BackstopDroppedIdentifiers(combinedCheckpoint, extractedIdents)
 
 	retained := make([]CompactionMessage, 0, len(cleaned)-keepStart+1)
 	retained = append(retained, CompactionMessage{
 		ID:      "compaction-checkpoint",
 		Role:    "system",
-		Content: ledgerSummary + "\n" + historySummary,
+		Content: combinedCheckpoint,
 	})
 	retained = append(retained, cleaned[keepStart:]...)
 
@@ -270,14 +274,15 @@ func Compact6Share(messages []CompactionMessage, ledger []LedgerEntry, contextWi
 		saved = 0
 	}
 	return CompactionResult{
-		Mode:              mode,
-		BeforeTokens:      health.EstimatedTokens,
-		AfterTokens:       afterTokens,
-		SavedTokens:       saved,
-		DroppedMessages:   keepStart,
-		TrimmedToolBlocks: trimmedTools,
-		LedgerSummary:     ledgerSummary,
-		HistorySummary:    historySummary,
-		RetainedMessages:  retained,
+		Mode:                   mode,
+		BeforeTokens:           health.EstimatedTokens,
+		AfterTokens:            afterTokens,
+		SavedTokens:            saved,
+		DroppedMessages:        keepStart,
+		TrimmedToolBlocks:      trimmedTools,
+		LedgerSummary:          ledgerSummary,
+		HistorySummary:         historySummary,
+		BackstoppedIdentifiers: backstopped,
+		RetainedMessages:       retained,
 	}
 }

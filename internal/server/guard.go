@@ -5,9 +5,51 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/wuonhai/XGbot/internal/ai"
 )
+
+func stripVolatileTimingKeys(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			if strings.HasSuffix(k, "Ms") || strings.HasSuffix(k, "At") ||
+				k == "timestamp" || k == "duration" || k == "elapsed" || k == "duration_ms" {
+				continue
+			}
+			out[k] = stripVolatileTimingKeys(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = stripVolatileTimingKeys(elem)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func normalizeContentBlocksForLoop(blocks []ai.ContentBlock) any {
+	out := make([]any, len(blocks))
+	for i, blk := range blocks {
+		if blk.Type == "text" {
+			trimmed := strings.TrimSpace(blk.Text)
+			if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
+				var parsed any
+				if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+					out[i] = map[string]any{"type": blk.Type, "json": stripVolatileTimingKeys(parsed)}
+					continue
+				}
+			}
+		}
+		out[i] = blk
+	}
+	return out
+}
 
 // LoopGuardVersion is the current loop-guard fingerprinting version.
 const LoopGuardVersion uint8 = 1
@@ -101,7 +143,7 @@ func (g *LoopGuard) Observe(name string, args any, result ai.Message, version ui
 	if spillHash := extractSpillSHA256(result.Details); version >= 1 && len(spillHash) == 64 {
 		outputDigest = sha256JSON([]any{result.IsError, spillHash})
 	} else {
-		outputDigest = sha256JSON([]any{result.IsError, result.Content})
+		outputDigest = sha256JSON([]any{result.IsError, normalizeContentBlocksForLoop(result.Content)})
 	}
 	current := loopObservation{
 		input:  inputDigest,

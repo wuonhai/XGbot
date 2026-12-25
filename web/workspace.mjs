@@ -423,7 +423,7 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
     )
     const quickRow = el('div', 'bunnyActionRow')
     quickRow.append(
-      action('bunnyVerifyBtn', '4 模型 BFS 验证', async () => {
+      action('bunnyVerifyBtn', '5 模型 BFS 验证', async () => {
         try {
           const rep = await request('/bunny/verify')
           const list = el('div', 'bunnyVerifyList')
@@ -431,7 +431,7 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
           for (const m of rep.models || []) {
             list.append(el('div', 'bunnyOutboxItem', `${m.passed ? 'PASS' : 'FAIL'} · ${m.name} (${m.states} states / ${m.transitions} transitions)`))
           }
-          modal('形式化状态机穷举证明 (4 模型)', list)
+          modal('形式化状态机穷举证明 (5 模型)', list)
         } catch (err) { toast(err.message) }
       }, 'secondaryBtn'),
       action('bunnyFlushBtn', '触发批聚合', async () => {

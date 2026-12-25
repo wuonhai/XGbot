@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/wuonhai/XGbot/internal/agent"
 	"github.com/wuonhai/XGbot/internal/ai"
+	"github.com/wuonhai/XGbot/internal/userwait"
 )
 
 const sessionEventChannelCapacity = 1024
@@ -155,6 +156,7 @@ type ApprovalGate struct {
 	broker        *EventBroker
 	auditLedger   *AuditLedger
 	onEvent       func(ServerEvent)
+	waitTracker   *userwait.Tracker
 }
 
 // NewApprovalGate creates an ApprovalGate wired to an EventBroker and optional AuditLedger.
@@ -168,7 +170,13 @@ func NewApprovalGate(broker *EventBroker, auditLedger *AuditLedger, onEvent func
 		broker:        broker,
 		auditLedger:   auditLedger,
 		onEvent:       onEvent,
+		waitTracker:   userwait.NewTracker(),
 	}
+}
+
+// WaitTracker returns the pause-aware userwait.Tracker used to freeze active timers during HITL waits.
+func (g *ApprovalGate) WaitTracker() *userwait.Tracker {
+	return g.waitTracker
 }
 
 // AllowScope records a session-level allowlist scope (e.g. "bash:git", "write").
@@ -219,6 +227,8 @@ func (g *ApprovalGate) Ask(
 			Reason: "Tool execution aborted",
 		}, ""
 	}
+	endWait := g.waitTracker.Begin(sessionID)
+	defer endWait()
 	if approvalID == "" {
 		approvalID = uuid.NewString()
 	}

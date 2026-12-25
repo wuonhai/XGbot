@@ -521,7 +521,7 @@ func NewHandler(state *AppState) http.Handler {
 		handleSetPermissionMode(state, w, r)
 	})
 
-	return corsMiddleware(state.Config().CORSOrigins, mux)
+	return originGuardMiddleware(state.Config().CORSOrigins, corsMiddleware(state.Config().CORSOrigins, mux))
 }
 
 func handleHealth(state *AppState, w http.ResponseWriter, _ *http.Request) {

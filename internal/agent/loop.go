@@ -359,7 +359,10 @@ func streamAssistantResponse(
 		return msg, nil
 	}
 
-	es := streamFn(ctx, cfg.Model, llmCtx, opts)
+	streamCtx, streamCancel := context.WithCancel(ctx)
+	defer streamCancel()
+
+	es := streamFn(streamCtx, cfg.Model, llmCtx, opts)
 	if es == nil {
 		msg := errorAssistantMessage(cfg, "stream function returned nil event stream")
 		startCopy := cloneMessage(msg)
@@ -370,10 +373,13 @@ func streamAssistantResponse(
 	}
 
 	var (
-		started     bool
-		aborted     bool
-		lastPartial *ai.Message
-		finalMsg    *ai.Message
+		started        bool
+		aborted        bool
+		lastPartial    *ai.Message
+		finalMsg       *ai.Message
+		reasonLoop     ReasoningLoopDetector
+		runawayTool    RunawayToolInputDetector
+		degeneracyStop string
 	)
 
 readLoop:
@@ -399,6 +405,21 @@ readLoop:
 			case ai.EventTextStart, ai.EventTextDelta, ai.EventTextEnd,
 				ai.EventThinkingStart, ai.EventThinkingDelta, ai.EventThinkingEnd,
 				ai.EventToolCallStart, ai.EventToolCallDelta, ai.EventToolCallEnd:
+				if ev.Type == ai.EventThinkingDelta && reasonLoop.Feed(ev.Delta) {
+					degeneracyStop = ReasoningLoopAbortMessage
+					streamCancel()
+					break readLoop
+				}
+				if ev.Type == ai.EventToolCallStart {
+					runawayTool.Reset()
+				}
+				if ev.Type == ai.EventToolCallDelta {
+					if tripped, _ := runawayTool.Feed(ev.Delta); tripped {
+						degeneracyStop = RunawayToolInputAbortMsg
+						streamCancel()
+						break readLoop
+					}
+				}
 				if ev.Partial != nil {
 					cp := cloneMessage(*ev.Partial)
 					normalizeAssistantDefaults(&cp, cfg)
@@ -428,7 +449,9 @@ readLoop:
 	}
 
 	var result ai.Message
-	if aborted {
+	if degeneracyStop != "" {
+		result = errorAssistantMessage(cfg, degeneracyStop)
+	} else if aborted {
 		// Check non-blockingly if a terminal event was already queued before abort broke out.
 		select {
 		case ev, ok := <-es.Events():

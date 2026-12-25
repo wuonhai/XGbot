@@ -140,7 +140,15 @@ func OpenStore(dbPath string) (*Store, error) {
 		}
 	}
 
-	writeDB, err := sql.Open("sqlite", dbPath)
+	writerDSN := dbPath
+	if dbPath != ":memory:" {
+		if strings.Contains(dbPath, "?") {
+			writerDSN = dbPath + "&_txlock=immediate"
+		} else {
+			writerDSN = dbPath + "?_txlock=immediate"
+		}
+	}
+	writeDB, err := sql.Open("sqlite", writerDSN)
 	if err != nil {
 		return nil, fmt.Errorf("store open writer: %w", err)
 	}
@@ -148,6 +156,8 @@ func OpenStore(dbPath string) (*Store, error) {
 	writeDB.SetMaxIdleConns(1)
 
 	pragmas := []string{
+		// Alma store.go ordering: auto_vacuum MUST precede journal_mode=WAL on fresh DBs.
+		"PRAGMA auto_vacuum=INCREMENTAL;",
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA synchronous=NORMAL;",
 		"PRAGMA temp_store=MEMORY;",

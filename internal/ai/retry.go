@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -45,6 +46,11 @@ var nonRetryableLimitPattern = regexp.MustCompile(`(?i)(?:` + strings.Join([]str
 	`subscription_sharing_workplace_individual_usage_limit_exceeded`,
 	`"code"\s*:\s*"?1308(?:$|[^0-9])`,
 	`reached (?:your monthly|today's) .*?(?:allowance|limit)`,
+	`额度不足`,
+	`余额不足`,
+	`配额已用尽`,
+	`超出配额`,
+	`已达(?:使用)?上限`,
 }, "|") + `)`)
 
 var retryableErrorPattern = regexp.MustCompile(`(?i)(?:` + strings.Join([]string{
@@ -72,13 +78,12 @@ var retryableErrorPattern = regexp.MustCompile(`(?i)(?:` + strings.Join([]string
 	`upstream.?sse.?stream.?failed`,
 	`network.?error`,
 	`connection.?error`,
-	`connection.?refused`,
 	`connection.?lost`,
 	`connection.?closed`,
 	`connection reset`,
 	`other side closed`,
 	`fetch failed`,
-	`(?:^|[^a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?:$|[^a-z0-9_])`,
+	`(?:^|[^a-z0-9_])(?:ECONNRESET|ECONNABORTED|ETIMEDOUT|EPIPE)(?:$|[^a-z0-9_])`,
 	`socket hang up`,
 	`timed? out`,
 	`timeout`,
@@ -97,6 +102,7 @@ var retryableErrorPattern = regexp.MustCompile(`(?i)(?:` + strings.Join([]string
 	`please retry your request`,
 	`try your request again`,
 	`ResourceExhausted`,
+	`Floating point NaN`,
 }, "|") + `)`)
 
 // IsRetryableStatus reports whether an HTTP status code is transient and safe to retry.
@@ -107,20 +113,59 @@ func IsRetryableStatus(status int) bool {
 	}
 	switch status {
 	case http.StatusRequestTimeout, // 408
-		http.StatusConflict,         // 409
-		http.StatusTooManyRequests:  // 429
+		http.StatusConflict,        // 409
+		http.StatusTooManyRequests: // 429
 		return true
 	}
 	return status >= 500
 }
 
-// IsRetryableError reports whether an error represents a transient transport, stream,
-// or upstream failure safe to retry.
-func IsRetryableError(err error) bool {
+// CannotPassRetry reports whether err is structurally unrecoverable (ECONNREFUSED, DNS NXDOMAIN,
+// or EN/ZH billing/quota exhaustion) and must fail fast without wasting backoff retries
+// (Alma server-go/ai/retry.go pattern).
+func CannotPassRetry(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		return true
+	}
+	msg := err.Error()
+	if msg != "" && nonRetryableLimitPattern.MatchString(msg) {
+		return true
+	}
+	return false
+}
+
+// ShouldFailFastRetryAfter reports whether a Retry-After header demands waiting longer than
+// maxWait (default 60s), in which case callers should fail fast and surface the reset time.
+func ShouldFailFastRetryAfter(retryAfter string, maxWait time.Duration) (bool, time.Duration) {
+	if maxWait <= 0 {
+		maxWait = time.Duration(DefaultRetryMaxDelayMs) * time.Millisecond
+	}
+	trimmed := strings.TrimSpace(retryAfter)
+	if trimmed == "" {
+		return false, 0
+	}
+	if secs, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) {
+		d := time.Duration(math.Round(math.Max(0, secs*1000.0))) * time.Millisecond
+		return d > maxWait, d
+	}
+	if dt, err := http.ParseTime(trimmed); err == nil {
+		d := time.Until(dt)
+		return d > maxWait, d
+	}
+	return false, 0
+}
+
+// IsRetryableError reports whether an error represents a transient transport, stream,
+// or upstream failure safe to retry.
+func IsRetryableError(err error) bool {
+	if err == nil || CannotPassRetry(err) {
 		return false
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -133,9 +178,6 @@ func IsRetryableError(err error) bool {
 
 	msg := err.Error()
 	if msg == "" {
-		return false
-	}
-	if nonRetryableLimitPattern.MatchString(msg) {
 		return false
 	}
 	return retryableErrorPattern.MatchString(msg)
