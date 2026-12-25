@@ -120,8 +120,8 @@
               <span class="ctrlLabel">联网搜索</span>
             </button>
             <div class="popoverAnchor permAnchor">
-              <button type="button" id="permMode" class="permToggle" data-icon="shield" aria-haspopup="menu" aria-expanded="false" aria-label="切换权限策略">
-                <span class="permLabel">智能默认</span><i data-icon="chevron"></i>
+              <button type="button" id="permMode" class="permToggle" data-icon="shield" aria-haspopup="menu" aria-expanded="false" aria-label="切换确认偏好">
+                <span class="permLabel">流畅默认</span><i data-icon="chevron"></i>
               </button>
               <div id="permPopover" class="buiPopover permPopover" role="menu" hidden></div>
             </div>
@@ -138,7 +138,7 @@
           </div>
           <div class="inputLine">
             <button type="button" id="moreTools" class="icon" aria-label="附件与工具" aria-expanded="false" aria-controls="toolsBar" data-icon="plus"></button>
-            <textarea id="prompt" aria-label="消息" placeholder="消息（支持 /btw 零污染侧问）" rows="1"></textarea>
+            <textarea id="prompt" aria-label="消息" placeholder="消息" rows="1"></textarea>
             <button type="button" id="mic" class="icon" aria-label="语音输入" data-icon="mic"></button>
             <button type="button" id="pause" title="等待已启动的操作完成后暂停" hidden>暂停</button>
             <button type="submit" id="send" class="icon btnPrimary" aria-label="发送消息" data-icon="up" disabled></button>
@@ -160,10 +160,10 @@
     </div>
     <div id="profileTabs" role="tablist" aria-label="智能体信息">
       <button role="tab" data-tab="tasks" data-icon="list">任务</button>
-      <button role="tab" data-tab="bunny" data-icon="bolt">常驻</button>
+      <button role="tab" data-tab="bunny" data-icon="bolt" class="adminOnlyTab" hidden>常驻</button>
       <button role="tab" data-tab="topics" data-icon="chat">主题</button>
-      <button role="tab" data-tab="permissions" data-icon="shield">权限</button>
-      <button role="tab" data-tab="identity" data-icon="fingerprint">身份</button>
+      <button role="tab" data-tab="permissions" data-icon="shield">连接</button>
+      <button role="tab" data-tab="identity" data-icon="fingerprint">助手</button>
     </div>
     <div id="profileContent" role="tabpanel"></div>
   </aside>

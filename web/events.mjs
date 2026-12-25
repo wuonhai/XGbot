@@ -252,6 +252,8 @@ export class Conversation {
         row.approvalId = data.approval_id
         row.scopeKey = data.scope_key || ''
         row.risk = data.risk || ''
+        row.reason = data.reason || ''
+        row.connectorName = data.connector_name || ''
         row.state = 'approval'
         row.pending = false
         break

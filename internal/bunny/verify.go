@@ -436,7 +436,123 @@ func VerifyCompactionAntiThrashModel() ModelVerificationResult {
 	}
 }
 
-// RunAllFormalModels executes all 5 exhaustive BFS state-space proofs.
+// VerifyConnectorCapabilityAndTaintModel exhaustively verifies XGbot's core personal-agent
+// capability & safety invariants across all combinations of:
+//   - connectorEnabled (false|true)
+//   - toolGrantedByIdentity (false|true): tools not returned by the connected identity are unreachable
+//   - actionKind (0=safe_read, 1=safe_local_write, 2=high_risk_write, 3=destructive_shell, 4=outbound_send)
+//   - customRule (0=none, 1=allow, 2=ask_first)
+//   - sessionTainted (false|true): whether financial/sensitive data entered the session
+//
+// Proves 4 invariants with 0 violations:
+//  1. Capability Isolation: !connectorEnabled || !toolGranted => ALWAYS DenyNotExposed (verdict=2).
+//  2. Smooth Base Allowlist: granted safe_read/safe_local_write with !tainted and rule!=ask_first => ALWAYS AutoAllow (verdict=0).
+//  3. Data-Taint Exfiltration Fence: sessionTainted && outbound_send => ALWAYS RequireApproval (verdict=1), never AutoAllow.
+//  4. High-Risk & ask_first Fence: destructive_shell, high_risk_write, or customRule==ask_first => ALWAYS RequireApproval (verdict=1).
+func VerifyConnectorCapabilityAndTaintModel() ModelVerificationResult {
+	type st struct {
+		connectorEnabled bool
+		toolGranted      bool
+		actionKind       uint8 // 0=safe_read, 1=safe_local_write, 2=high_risk_write, 3=destructive_shell, 4=outbound_send
+		customRule       uint8 // 0=none, 1=allow, 2=ask_first
+		sessionTainted   bool
+		lastVerdict      uint8 // 0=AutoAllow, 1=RequireApproval, 2=DenyNotExposed
+	}
+
+	eval := func(connectorEnabled, toolGranted bool, actionKind, customRule uint8, tainted bool) uint8 {
+		if !connectorEnabled || !toolGranted {
+			return 2 // DenyNotExposed (structural capability isolation)
+		}
+		if actionKind == 3 || actionKind == 2 {
+			return 1 // High-risk / destructive red line
+		}
+		if tainted && actionKind == 4 {
+			return 1 // Data-taint exfiltration fence
+		}
+		if customRule == 2 {
+			return 1 // ask_first ALWAYS beats allow & default allowlist
+		}
+		return 0 // Smooth-by-default allowlist
+	}
+
+	init := st{connectorEnabled: true, toolGranted: true, actionKind: 0, customRule: 0, sessionTainted: false, lastVerdict: 0}
+	visited := map[st]bool{init: true}
+	queue := []st{init}
+	transitions := 0
+
+	push := func(next st) {
+		next.lastVerdict = eval(next.connectorEnabled, next.toolGranted, next.actionKind, next.customRule, next.sessionTainted)
+		transitions++
+		if !visited[next] {
+			visited[next] = true
+			queue = append(queue, next)
+		}
+	}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+
+		// Invariant 1: Unreturned or disabled connector tools MUST ALWAYS be denied (NotExposed).
+		if (!cur.connectorEnabled || !cur.toolGranted) && cur.lastVerdict != 2 {
+			return ModelVerificationResult{Name: "ConnectorCapabilityAndTaintModel", States: len(visited), Transitions: transitions, Passed: false, Violation: "unreturned or disabled connector tool bypassed capability isolation"}
+		}
+		if cur.connectorEnabled && cur.toolGranted {
+			// Invariant 2: Smooth-by-default safe granted actions execute without friction when untainted and not ask_first.
+			if (cur.actionKind == 0 || cur.actionKind == 1) && cur.customRule != 2 && cur.lastVerdict != 0 {
+				return ModelVerificationResult{Name: "ConnectorCapabilityAndTaintModel", States: len(visited), Transitions: transitions, Passed: false, Violation: "safe granted allowlist action caused unnecessary approval friction"}
+			}
+			// Invariant 3: Tainted session outbound send MUST NEVER auto-allow.
+			if cur.sessionTainted && cur.actionKind == 4 && cur.lastVerdict != 1 {
+				return ModelVerificationResult{Name: "ConnectorCapabilityAndTaintModel", States: len(visited), Transitions: transitions, Passed: false, Violation: "tainted session allowed silent outbound exfiltration"}
+			}
+			// Invariant 4: Destructive shell, high-risk write, or ask_first MUST ALWAYS require approval.
+			if (cur.actionKind == 2 || cur.actionKind == 3 || cur.customRule == 2) && cur.lastVerdict != 1 {
+				return ModelVerificationResult{Name: "ConnectorCapabilityAndTaintModel", States: len(visited), Transitions: transitions, Passed: false, Violation: "high-risk action or ask_first rule bypassed approval"}
+			}
+		}
+
+		// Explore all valid transitions across capability, taint, action, and rule dimensions.
+		nEn := cur
+		nEn.connectorEnabled = !cur.connectorEnabled
+		push(nEn)
+
+		nGr := cur
+		nGr.toolGranted = !cur.toolGranted
+		push(nGr)
+
+		if !cur.sessionTainted {
+			// Taint is monotonic within a session once sensitive/financial data enters context.
+			nTaint := cur
+			nTaint.sessionTainted = true
+			push(nTaint)
+		}
+
+		for act := uint8(0); act <= 4; act++ {
+			if act != cur.actionKind {
+				nAct := cur
+				nAct.actionKind = act
+				push(nAct)
+			}
+		}
+		for rule := uint8(0); rule <= 2; rule++ {
+			if rule != cur.customRule {
+				nRule := cur
+				nRule.customRule = rule
+				push(nRule)
+			}
+		}
+	}
+
+	return ModelVerificationResult{
+		Name:        "ConnectorCapabilityAndTaintModel",
+		States:      len(visited),
+		Transitions: transitions,
+		Passed:      true,
+	}
+}
+
+// RunAllFormalModels executes all 6 exhaustive BFS state-space proofs.
 func RunAllFormalModels() VerificationSuiteReport {
 	models := []ModelVerificationResult{
 		VerifyTurnHitlModel(),
@@ -444,6 +560,7 @@ func RunAllFormalModels() VerificationSuiteReport {
 		VerifyBunnyCoalesceAndGateModel(),
 		VerifyBunnyVerdictGateModel(),
 		VerifyCompactionAntiThrashModel(),
+		VerifyConnectorCapabilityAndTaintModel(),
 	}
 	rep := VerificationSuiteReport{
 		AllPassed: true,

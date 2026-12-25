@@ -40,6 +40,12 @@ func originGuardMiddleware(allowedOrigins []string, next http.Handler) http.Hand
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Fast path for non-browser loopback CLI/health requests (zero lowercasing/net.ParseIP allocs).
+		if isFastLoopbackHost(r.Host) && len(r.Header["Origin"]) == 0 && len(r.Header["Sec-Fetch-Site"]) == 0 {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		if !isAllowedLocalHost(r.Host, r.RemoteAddr, allowedHosts) {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Forbidden: invalid Host header (DNS rebinding protection)"})
 			return
@@ -63,6 +69,34 @@ func originGuardMiddleware(allowedOrigins []string, next http.Handler) http.Hand
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isFastLoopbackHost(h string) bool {
+	if h == "127.0.0.1" || h == "localhost" || h == "[::1]" {
+		return true
+	}
+	if strings.HasPrefix(h, "127.0.0.1:") {
+		return isAllDigits(h[len("127.0.0.1:"):])
+	}
+	if strings.HasPrefix(h, "localhost:") {
+		return isAllDigits(h[len("localhost:"):])
+	}
+	if strings.HasPrefix(h, "[::1]:") {
+		return isAllDigits(h[len("[::1]:"):])
+	}
+	return false
+}
+
+func isAllDigits(s string) bool {
+	if len(s) == 0 || len(s) > 5 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func stripPort(hostport string) string {

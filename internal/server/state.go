@@ -116,6 +116,7 @@ type ManagedSession struct {
 	Broker          *EventBroker
 	Session         *session.AgentSession
 	ApprovalGate    *ApprovalGate
+	TaintGuard      *SessionTaintGuard
 	ConfirmTools    []string
 	SpillDir        string
 	SubagentReports *session.SubagentReportCollector
@@ -248,6 +249,8 @@ type AppState struct {
 
 	lazyStore   *store.LazyStore
 	bunnyActor  *bunny.Actor
+	connectors  *ConnectorRegistry
+	rules       *CustomRuleStore
 	healthCache atomic.Pointer[[]byte]
 }
 
@@ -332,6 +335,8 @@ func NewAppState(cfg ServerConfig) (*AppState, error) {
 		auditLedger:  auditLedger,
 		sessions:     make(map[string]*ManagedSession),
 		lazyStore:    lazyStore,
+		connectors:   NewConnectorRegistry(cfg.SessionsDir),
+		rules:        NewCustomRuleStore(cfg.SessionsDir),
 	}
 	app.bunnyActor = bunny.NewActor(bunny.Config{
 		Cwd:        cfg.Cwd,
@@ -365,6 +370,8 @@ func (a *AppState) Close() {
 
 func (a *AppState) Config() ServerConfig                   { return a.config }
 func (a *AppState) Providers() *ProviderStore              { return a.providers }
+func (a *AppState) Connectors() *ConnectorRegistry         { return a.connectors }
+func (a *AppState) Rules() *CustomRuleStore                { return a.rules }
 func (a *AppState) ActiveModel() ai.Model                  { return a.providers.ActiveModel() }
 func (a *AppState) SkillsResult() session.LoadSkillsResult { return a.skillsResult }
 func (a *AppState) AuditLedger() *AuditLedger              { return a.auditLedger }
@@ -621,7 +628,7 @@ func (a *AppState) buildManagedSession(
 
 	// Session-scoped L1 spill directory strictly inside OS temp dir, composed with secret output redaction.
 	spillDir := filepath.Join(os.TempDir(), "xgbot-spill", sessionID)
-	spillHook := a.afterToolRedactHook(session.NewSpillPolicy(spillDir).AfterToolCallHook())
+	baseSpillHook := a.afterToolRedactHook(session.NewSpillPolicy(spillDir).AfterToolCallHook())
 
 	allSkills := a.skillsResult.Skills
 	subagentReports := session.NewSubagentReportCollector()
@@ -646,10 +653,19 @@ func (a *AppState) buildManagedSession(
 		EnableWebTools:  webEnabled,
 		Broker:          broker,
 		ApprovalGate:    approvalGate,
+		TaintGuard:      NewSessionTaintGuard(),
 		ConfirmTools:    mergedConfirm,
 		SpillDir:        spillDir,
 		SubagentReports: subagentReports,
 		AuditLedger:     a.auditLedger,
+	}
+	spillHook := func(ctx context.Context, toolCallID, toolName string, args map[string]any, res agent.ToolResult, durationMs int64) (agent.AfterToolCallResult, error) {
+		if managed.TaintGuard != nil {
+			connectors, _ := a.ListConnectors()
+			capRes := ResolveToolCapability(connectors, toolName)
+			managed.TaintGuard.ObserveToolRead(toolName, capRes, args)
+		}
+		return baseSpillHook(ctx, toolCallID, toolName, args, res, durationMs)
 	}
 	baseStream := a.config.StreamFn
 	if baseStream == nil {
@@ -1054,12 +1070,17 @@ func (m *ManagedSession) buildBeforeToolCallHook(
 			return agent.BeforeToolCallResult{Block: true, Reason: "Shell access to protected XGbot credential/config storage is blocked"}, nil
 		}
 
-		// 4. Smart / preset-aware HITL approval gate.
+		// 4. Capability-based connector isolation + smooth-by-default high-risk/taint/rule HITL gate.
 		policy, err := m.policy()
 		if err != nil || policy.denied(toolName) {
 			return agent.BeforeToolCallResult{Block: true, Reason: botRevoked}, nil
 		}
-		requiresConfirm, scopeKey, risk := policy.approval(hostConfirmSet, confirmSet, cwd, toolName, args, m.ApprovalGate.IsScopeAllowed)
+		connectors, _ := m.app.ListConnectors()
+		dec := policy.approvalWithGuard(hostConfirmSet, confirmSet, cwd, toolName, args, m.ApprovalGate.IsScopeAllowed, connectors, m.TaintGuard, m.app.rules)
+		if dec.Blocked {
+			return agent.BeforeToolCallResult{Block: true, Reason: dec.BlockReason}, nil
+		}
+		requiresConfirm := dec.NeedsApproval
 		if requiresConfirm {
 			res, deferred := m.ApprovalGate.Ask(
 				ctx,
@@ -1070,8 +1091,10 @@ func (m *ManagedSession) buildBeforeToolCallHook(
 				args,
 				m.Journal.PauseCh(),
 				m.Journal.InterruptCh(),
-				scopeKey,
-				risk,
+				dec.ScopeKey,
+				dec.Risk,
+				dec.Reason,
+				dec.ConnectorName,
 			)
 			if deferred != "" {
 				m.Journal.Defer(toolCallID)
@@ -1089,11 +1112,16 @@ func (m *ManagedSession) buildBeforeToolCallHook(
 			}
 		}
 
-		// 5. Record durable Intent before executing tool.
+		// 5. Record durable Intent before executing tool (re-verify no mid-flight policy tightening).
 		policy, err = m.policy()
-		nowRequires, _, _ := policy.approval(hostConfirmSet, confirmSet, cwd, toolName, args, m.ApprovalGate.IsScopeAllowed)
-		if err != nil || policy.denied(toolName) || nowRequires && !requiresConfirm {
-			return agent.BeforeToolCallResult{Block: true, Reason: botRevoked}, nil
+		connectors, _ = m.app.ListConnectors()
+		recheck := policy.approvalWithGuard(hostConfirmSet, confirmSet, cwd, toolName, args, m.ApprovalGate.IsScopeAllowed, connectors, m.TaintGuard, m.app.rules)
+		if err != nil || policy.denied(toolName) || recheck.Blocked || (recheck.NeedsApproval && !requiresConfirm) {
+			reason := botRevoked
+			if recheck.Blocked && recheck.BlockReason != "" {
+				reason = recheck.BlockReason
+			}
+			return agent.BeforeToolCallResult{Block: true, Reason: reason}, nil
 		}
 		isSafe := isSafeReplayTool(toolName)
 		_, admitted, err := m.Journal.RecordIntent(toolCallID, toolName, args, isSafe)

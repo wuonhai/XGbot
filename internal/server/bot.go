@@ -197,11 +197,17 @@ func (m *ManagedSession) beginTurn(prompt string, budget RunBudget, key, topic s
 	if err != nil {
 		return StartAction{}, err
 	}
+	connectors, _ := m.app.ListConnectors()
 	b := &botTurn{botProfile: p}
 	for _, t := range m.Session.Agent().Tools() {
-		if !p.denied(t.Name()) {
-			b.AvailableTools = append(b.AvailableTools, t.Name())
+		if p.denied(t.Name()) {
+			continue
 		}
+		capRes := ResolveToolCapability(connectors, t.Name())
+		if capRes.Managed && !capRes.Allowed {
+			continue
+		}
+		b.AvailableTools = append(b.AvailableTools, t.Name())
 	}
 	for _, s := range m.app.skillsResult.Skills {
 		if !slices.Contains(p.DisabledSkills, s.Name) {
@@ -253,6 +259,53 @@ func (p botPolicy) approval(host, confirm map[string]struct{}, cwd, name string,
 		return true, "", risk
 	}
 	return ask, scope, risk
+}
+
+func (p botPolicy) approvalWithGuard(
+	host, confirm map[string]struct{},
+	cwd, name string,
+	args map[string]any,
+	allowed func(string) bool,
+	connectors []ConnectorView,
+	taint *SessionTaintGuard,
+	rules *CustomRuleStore,
+) GuardDecision {
+	dec := EvaluateToolApprovalWithGuard(p.mode, host, confirm, cwd, name, args, allowed, connectors, taint, rules)
+	if dec.Blocked {
+		return dec
+	}
+	if p.frozen != nil && p.frozen.Mode != p.mode {
+		old := EvaluateToolApprovalWithGuard(p.frozen.Mode, host, confirm, cwd, name, args, allowed, connectors, taint, rules)
+		if old.Blocked {
+			return old
+		}
+		if old.NeedsApproval && (!dec.NeedsApproval || old.Risk == "high") {
+			dec = old
+		}
+	}
+	if p.ask(name) {
+		dec.NeedsApproval = true
+		dec.ScopeKey = ""
+		if dec.Risk == "" {
+			dec.Risk = "medium"
+		}
+		if dec.Reason == "" {
+			dec.Reason = "该工具在工作区配置中设为每次审批。"
+		}
+		return dec
+	}
+	// Preserve legacy MCP approval behavior for non-default modes or non-safe plugin actions.
+	if strings.HasPrefix(name, "mcp_") && args["action"] != "list" && args["action"] != "describe" {
+		capRes := ResolveToolCapability(connectors, name)
+		if p.mode != PermissionDefault || !capRes.Managed || capRes.Spec.Risk != "safe" {
+			dec.NeedsApproval = true
+			dec.ScopeKey = ""
+			if dec.Risk == "" {
+				dec.Risk = "medium"
+			}
+		}
+	}
+	return dec
 }
 
 func (p botPolicy) skills(all []session.Skill) []session.Skill {

@@ -57,7 +57,7 @@ func buildHealthJSON(state *AppState) []byte {
 		"simd_avx2":          simdaccel.HasAVX2(),
 		"bunny_always_on":    true,
 		"origin_guard":       true,
-		"formal_models":      5,
+		"formal_models":      6,
 	}
 	b, _ := json.Marshal(payload)
 	return b
@@ -353,6 +353,36 @@ func registerBunnyRoutes(mux *http.ServeMux, state *AppState) {
 			return
 		}
 		writeJSON(w, http.StatusOK, state.Bunny().SideLaneBTW(req.SpaceID, q))
+	})
+
+	// Invisible Harness Auto-Triage for Side-Questions (eliminates user need to type /btw)
+	mux.HandleFunc("POST /bunny/triage", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SpaceID     string `json:"space_id"`
+			Message     string `json:"message"`
+			SessionBusy bool   `json:"session_busy"`
+		}
+		if err := decodeJSON(r.Body, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		dec := bunny.ClassifySideLaneQuery(req.SessionBusy, req.Message)
+		if dec.Route != bunny.RouteSideLane {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"route":  dec.Route,
+				"reason": dec.Reason,
+			})
+			return
+		}
+		ans := state.Bunny().SideLaneBTW(req.SpaceID, dec.Question)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"route":          dec.Route,
+			"reason":         dec.Reason,
+			"question":       dec.Question,
+			"answer":         ans.Answer,
+			"zero_pollution": ans.ZeroPollution,
+			"rare_word_hits": ans.RareWordHits,
+		})
 	})
 
 	// Dual-Column CJK FTS5 Search, Rare-Word Precheck & ConversationRead

@@ -73,6 +73,8 @@ func NewHandler(state *AppState) http.Handler {
 	registerScheduleRoutes(mux, state)
 	registerBotRoutes(mux, state)
 	registerBunnyRoutes(mux, state)
+	registerConnectorRoutes(mux, state)
+	registerRuleRoutes(mux, state)
 	state.startScheduler()
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {

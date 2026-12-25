@@ -1115,14 +1115,9 @@ func (a *Actor) SideLaneBTW(spaceID, question string) BTWResponse {
 	q := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(question), "/btw"))
 	slug := SanitizeSlug(defaultIfEmpty(spaceID, "default"))
 
-	var briefGoal, constraints string
+	var constraints string
 	var ledgerCount int
 	a.call(func() {
-		if slot, ok := a.spaceByID[slug]; ok {
-			if sp, ok2 := a.spaces.Get(slot); ok2 {
-				briefGoal = sp.Sections["Goal"]
-			}
-		}
 		var entries []LedgerEntry
 		a.ledger.ForEach(func(_ arena.SlotID, e *LedgerEntry) bool {
 			if e.SpaceID == slug && e.Active {
@@ -1147,22 +1142,27 @@ func (a *Actor) SideLaneBTW(spaceID, question string) BTWResponse {
 	}
 
 	var b strings.Builder
-	b.WriteString("【/btw 零污染侧通道】\n")
-	if briefGoal != "" {
-		b.WriteString("当前空间目标：")
-		b.WriteString(strings.ReplaceAll(strings.TrimSpace(briefGoal), "\n", " "))
-		b.WriteByte('\n')
-	}
 	if len(rareHits) > 0 {
-		b.WriteString("命中历史稀缺词召回：\n")
+		b.WriteString("为你找到相关历史记录：\n")
 		for _, h := range rareHits {
-			b.WriteString("- ")
+			b.WriteString("· ")
 			b.WriteString(h.Label)
 			b.WriteByte('\n')
 		}
+	} else if ledgerCount > 0 {
+		b.WriteString("当前记录的要点：\n")
+		for _, line := range strings.Split(strings.TrimSpace(constraints), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "##") {
+				continue
+			}
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
 	} else {
-		b.WriteString("已基于 70/30 工作态账本与空间简报即时回应（未写入主对话上下文）：\n")
-		b.WriteString(strings.TrimSpace(constraints))
+		b.WriteString("暂未在历史记忆中查到「")
+		b.WriteString(q)
+		b.WriteString("」的相关记录；这条顺便提问不会打断或影响当前主任务。")
 	}
 
 	resp := BTWResponse{

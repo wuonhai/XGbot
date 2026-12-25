@@ -237,6 +237,8 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
   const mobile = matchMedia('(max-width: 760px)')
   let tab = 'tasks', prev, agentName = load('agentName', 'XGbot')
   let bot, savingBot = false, bunnySnap = null, bunnyVer = 0, bunnyDraft = null, bunnySaving = false
+  let connectors = [], rules = [], connVer = 0, savingConn = false, adminMode = false
+  const visibleTabs = () => tabs.filter(t => !t.hidden)
   const schedule = schedules({modal, state, request, refresh, go})
   const collapsed = new Set()
   function section(title, key = title) {
@@ -384,7 +386,7 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
       const label = card?.live ? '进行中' : sessionBucket(t.modified)
       if (!groups.has(label)) groups.set(label, section(label))
       const meta = card && taskLabels[card.status]
-      const bunnyTag = t.bunnyTier ? `${t.bunnyTier}·${t.bunnyAttention || 'L0'}` : ''
+      const bunnyTag = adminMode && t.bunnyTier ? `${t.bunnyTier}·${t.bunnyAttention || 'L0'}` : ''
       const node = item(card?.live ? 'refresh' : t.scheduleId ? 'calendar' : 'task', t.title, card?.detail || t.preview,
         [meta, bunnyTag, timeOf(t.modified)].filter(Boolean).join(' · '), () => go(t.sessionId))
       if (t.sessionId === current.id) node.setAttribute('aria-current','true')
@@ -423,7 +425,7 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
     )
     const quickRow = el('div', 'bunnyActionRow')
     quickRow.append(
-      action('bunnyVerifyBtn', '5 模型 BFS 验证', async () => {
+      action('bunnyVerifyBtn', '6 模型 BFS 验证', async () => {
         try {
           const rep = await request('/bunny/verify')
           const list = el('div', 'bunnyVerifyList')
@@ -431,7 +433,7 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
           for (const m of rep.models || []) {
             list.append(el('div', 'bunnyOutboxItem', `${m.passed ? 'PASS' : 'FAIL'} · ${m.name} (${m.states} states / ${m.transitions} transitions)`))
           }
-          modal('形式化状态机穷举证明 (5 模型)', list)
+          modal('形式化状态机穷举证明 (6 模型)', list)
         } catch (err) { toast(err.message) }
       }, 'secondaryBtn'),
       action('bunnyFlushBtn', '触发批聚合', async () => {
@@ -537,36 +539,158 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
       }
     }
   }
+  async function reloadConnectorsAndRules() {
+    try {
+      const [cRes, rRes] = await Promise.all([
+        request('/connectors').catch(() => null),
+        request('/rules').catch(() => null),
+      ])
+      if (cRes?.connectors) connectors = cRes.connectors
+      if (rRes?.rules) rules = rRes.rules
+      connVer++
+      update()
+    } catch { /* ignore when offline */ }
+  }
+  function syncAdminMode(isAdmin) {
+    adminMode = Boolean(isAdmin)
+    document.body.classList.toggle('adminMode', adminMode)
+    const bunnyBtn = tabs.find(t => t.dataset.tab === 'bunny')
+    if (bunnyBtn) bunnyBtn.hidden = !adminMode
+    if (!adminMode && tab === 'bunny') tab = 'tasks'
+    const vis = visibleTabs()
+    $('#profileTabs').style.setProperty('--tab-count', String(vis.length))
+    const activeBtn = vis.find(t => t.dataset.tab === tab) || vis[0]
+    if (activeBtn) choose(activeBtn)
+    else update()
+  }
+  function renderConnectorsAndRules(permission) {
+    const guardSec = section('流畅安全保护', 'guardSummary')
+    guardSec.append(
+      el('p', 'hint', '常规操作与连接器已授权的安全能力默认流畅放行；仅破坏性命令、高危外部动作及读取敏感数据后的对外发送会提醒你确认。'),
+      item('shield', permission.label, '点击调整确认偏好', '', () => openSettings('permissions')),
+    )
+
+    const enabledCount = connectors.filter(c => c.enabled).length
+    const connSec = section(`已连接应用 · ${enabledCount}/${connectors.length}`, 'connectorsList')
+    if (!connectors.length) {
+      connSec.append(el('p', 'empty', '正在加载已连接应用…'))
+      reloadConnectorsAndRules()
+    } else {
+      connSec.append(el('p', 'hint', '能力边界由每个连接器按当前连接身份返回的权限自动隔离，未授予的动作不可调用。'))
+      for (const c of connectors) {
+        const card = el('div', 'connectorCard')
+        const head = el('div', 'connectorHead')
+        const toggle = el('input')
+        toggle.type = 'checkbox'
+        toggle.setAttribute('role', 'switch')
+        toggle.ariaLabel = c.name
+        toggle.dataset.connector = c.id
+        toggle.checked = Boolean(c.enabled)
+        toggle.disabled = savingConn
+        toggle.onchange = async () => {
+          savingConn = true
+          update()
+          try {
+            const res = await request('/connectors/' + encodeURIComponent(c.id), { enabled: toggle.checked }, undefined, 'PUT')
+            if (res?.connectors) connectors = res.connectors
+            connVer++
+            toast(toggle.checked ? `已开启「${c.name}」` : `已关闭「${c.name}」`)
+          } catch (err) {
+            toast(err.message)
+          } finally {
+            savingConn = false
+            update()
+          }
+        }
+        head.append(el('strong', '', c.name), toggle)
+        const meta = el('div', 'connectorMeta')
+        meta.append(
+          el('span', 'connectorBadge ' + (c.enabled ? 'ok' : ''), c.capability_summary || (c.enabled ? '已启用' : '已关闭')),
+        )
+        if (c.identity?.account_label) {
+          meta.append(el('span', 'connectorBadge', c.identity.account_label))
+        }
+        if (c.sensitivity === 'financial') {
+          meta.append(el('span', 'connectorBadge sensitive', '财务数据防泄露保护'))
+        } else if (c.sensitivity === 'sensitive') {
+          meta.append(el('span', 'connectorBadge sensitive', '敏感数据防泄露保护'))
+        }
+        card.append(head, el('p', 'connectorDesc', c.description || ''), meta)
+        connSec.append(card)
+      }
+    }
+
+    const ruleSec = section(`我的规则 · ${rules.length}`, 'customRules')
+    ruleSec.append(el('p', 'hint', '用自然语言补充长期偏好；规则冲突时，「先问我」始终优先。'))
+    const form = el('form', 'bunnyInlineForm')
+    const actSel = el('select')
+    actSel.id = 'customRuleAction'
+    actSel.add(new Option('先问我（优先）', 'ask_first'))
+    actSel.add(new Option('自动允许', 'allow'))
+    const ruleInput = field('customRuleInput', '例如：修改重要文件前先问我…', '')
+    const addBtn = action('addCustomRule', '添加规则', null, 'secondaryBtn')
+    form.onsubmit = async e => {
+      e.preventDefault()
+      const text = ruleInput.value.trim()
+      if (!text) return
+      try {
+        const res = await request('/rules', { action: actSel.value, text })
+        if (res?.rules) rules = res.rules
+        ruleInput.value = ''
+        connVer++
+        toast('规则已保存')
+        update()
+      } catch (err) { toast(err.message) }
+    }
+    form.append(actSel, ruleInput, addBtn)
+    ruleSec.append(form)
+    if (!rules.length) {
+      ruleSec.append(el('p', 'empty', '暂未添加自定义规则，默认按流畅白名单与高危红线运行。'))
+    } else {
+      for (const r of rules) {
+        const row = el('div', 'ruleItem')
+        const main = el('div', 'ruleItemMain')
+        main.append(
+          el('span', 'connectorBadge ' + (r.action === 'ask_first' ? 'sensitive' : 'ok'), r.action === 'ask_first' ? '先问我' : '自动允许'),
+          el('span', 'ruleItemText', r.text),
+        )
+        const del = button('删除', async () => {
+          try {
+            const res = await request('/rules/' + encodeURIComponent(r.id), undefined, undefined, 'DELETE')
+            if (res?.rules) rules = res.rules
+            connVer++
+            update()
+          } catch (err) { toast(err.message) }
+        }, 'ruleDelBtn')
+        row.append(main, del)
+        ruleSec.append(row)
+      }
+    }
+  }
   function update() {
     const snap = state()
     const { current, health, permission, board, topicIndex, cards } = snap
     if (!current || $('#profile').inert) return
     const activity = tab === 'tasks' && [...cards.values()].map(c => c.status + c.step + c.bunnyClaimPending).join('|')
     const deps = [tab, current, current.busy, current.model, current.enableWebTools,
-      permission, health.model, health.provider, board, topicIndex, activity, extracting, agentName, bot, savingBot, bunnyVer, bunnySaving]
+      permission, health.model, health.provider, board, topicIndex, activity, extracting, agentName, bot, savingBot, bunnyVer, bunnySaving, connVer, savingConn, adminMode]
     if (prev && deps.every((v, i) => v === prev[i])) return
     prev = deps
     const focus = document.activeElement?.id === 'topicSearch'
     content.replaceChildren()
     content.dataset.tab = tab
     if (tab === 'tasks') tasks(snap)
-    if (tab === 'bunny') renderBunny()
+    if (tab === 'bunny' && adminMode) renderBunny()
     if (tab === 'topics') topics(topicIndex)
     if (focus) $('#topicSearch')?.focus()
     if (tab === 'permissions') {
-      if (bot) renderAccess()
-      const group = section('当前会话')
-      group.append(item('shield', permission.label, '点击修改审批策略', '', () => openSettings('permissions')),
-        item('globe', '联网搜索', $('#webMode').title, '', () => {
-          narrowClose()
-          if ($('#toolsBar').hidden) $('#moreTools').click()
-          $('#webMode').focus()
-        }))
+      renderConnectorsAndRules(permission)
+      if (adminMode && bot) renderAccess()
     }
     if (tab === 'identity') {
       const p = bot?.profile
-      const identity = section('工作区身份')
-      identity.append(item('agent', agentName, p?.role || '设置角色与职责', '编辑身份', editAgent))
+      const identity = section('助手资料')
+      identity.append(item('agent', agentName, p?.role || '设置角色与职责', '编辑资料', editAgent))
       if (p) {
         for (const [label, value] of [['长期需求',p.requirements],['话术偏好',p.tone]]) {
           const text = el('button','botNote')
@@ -574,19 +698,26 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
           text.onclick = editAgent
           identity.append(text)
         }
-        const summary = bot.tools.filter(n => p.tools[n] !== 'deny').length + ' 项工具 · ' +
-          bot.skills.filter(n => !p.disabledSkills.includes(n)).length + ' 个 Skill · ' + p.enabledMcp.length + ' 个 MCP'
-        section('已启用的功能').append(item('shield',summary, '管理工具权限与功能', '', () => choose(tabs.find(t=>t.dataset.tab==='permissions'))))
+        const enabledConn = connectors.filter(c => c.enabled).length
+        const summary = adminMode
+          ? (bot.tools.filter(n => p.tools[n] !== 'deny').length + ' 项工具 · ' +
+             bot.skills.filter(n => !p.disabledSkills.includes(n)).length + ' 个 Skill · ' + p.enabledMcp.length + ' 个 MCP')
+          : (`已启用 ${enabledConn} 个连接器 · 流畅安全保护`)
+        section('已启用的连接').append(item('shield', summary, '管理已连接应用与规则', '', () => choose(tabs.find(t=>t.dataset.tab==='permissions'))))
       }
       section('模型与记忆').append(
         item('atom', current.model || health.model || '默认模型', health.provider),
-        item('memory', '长期记忆', '查看与维护工作区记忆', '', () => openSettings('memory')))
+        item('memory', '长期记忆', '查看与维护长期记忆', '', () => openSettings('memory')))
     }
 
   }
   function choose(btn) {
+    if (!btn || btn.hidden) btn = visibleTabs()[0]
+    if (!btn) return
     tab = btn.dataset.tab
-    $('#profileTabs').style.setProperty('--index', tabs.indexOf(btn))
+    const vis = visibleTabs()
+    $('#profileTabs').style.setProperty('--tab-count', String(vis.length))
+    $('#profileTabs').style.setProperty('--index', String(Math.max(0, vis.indexOf(btn))))
     for (const t of tabs) {
       t.setAttribute('aria-selected', String(t === btn))
       t.tabIndex = t === btn ? 0 : -1
@@ -594,12 +725,15 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
     content.scrollTop = 0
     update()
   }
-  for (const [i, b] of tabs.entries()) {
+  for (const b of tabs) {
     b.onclick = () => choose(b)
     b.onkeydown = e => {
       if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return
       e.preventDefault()
-      const next = tabs[(i + (e.key === 'ArrowLeft' ? -1 : 1) + tabs.length) % tabs.length]
+      const vis = visibleTabs()
+      const idx = vis.indexOf(b)
+      if (idx < 0) return
+      const next = vis[(idx + (e.key === 'ArrowLeft' ? -1 : 1) + vis.length) % vis.length]
       next.focus()
       choose(next)
     }
@@ -610,18 +744,18 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
     $('#profile').inert = !open
     document.body.classList.toggle('showProfile', open)
     $('#portrait').setAttribute('aria-expanded', String(open))
-    if (open && tab !== 'tasks') choose(tabs[0])
+    if (open && tab !== 'tasks') choose(visibleTabs()[0])
     update()
   }
   function narrowClose() { if (!wide.matches) profile(false) }
   $('#portrait').onclick = () => {
-    if (!$('#profile').inert && tab !== 'tasks') choose(tabs[0])
+    if (!$('#profile').inert && tab !== 'tasks') choose(visibleTabs()[0])
     else profile($('#profile').inert)
   }
   $('#closeAgent').onclick = () => profile(false)
   wide.onchange = () => profile(wide.matches && load('profileOpen', false), false)
   wide.onchange()
-  choose(tabs[0])
+  choose(visibleTabs()[0])
   function displayName() {
     for (const id of ['#profileName', '#portraitName', '#greetingName']) $(id).textContent = agentName
   }
@@ -874,5 +1008,5 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
     $('#offlineBanner').hidden = online
     $('#connection span').textContent = online ? '已连接' : '连接断开'
   }
-  return { update, profile, appearance, connection, preview, showBrief, syncSchedules: schedule.sync, syncBot, syncBunny, reloadBunny }
+  return { update, profile, appearance, connection, preview, showBrief, syncSchedules: schedule.sync, syncBot, syncBunny, reloadBunny, syncAdminMode, reloadConnectorsAndRules }
 }

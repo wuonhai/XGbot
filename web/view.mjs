@@ -1096,13 +1096,19 @@ function taskView(card, open, onClaimVerdict) {
     title.textContent = card.title
     status.textContent = label + (card.step ? ' · 第 ' + card.step + ' 步' : '')
     detail.textContent = card.detail || (card.live ? '正在准备…' : '进入任务，发送第一条消息')
-    const bSig = [card.bunnyTier, card.bunnyAttention, card.bunnyStatus, card.bunnyReworkCount, card.bunnyClaimPending, card.bunnyClaimRevision].join('|')
+    const isAdmin = typeof document !== 'undefined' && document.body.classList.contains('adminMode')
+    const bSig = [isAdmin ? 1 : 0, card.bunnyTier, card.bunnyAttention, card.bunnyStatus, card.bunnyReworkCount, card.bunnyClaimPending, card.bunnyClaimRevision].join('|')
     if (bSig !== bunnySig) {
       bunnySig = bSig
       bunnyRow.replaceChildren()
-      if (card.bunnyTier) bunnyRow.append(el('span', 'bunnyBadge tier-' + card.bunnyTier, '验收:' + card.bunnyTier))
-      if (card.bunnyAttention) bunnyRow.append(el('span', 'bunnyBadge attn-' + card.bunnyAttention, card.bunnyAttention))
-      if (card.bunnyReworkCount > 0) bunnyRow.append(el('span', 'bunnyBadge rework', '静默返工 ' + card.bunnyReworkCount + '/2'))
+      if (isAdmin) {
+        if (card.bunnyTier) bunnyRow.append(el('span', 'bunnyBadge tier-' + card.bunnyTier, '验收:' + card.bunnyTier))
+        if (card.bunnyAttention) bunnyRow.append(el('span', 'bunnyBadge attn-' + card.bunnyAttention, card.bunnyAttention))
+        if (card.bunnyReworkCount > 0) bunnyRow.append(el('span', 'bunnyBadge rework', '静默返工 ' + card.bunnyReworkCount + '/2'))
+      } else {
+        if (card.bunnyClaimPending) bunnyRow.append(el('span', 'bunnyBadge attn-L2', '待你确认'))
+        else if (card.bunnyStatus === 'completed') bunnyRow.append(el('span', 'bunnyBadge attn-L1', '已核验'))
+      }
       if (card.bunnyClaimPending && onClaimVerdict) {
         bunnyRow.append(button('确认验收', () => onClaimVerdict(card), 'bunnyClaimBtn'))
       }

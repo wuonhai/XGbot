@@ -175,11 +175,12 @@ h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: i
 #connection svg { width: 10px; height: 10px; fill: white; stroke: white; stroke-width: 1 }
 #profileTabs { position: relative; display: flex; margin: 0 0 8px; border-radius: 22px; background: var(--bg-secondary); padding: 3px }
 #profileTabs::before {
-  content: ""; position: absolute; width: calc((100% - 6px) / 5); top: 3px; bottom: 3px; background: var(--surface);
+  content: ""; position: absolute; width: calc((100% - 6px) / var(--tab-count, 4)); top: 3px; bottom: 3px; background: var(--surface);
   box-shadow: var(--float); border-radius: 30px; transition: transform .22s var(--ease-bui);
   transform: translateX(calc(var(--index, 0) * 100%));
 }
 #profileTabs button { position: relative; flex: 1; padding: 0; gap: 5px; min-height: 32px; font-size: 12px; background: none; border-radius: 20px; color: var(--muted) }
+#profileTabs button.adminOnlyTab[hidden] { display: none !important }
 #profileTabs button[aria-selected=true] { color: var(--text-primary) }
 #profileTabs button:not(:last-child)::before { content: ""; position: absolute; right: 0; height: 13px; width: 1px; background: var(--line) }
 #profileTabs button[aria-selected=true]::before, #profileTabs button:has(+ [aria-selected=true])::before { display: none }
@@ -1606,4 +1607,26 @@ details p { margin-top: 8px; color: var(--muted) }
 }
 .btwHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px }
 .btwBody { margin: 0; white-space: pre-wrap; line-height: 1.5; color: var(--text-primary) }
-
+.connectorCard {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+  padding: 10px 12px; margin-bottom: 8px; display: flex; flex-direction: column; gap: 6px;
+}
+.connectorHead { display: flex; align-items: center; justify-content: space-between; gap: 8px }
+.connectorHead strong { font-size: 13px; color: var(--text-primary) }
+.connectorDesc { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted) }
+.connectorMeta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center }
+.connectorBadge {
+  display: inline-flex; align-items: center; gap: 4px; font-size: 11px; line-height: 1.3;
+  padding: 2px 8px; border-radius: 999px; background: var(--bg-secondary); color: var(--muted);
+  border: 1px solid var(--line);
+}
+.connectorBadge.sensitive { color: #b85d14; background: rgba(217, 119, 6, 0.1); border-color: rgba(217, 119, 6, 0.28) }
+.connectorBadge.ok { color: var(--blue); background: var(--accent-100); border-color: var(--accent-200) }
+.ruleItem {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+  padding: 7px 9px; border-radius: 9px; background: var(--bg-secondary); margin-bottom: 6px; font-size: 12px;
+}
+.ruleItemMain { display: flex; flex-direction: column; gap: 3px; min-width: 0 }
+.ruleItemText { color: var(--text-primary); line-height: 1.4; overflow-wrap: anywhere }
+.ruleDelBtn { flex: 0 0 auto; font-size: 11px; padding: 3px 7px; border-radius: 7px; color: var(--muted); background: var(--surface); border: 1px solid var(--line) }
+.hitlReason { margin: 4px 0 6px; font-size: 12.5px; line-height: 1.45; color: #b85d14 }

@@ -164,23 +164,25 @@ function effortIndexOf(lvl) {
 const permissionModes = [
   {
     id: 'default',
-    short: '智能默认',
-    label: '智能默认（推荐）',
-    desc: '只读工具、工作区内文件写入/编辑及常用本地测试检查命令（ls / git status / go test / npm test / pytest 等）自动放行；工作区外路径、敏感文件及变更类命令弹窗确认。',
+    short: '流畅默认',
+    label: '流畅默认（推荐）',
+    desc: '常规操作与连接器已授权的安全动作自动流畅执行；破坏性命令、工作区外/敏感路径写入、高危外部动作及读取敏感数据后的对外发送会弹窗确认。',
+  },
+  {
+    id: 'strict',
+    short: '重要操作均询问',
+    label: '重要操作均询问',
+    desc: '所有文件修改与终端命令执行前均先向你确认。',
   },
   {
     id: 'yolo',
     short: 'YOLO',
-    label: 'YOLO 全自动',
-    desc: '跳过所有人工确认，端到端全自动执行（仍保留底层毁灭性命令安全护栏）。适合明确任务或隔离工作区。',
-  },
-  {
-    id: 'strict',
-    short: '严格确认',
-    label: '严格确认',
-    desc: '所有文件写入、编辑及所有终端命令执行前均需手动确认。',
+    label: 'YOLO 全自动（开发者）',
+    desc: '跳过常规确认，仍保留底层毁灭性命令安全护栏。',
+    adminOnly: true,
   },
 ]
+const visiblePermissionModes = () => permissionModes.filter(m => !m.adminOnly || health.admin_mode)
 const normalizePermMode = id => {
   if (id === 'yolo') return 'yolo'
   if (id === 'strict') return 'strict'
@@ -576,7 +578,7 @@ async function setPermissionMode(nextId, onDone) {
 
 function renderPolicyList(activeMode, onPick) {
   const list = el('div', 'policyList')
-  for (const mode of permissionModes) {
+  for (const mode of visiblePermissionModes()) {
     const b = button('', () => onPick(mode.id), 'option policyOption' + (mode.id === activeMode ? ' active' : ''))
     b.dataset.mode = mode.id
     const copy = el('span', 'policyCopy')
@@ -1189,9 +1191,9 @@ function renderPermPopover() {
   const activeMode = current?.id ? normalizePermMode(current.permissionMode || permissionMode) : permissionMode
   pop.replaceChildren()
   const head = el('div', 'permPopHead')
-  head.append(el('span', '', '权限策略'), el('small', '', current?.id ? '即时生效' : '新会话默认'))
+  head.append(el('span', '', '确认偏好'), el('small', '', current?.id ? '即时生效' : '新会话默认'))
   const list = el('div', 'permPopList')
-  for (const mode of permissionModes) {
+  for (const mode of visiblePermissionModes()) {
     const activeItem = mode.id === activeMode
     const row = button('', () => setPermissionMode(mode.id, closePopovers), 'permPopRow' + (activeItem ? ' active' : ''))
     row.dataset.mode = mode.id
@@ -1846,9 +1848,10 @@ function renderHitlDock() {
     const target = shortTargetName(row)
     const head = el('div', 'hitlHead')
     const titleWrap = el('div', 'hitlTitle')
+    const displayLabel = row.connectorName ? `${row.connectorName} · ${renderer.label || row.name}` : (renderer.label || row.name)
     titleWrap.append(
       icon('shield'),
-      el('strong', '', `${renderer.label || row.name}`),
+      el('strong', '', displayLabel),
       target ? el('span', 'hitlTarget', target) : '',
     )
     if (risk === 'high') {
@@ -1884,7 +1887,11 @@ function renderHitlDock() {
     btns.append(approveBtn)
     actions.append(details, btns)
 
-    card.append(head, actions)
+    if (row.reason) {
+      card.append(head, el('p', 'hitlReason', row.reason), actions)
+    } else {
+      card.append(head, actions)
+    }
     dock.replaceChildren(card)
     dock.hidden = false
     return
@@ -2442,10 +2449,14 @@ function showBtwDock(resp) {
   const head = el('div', 'btwHead')
   const tags = el('div', 'taskBunnyRow')
   tags.style.margin = '0'
-  tags.append(el('span', 'bunnyBadge isa', '/btw 零污染侧通道'))
-  if (resp.rare_word_hits?.length) tags.append(el('span', 'bunnyBadge attn-L1', `命中 ${resp.rare_word_hits.length} 条稀缺词`))
+  if (health.admin_mode) {
+    tags.append(el('span', 'bunnyBadge isa', '/btw 零污染侧通道'))
+    if (resp.rare_word_hits?.length) tags.append(el('span', 'bunnyBadge attn-L1', `命中 ${resp.rare_word_hits.length} 条稀缺词`))
+  } else {
+    tags.append(el('span', 'bunnyBadge isa', '顺便回答 · 未打断当前任务'))
+  }
   const close = button('', () => { dock.hidden = true; dock.replaceChildren() }, 'icon')
-  close.ariaLabel = '关闭侧问回复'
+  close.ariaLabel = '关闭顺便回答'
   close.append(icon('x'))
   head.append(tags, close)
   const body = el('p', 'btwBody', resp.answer || '')
@@ -2475,22 +2486,28 @@ $('#composer').onsubmit = async e => {
   e.preventDefault()
   if (send.disabled) return
   let s = current
-  if (s.busy && !s.demo) return stop(s)
-  if (s.chat.run?.endReason === 'loop_guard') return $('#resume').click()
   const message = input.value.trim()
+  if (s.busy && !s.demo && !message) return stop(s)
+  if (s.chat.run?.endReason === 'loop_guard') return $('#resume').click()
   if (!message) return
-  if (/^\/btw(?:\s|$)/i.test(message)) {
-    const q = message.replace(/^\/btw\s*/i, '').trim()
-    if (!q) return toast('请在 /btw 后输入侧问内容')
-    input.value = ''
-    input.oninput()
+
+  // Invisible Harness side-lane auto-triage: quick conversational side-questions (or busy-state lookups)
+  // are answered transparently on Bunny's zero-pollution side-lane without forcing users to learn /btw.
+  const looksSideQuestion = s.busy || /^(?:\/btw(?:\s|$)|顺便问|顺便查|顺便看|对了[，,]?\s*(?:问|之前)|btw\s)/i.test(message)
+  if (looksSideQuestion) {
     try {
-      const resp = await request('/bunny/btw', { space_id: 'default', question: q })
-      showBtwDock(resp)
-      workspace.reloadBunny()
-    } catch (err) { toast(err.message) }
-    return
+      const tri = await request('/bunny/triage', { space_id: 'default', message, session_busy: Boolean(s.busy) })
+      if (tri?.route === 'side_lane') {
+        input.value = ''
+        input.oninput()
+        showBtwDock(tri)
+        workspace.reloadBunny()
+        return
+      }
+    } catch { /* fall through to normal main loop */ }
   }
+  if (s.busy && !s.demo) return stop(s)
+
   if (!s.id) {
     creating = true
     input.readOnly = true
@@ -2530,6 +2547,11 @@ async function init() {
     const [h, prov] = await Promise.all([request('/health'), request('/providers').catch(() => null)])
     health = h
     if (prov) providerState = prov
+    if (!health.admin_mode && permissionMode === 'yolo') {
+      permissionMode = 'default'
+    }
+    workspace.syncAdminMode(Boolean(health.admin_mode))
+    workspace.reloadConnectorsAndRules()
     if (health.admin_mode) {
       tools = await request('/tools').catch(() => [])
     } else {

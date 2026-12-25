@@ -25,13 +25,15 @@ type ApprovalDecision struct {
 
 // PendingApprovalInfo describes a tool call currently waiting on HITL approval.
 type PendingApprovalInfo struct {
-	SessionID  string         `json:"session_id"`
-	ApprovalID string         `json:"approval_id"`
-	ToolCallID string         `json:"tool_call_id"`
-	ToolName   string         `json:"tool_name"`
-	Args       map[string]any `json:"args"`
-	ScopeKey   string         `json:"scope_key,omitempty"`
-	Risk       string         `json:"risk,omitempty"`
+	SessionID     string         `json:"session_id"`
+	ApprovalID    string         `json:"approval_id"`
+	ToolCallID    string         `json:"tool_call_id"`
+	ToolName      string         `json:"tool_name"`
+	Args          map[string]any `json:"args"`
+	ScopeKey      string         `json:"scope_key,omitempty"`
+	Risk          string         `json:"risk,omitempty"`
+	Reason        string         `json:"reason,omitempty"`
+	ConnectorName string         `json:"connector_name,omitempty"`
 }
 
 // ServerEvent is a single SSE event broadcast for a session.
@@ -233,21 +235,29 @@ func (g *ApprovalGate) Ask(
 		approvalID = uuid.NewString()
 	}
 	argsCopy := cloneArgsMap(args)
-	var scopeKey, risk string
+	var scopeKey, risk, reason, connectorName string
 	if len(meta) >= 1 {
 		scopeKey = meta[0]
 	}
 	if len(meta) >= 2 {
 		risk = meta[1]
 	}
+	if len(meta) >= 3 {
+		reason = meta[2]
+	}
+	if len(meta) >= 4 {
+		connectorName = meta[3]
+	}
 	info := PendingApprovalInfo{
-		SessionID:  sessionID,
-		ApprovalID: approvalID,
-		ToolCallID: toolCallID,
-		ToolName:   toolName,
-		Args:       argsCopy,
-		ScopeKey:   scopeKey,
-		Risk:       risk,
+		SessionID:     sessionID,
+		ApprovalID:    approvalID,
+		ToolCallID:    toolCallID,
+		ToolName:      toolName,
+		Args:          argsCopy,
+		ScopeKey:      scopeKey,
+		Risk:          risk,
+		Reason:        reason,
+		ConnectorName: connectorName,
 	}
 	ch := make(chan ApprovalDecision, 1)
 

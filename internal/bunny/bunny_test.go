@@ -18,7 +18,7 @@ func TestFiveFormalVerificationModels(t *testing.T) {
 	if !rep.AllPassed {
 		t.Fatalf("formal verification failed: %+v", rep)
 	}
-	if len(rep.Models) != 5 || rep.TotalStates < 100 {
+	if len(rep.Models) != 6 || rep.TotalStates < 100 {
 		t.Fatalf("unexpected verification report: %+v", rep)
 	}
 	for _, m := range rep.Models {
