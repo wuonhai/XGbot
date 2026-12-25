@@ -2,15 +2,18 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
-func TestConnectorCapabilityIsolationAndSmoothAllowlist(t *testing.T) {
+func TestConnectorCapabilityIsolationAndTerminalOptIn(t *testing.T) {
 	cwd := t.TempDir()
 	cfg := DefaultServerConfig()
 	cfg.Cwd = cwd
@@ -23,7 +26,7 @@ func TestConnectorCapabilityIsolationAndSmoothAllowlist(t *testing.T) {
 	}
 	defer app.Close()
 
-	// 1. Default workspace connector grants read+write+edit; routine operations run smoothly without prompt fatigue.
+	// 1. Default workspace connector grants read+write+edit; builtin_terminal (bash) is OFF by default!
 	connectors, err := app.ListConnectors()
 	if err != nil {
 		t.Fatalf("ListConnectors: %v", err)
@@ -34,17 +37,32 @@ func TestConnectorCapabilityIsolationAndSmoothAllowlist(t *testing.T) {
 		t.Fatalf("expected smooth auto-allow for routine workspace write, got %+v", dec)
 	}
 	dec = EvaluateToolApprovalWithGuard(PermissionDefault, empty, empty, cwd, "bash", map[string]any{"command": "ls -la"}, nil, connectors, nil, app.Rules())
-	if dec.Blocked || dec.NeedsApproval {
-		t.Fatalf("expected smooth auto-allow for safe read-only shell, got %+v", dec)
+	if !dec.Blocked {
+		t.Fatalf("expected bash to be structurally blocked while builtin_terminal is OFF by default, got %+v", dec)
 	}
 
-	// 2. Narrow workspace identity to READ-ONLY (only read/ls returned): write/edit/bash are structurally isolated!
+	// 2. Enable builtin_terminal -> safe read-only shell runs smoothly; destructive shell still forces high-risk HITL!
+	on := true
+	updated, err := app.UpdateConnector("builtin_terminal", ConnectorUpdateRequest{Enabled: &on})
+	if err != nil {
+		t.Fatalf("enable builtin_terminal: %v", err)
+	}
+	dec = EvaluateToolApprovalWithGuard(PermissionDefault, empty, empty, cwd, "bash", map[string]any{"command": "ls -la"}, nil, updated, nil, app.Rules())
+	if dec.Blocked || dec.NeedsApproval {
+		t.Fatalf("expected smooth auto-allow for safe read-only shell once terminal enabled, got %+v", dec)
+	}
+	dec = EvaluateToolApprovalWithGuard(PermissionDefault, empty, empty, cwd, "bash", map[string]any{"command": "rm -rf ./dist"}, func(string) bool { return true }, updated, nil, app.Rules())
+	if !dec.NeedsApproval || dec.Risk != "high" || dec.ScopeKey != "" {
+		t.Fatalf("expected PM-411 destructive shell hard fence, got %+v", dec)
+	}
+
+	// 3. Narrow workspace identity to READ-ONLY (only read/ls returned): write/edit are structurally isolated!
 	readOnlyGrant := []ConnectorToolSpec{
 		{Name: "read", Label: "读取文件", Access: ConnectorAccessRead, Risk: "safe"},
 		{Name: "ls", Label: "浏览目录", Access: ConnectorAccessRead, Risk: "safe"},
 	}
 	roLabel := "只读访客身份"
-	updated, err := app.UpdateConnector("builtin_workspace", ConnectorUpdateRequest{
+	updated, err = app.UpdateConnector("builtin_workspace", ConnectorUpdateRequest{
 		AccountLabel: &roLabel,
 		GrantedTools: &readOnlyGrant,
 	})
@@ -52,20 +70,18 @@ func TestConnectorCapabilityIsolationAndSmoothAllowlist(t *testing.T) {
 		t.Fatalf("UpdateConnector narrow grant: %v", err)
 	}
 
-	// FilterToolsByConnectors MUST strip unreturned write/edit/bash from LLM tool surface.
+	// FilterToolsByConnectors MUST strip unreturned write/edit from LLM tool surface.
 	filtered := FilterToolsByConnectors(app.BuildBaseTools(), updated)
 	for _, tool := range filtered {
-		if tool.Name() == "write" || tool.Name() == "edit" || tool.Name() == "bash" {
+		if tool.Name() == "write" || tool.Name() == "edit" {
 			t.Fatalf("expected unreturned tool %q to be excluded from tool surface", tool.Name())
 		}
 	}
 
-	// Direct guard evaluation MUST structurally block unreturned write tool.
 	dec = EvaluateToolApprovalWithGuard(PermissionDefault, empty, empty, cwd, "write", map[string]any{"path": "notes.md"}, nil, updated, nil, app.Rules())
 	if !dec.Blocked {
 		t.Fatalf("expected unreturned tool write to be structurally blocked, got %+v", dec)
 	}
-	// Granted read tool still executes smoothly.
 	dec = EvaluateToolApprovalWithGuard(PermissionDefault, empty, empty, cwd, "read", map[string]any{"path": "notes.md"}, nil, updated, nil, app.Rules())
 	if dec.Blocked || dec.NeedsApproval {
 		t.Fatalf("expected granted read tool to auto-allow, got %+v", dec)
@@ -85,6 +101,15 @@ func TestSessionTaintExfiltrationFenceAndHighRiskRedLines(t *testing.T) {
 			Sensitivity: SensitivityNormal,
 			Identity: ConnectorIdentityGrant{
 				GrantedTools: defaultWorkspaceGrantedTools(),
+			},
+		},
+		{
+			ID:          "builtin_terminal",
+			Name:        "本地终端",
+			Enabled:     true,
+			Sensitivity: SensitivityNormal,
+			Identity: ConnectorIdentityGrant{
+				GrantedTools: defaultTerminalGrantedTools(),
 			},
 		},
 		{
@@ -137,12 +162,6 @@ func TestSessionTaintExfiltrationFenceAndHighRiskRedLines(t *testing.T) {
 	if dec.NeedsApproval {
 		t.Fatalf("local read should remain smooth when tainted, got %+v", dec)
 	}
-
-	// Destructive shell command (PM-411) is ALWAYS high-risk even under AllowSession.
-	dec = EvaluateToolApprovalWithGuard(PermissionDefault, empty, empty, cwd, "bash", map[string]any{"command": "rm -rf ./tmp"}, alwaysAllowSession, connectors, nil, nil)
-	if !dec.NeedsApproval || dec.Risk != "high" || dec.ScopeKey != "" {
-		t.Fatalf("expected destructive shell hard fence, got %+v", dec)
-	}
 }
 
 func TestCustomRulesAskFirstAlwaysWins(t *testing.T) {
@@ -180,7 +199,7 @@ func TestCustomRulesAskFirstAlwaysWins(t *testing.T) {
 	}
 }
 
-func TestConnectorsRulesAndTriageHTTPRoutes(t *testing.T) {
+func TestConnectorsRulesAndHealthHTTPRoutes(t *testing.T) {
 	cwd := t.TempDir()
 	cfg := DefaultServerConfig()
 	cfg.Cwd = cwd
@@ -194,7 +213,7 @@ func TestConnectorsRulesAndTriageHTTPRoutes(t *testing.T) {
 	defer app.Close()
 	handler := NewHandler(app)
 
-	// 1. GET /connectors
+	// 1. GET /connectors returns all 4 built-in connectors including builtin_terminal (disabled by default).
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/connectors", nil))
 	if rec.Code != http.StatusOK {
@@ -203,11 +222,23 @@ func TestConnectorsRulesAndTriageHTTPRoutes(t *testing.T) {
 	var connResp struct {
 		Connectors []ConnectorView `json:"connectors"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &connResp); err != nil || len(connResp.Connectors) < 3 {
-		t.Fatalf("unexpected connectors payload: %s", rec.Body.String())
+	if err := json.Unmarshal(rec.Body.Bytes(), &connResp); err != nil || len(connResp.Connectors) != 4 {
+		t.Fatalf("expected 4 built-in connectors, got %s", rec.Body.String())
+	}
+	foundTerminal := false
+	for _, c := range connResp.Connectors {
+		if c.ID == "builtin_terminal" {
+			foundTerminal = true
+			if c.Enabled {
+				t.Fatal("expected builtin_terminal to be OFF by default")
+			}
+		}
+	}
+	if !foundTerminal {
+		t.Fatal("expected builtin_terminal connector in GET /connectors")
 	}
 
-	// 2. POST /rules -> GET /rules -> DELETE /rules/{id}
+	// 2. POST /rules -> DELETE /rules/{id}
 	rec = httptest.NewRecorder()
 	body := bytes.NewBufferString(`{"action":"ask_first","tool_pattern":"bash","text":"运行终端命令前先问我"}`)
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/rules", body))
@@ -221,27 +252,13 @@ func TestConnectorsRulesAndTriageHTTPRoutes(t *testing.T) {
 	if ruleResp.Rule.ID == "" {
 		t.Fatalf("missing rule id: %s", rec.Body.String())
 	}
-
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/rules/"+ruleResp.Rule.ID, nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("DELETE /rules status=%d", rec.Code)
 	}
 
-	// 3. POST /bunny/triage routes side-question without /btw
-	rec = httptest.NewRecorder()
-	triageBody := bytes.NewBufferString(`{"space_id":"default","session_busy":true,"message":"顺便问下，我们之前的发布计划是什么？"}`)
-	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/bunny/triage", triageBody))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /bunny/triage status=%d body=%s", rec.Code, rec.Body.String())
-	}
-	var triResp map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &triResp)
-	if triResp["route"] != "side_lane" {
-		t.Fatalf("expected side_lane route, got %+v", triResp)
-	}
-
-	// 4. GET /health reports formal_models == 6 and fast loopback passes OriginGuard.
+	// 3. GET /health passes OriginGuard and returns ok.
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:3000/health", nil)
 	req.Host = "127.0.0.1:3000"
 	rec = httptest.NewRecorder()
@@ -251,7 +268,59 @@ func TestConnectorsRulesAndTriageHTTPRoutes(t *testing.T) {
 	}
 	var health map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &health)
-	if health["formal_models"] != float64(6) {
-		t.Fatalf("expected formal_models=6, got %v", health["formal_models"])
+	if health["status"] != "ok" {
+		t.Fatalf("expected status=ok, got %v", health)
+	}
+}
+
+func TestBackgroundGateConcurrencyHITLPauseAndCoalescing(t *testing.T) {
+	var mu sync.Mutex
+	var batches [][]BackgroundNotice
+	g := NewBackgroundGate(1, 30*time.Millisecond, func(batch []BackgroundNotice) {
+		mu.Lock()
+		batches = append(batches, batch)
+		mu.Unlock()
+	})
+	defer g.Close()
+
+	// Acquire the single slot.
+	rel1, err := g.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire 1: %v", err)
+	}
+
+	// Pausing for HITL releases the slot so task 2 can run without deadlock!
+	resume1 := g.PauseForApproval(context.Background())
+	active, waiting := g.Stats()
+	if active != 0 || waiting != 1 {
+		t.Fatalf("expected active=0 waiting=1 during HITL pause, got active=%d waiting=%d", active, waiting)
+	}
+
+	rel2, err := g.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("Acquire 2 during HITL pause: %v", err)
+	}
+	rel2()
+
+	if err := resume1(); err != nil {
+		t.Fatalf("resume1: %v", err)
+	}
+	rel1()
+
+	// Bursty notifications coalesce into 1 single batch with concise summaries.
+	g.Notify("t1", "任务一", strings.Repeat("这是一段很长的背景汇报内容。", 60))
+	g.Notify("t2", "任务二", "已完成周报整理。\n\n附带详细附录内容。")
+	time.Sleep(80 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 1 || len(batches[0]) != 2 {
+		t.Fatalf("expected 1 coalesced batch of 2 notices, got %+v", batches)
+	}
+	if len([]rune(batches[0][0].Summary)) > MaxConciseSummaryRunes {
+		t.Fatalf("expected concise summary <= %d runes, got %d", MaxConciseSummaryRunes, len([]rune(batches[0][0].Summary)))
+	}
+	if batches[0][1].Summary != "已完成周报整理。" {
+		t.Fatalf("expected first paragraph summary, got %q", batches[0][1].Summary)
 	}
 }

@@ -33,8 +33,12 @@ func TestSubagentRegistry_SkillIsolationAndGuidanceIdempotence(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected default document preset")
 	}
-	if doc.DefaultMode != SubagentModeDeep {
-		t.Fatalf("expected document preset default mode deep, got %s", doc.DefaultMode)
+	if doc.DefaultMode != SubagentModeStrong {
+		t.Fatalf("expected document preset default mode strong, got %s", doc.DefaultMode)
+	}
+	res, ok := reg.Get(ResearchPresetName)
+	if !ok || res.DefaultMode != SubagentModeFast || !res.ReadOnly {
+		t.Fatalf("expected built-in read-only research preset with fast default, got %+v ok=%v", res, ok)
 	}
 
 	allSkills := []Skill{
@@ -48,7 +52,7 @@ func TestSubagentRegistry_SkillIsolationAndGuidanceIdempotence(t *testing.T) {
 
 	base := "Base prompt."
 	once := AppendSubagentDelegationGuidance(base, reg)
-	if !strings.Contains(once, "<subagent_delegation>") || !strings.Contains(once, "`document`") {
+	if !strings.Contains(once, "<subagent_delegation>") || !strings.Contains(once, "`document`") || !strings.Contains(once, "`research`") {
 		t.Fatalf("expected delegation guidance appended:\n%s", once)
 	}
 	twice := AppendSubagentDelegationGuidance(once, reg)
@@ -58,8 +62,9 @@ func TestSubagentRegistry_SkillIsolationAndGuidanceIdempotence(t *testing.T) {
 }
 
 func TestResolveChildThinkingLevel_Inheritance(t *testing.T) {
-	deep := SubagentModeDeep
+	strong := SubagentModeStrong
 	fast := SubagentModeFast
+	main := SubagentModeMain
 
 	cases := []struct {
 		name          string
@@ -68,15 +73,17 @@ func TestResolveChildThinkingLevel_Inheritance(t *testing.T) {
 		parent        ai.ThinkingLevel
 		want          ai.ThinkingLevel
 	}{
-		{"default_deep_parent_off", SubagentModeDeep, nil, ai.ThinkingOff, ai.ThinkingHigh},
-		{"default_deep_parent_medium", SubagentModeDeep, nil, ai.ThinkingMedium, ai.ThinkingMedium},
-		{"default_deep_parent_max", SubagentModeDeep, nil, ai.ThinkingMax, ai.ThinkingMax},
+		{"default_strong_parent_off", SubagentModeStrong, nil, ai.ThinkingOff, ai.ThinkingHigh},
+		{"default_strong_parent_medium", SubagentModeStrong, nil, ai.ThinkingMedium, ai.ThinkingHigh},
+		{"default_strong_parent_max", SubagentModeStrong, nil, ai.ThinkingMax, ai.ThinkingMax},
 		{"default_fast_parent_off", SubagentModeFast, nil, ai.ThinkingOff, ai.ThinkingOff},
-		{"explicit_deep_parent_low", SubagentModeFast, &deep, ai.ThinkingLow, ai.ThinkingHigh},
-		{"explicit_deep_parent_xhigh", SubagentModeDeep, &deep, ai.ThinkingXhigh, ai.ThinkingXhigh},
-		{"explicit_deep_parent_max", SubagentModeDeep, &deep, ai.ThinkingMax, ai.ThinkingMax},
-		{"explicit_fast_parent_high", SubagentModeDeep, &fast, ai.ThinkingHigh, ai.ThinkingLow},
-		{"explicit_fast_parent_off", SubagentModeDeep, &fast, ai.ThinkingOff, ai.ThinkingOff},
+		{"default_fast_parent_high", SubagentModeFast, nil, ai.ThinkingHigh, ai.ThinkingLow},
+		{"explicit_main_inherits_parent", SubagentModeStrong, &main, ai.ThinkingMedium, ai.ThinkingMedium},
+		{"explicit_strong_parent_low", SubagentModeFast, &strong, ai.ThinkingLow, ai.ThinkingHigh},
+		{"explicit_strong_parent_xhigh", SubagentModeStrong, &strong, ai.ThinkingXhigh, ai.ThinkingXhigh},
+		{"explicit_strong_parent_max", SubagentModeStrong, &strong, ai.ThinkingMax, ai.ThinkingMax},
+		{"explicit_fast_parent_high", SubagentModeStrong, &fast, ai.ThinkingHigh, ai.ThinkingLow},
+		{"explicit_fast_parent_off", SubagentModeStrong, &fast, ai.ThinkingOff, ai.ThinkingOff},
 	}
 
 	for _, tc := range cases {
@@ -90,27 +97,18 @@ func TestResolveChildThinkingLevel_Inheritance(t *testing.T) {
 }
 
 func TestDefaultSubagentModelResolver(t *testing.T) {
-	// Unified deepseek-flash keeps same model ID
+	// Strictly provider-agnostic: always preserves parentModel without cross-provider leaks or hardcoded rewrites.
 	flash := ai.DefaultDeepSeekAnthropicModel()
 	if got := DefaultSubagentModelResolver(SubagentModeFast, flash); got.ID != "deepseek-flash" {
-		t.Fatalf("expected unified deepseek-flash preserved, got %s", got.ID)
+		t.Fatalf("expected deepseek-flash preserved, got %s", got.ID)
 	}
-
-	// Legacy deepseek-chat routes Deep -> deepseek-reasoner, Fast -> deepseek-chat, preserving custom proxy URL
 	legacy := ai.DeepSeekCompletionsModel("deepseek-chat")
 	legacy.BaseURL = "https://proxy.example.com/anthropic"
-	deepChild := DefaultSubagentModelResolver(SubagentModeDeep, legacy)
-	if deepChild.ID != "deepseek-reasoner" || deepChild.BaseURL != "https://proxy.example.com/anthropic" {
-		t.Fatalf("unexpected legacy deep child: %+v", deepChild)
+	if got := DefaultSubagentModelResolver(SubagentModeStrong, legacy); got.ID != "deepseek-chat" || got.BaseURL != "https://proxy.example.com/anthropic" {
+		t.Fatalf("expected parent model preserved verbatim, got %+v", got)
 	}
-	fastChild := DefaultSubagentModelResolver(SubagentModeFast, legacy)
-	if fastChild.ID != "deepseek-chat" || fastChild.BaseURL != "https://proxy.example.com/anthropic" {
-		t.Fatalf("unexpected legacy fast child: %+v", fastChild)
-	}
-
-	// Non-DeepSeek cloned directly
 	oai := ai.OpenAIModel("gpt-4o")
-	if got := DefaultSubagentModelResolver(SubagentModeDeep, oai); got.ID != "gpt-4o" || got.Provider != ai.ProviderOpenAI {
+	if got := DefaultSubagentModelResolver(SubagentModeStrong, oai); got.ID != "gpt-4o" || got.Provider != ai.ProviderOpenAI {
 		t.Fatalf("unexpected openai child: %+v", got)
 	}
 }

@@ -128,11 +128,10 @@ header {
 header button { pointer-events: auto }
 h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
 .headerRight { display: flex; gap: 7px }
-.pill, .demoBar:not(:has(#sample[hidden])) {
+.pill {
   color: var(--text-primary); font-size: 11.5px; font-weight: 500; background: var(--surface);
-  box-shadow: var(--float); border-radius: 30px;
+  box-shadow: var(--float); border-radius: 30px; min-height: 28px; gap: 5px; padding: 0 11px;
 }
-.pill { min-height: 28px; gap: 5px; padding: 0 11px }
 .pill svg { width: 14px; height: 14px }
 #chatToggle { font-size: 13px; gap: 7px }
 #chatToggle svg { width: 17px; height: 17px; color: var(--muted) }
@@ -149,11 +148,6 @@ h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: i
 .headerRight .pill, #chatToggle { min-height: 35px; font-size: 13px }
 #account { width: 35px; padding: 0 }
 #account svg { width: 19px; height: 19px }
-.demoBar { display: flex; align-items: center; gap: 6px; width: fit-content; margin: 0 auto 6px; padding-left: 14px }
-.demoBar:has(#sample[hidden]) { display: none }
-.demoBar button { font-size: 12px; min-height: 29px; border-radius: 16px; gap: 4px }
-.demoBar svg { width: 14px; height: 14px }
-#sample { color: var(--muted) }
 
 #profile {
   --panel: 326px; width: var(--panel); position: relative; border-left: 1px solid var(--line);
@@ -180,7 +174,6 @@ h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: i
   transform: translateX(calc(var(--index, 0) * 100%));
 }
 #profileTabs button { position: relative; flex: 1; padding: 0; gap: 5px; min-height: 32px; font-size: 12px; background: none; border-radius: 20px; color: var(--muted) }
-#profileTabs button.adminOnlyTab[hidden] { display: none !important }
 #profileTabs button[aria-selected=true] { color: var(--text-primary) }
 #profileTabs button:not(:last-child)::before { content: ""; position: absolute; right: 0; height: 13px; width: 1px; background: var(--line) }
 #profileTabs button[aria-selected=true]::before, #profileTabs button:has(+ [aria-selected=true])::before { display: none }
@@ -312,117 +305,6 @@ dialog textarea { min-height: 98px; border-radius: 12px; background: var(--bg-se
 }
 .popRow svg { width: 16px; height: 16px; color: var(--muted) }
 .popRow:hover { background: var(--bg-secondary) }
-
-/* BoardUI Gradient RadioDot */
-.buiRadioDot {
-  width: 15px; height: 15px; border-radius: 50%; flex: none; margin-left: auto;
-  border: 1px solid var(--line); background: var(--surface); display: inline-flex; align-items: center; justify-content: center;
-  transition: border-color .15s, background .15s, box-shadow .15s;
-}
-.buiRadioDot::after {
-  content: ''; width: 5px; height: 5px; border-radius: 50%; background: var(--surface);
-  opacity: 0; transform: scale(0.4); transition: opacity .18s ease, transform .18s ease;
-}
-.buiRadioDot.checked {
-  border-color: var(--accent-500);
-  background: linear-gradient(180deg, var(--accent-500), var(--accent-600));
-  box-shadow: inset 0 1.5px 0 rgb(255 255 255 / 0.25);
-}
-.buiRadioDot.checked::after { opacity: 1; transform: scale(1) }
-
-/* Anchored Permission Popover */
-.permPopover { left: 0; width: 320px; max-width: calc(100vw - 32px) }
-.permPopHead {
-  display: flex; align-items: center; justify-content: space-between;
-  padding: 6px 10px 6px; font-size: 12.5px; font-weight: 550; color: var(--text-tertiary);
-}
-.permPopHead small { font-weight: 450; font-size: 11.5px }
-.permPopList { display: flex; flex-direction: column; gap: 3px }
-.permPopRow {
-  width: 100%; justify-content: flex-start; align-items: flex-start; gap: 10px;
-  padding: 9px 10px; border-radius: 13px; white-space: normal; text-align: left; height: auto;
-}
-.permPopRow:hover, .permPopRow.active { background: var(--bg-secondary) }
-.permPopRow[data-mode="yolo"].active { background: light-dark(#fff7ed, #462f20) }
-.permPopCopy { display: flex; flex-direction: column; gap: 2px; min-width: 0 }
-.permPopCopy strong { font-size: 13px; font-weight: 580; color: var(--text-primary) }
-.permPopCopy small { font-size: 11.5px; color: var(--muted); line-height: 1.45 }
-
-/* Video 2: Anchored 2-Stage Model & Effort Slider Popover */
-.modelAnchor { margin-left: auto; min-width: 0; flex: 0 1 auto }
-#composer .buiPopover { max-height: var(--room, 75dvh); overflow-y: auto; overscroll-behavior: contain }
-.modelTrigger { max-width: 100% }
-.modelTrigger i { flex: none }
-#model[aria-expanded="true"] .chevron, #permMode[aria-expanded="true"] .chevron { transform: rotate(180deg) }
-.modelTrigger {
-  color: var(--text-primary); font-weight: 500; padding: 0 11px; border-radius: 999px;
-  background: transparent; min-height: 32px;
-}
-.modelTrigger:hover:not(:disabled), .modelTrigger[aria-expanded="true"] { background: var(--bg-secondary); color: var(--text-primary) }
-.modelPopover { right: 0; left: auto; width: 265px; max-width: calc(100vw - 28px); padding: 10px 12px 12px }
-.modelPopover[data-placement="top"] { transform-origin: bottom right }
-.modelPopover[data-placement="bottom"] { transform-origin: top right }
-
-.mpSliderPane { display: flex; flex-direction: column; gap: 10px; align-items: center }
-.mpHeaderBtn {
-  max-width: 100%; gap: 4px; padding: 3px 10px; min-height: 28px; border-radius: 999px;
-  font-size: 13.5px; font-weight: 560; color: var(--text-primary);
-}
-.mpHeaderBtn:hover { background: var(--bg-secondary) }
-.mpHeaderBtn .chevron { width: 13px; height: 13px; transform: rotate(-90deg); color: var(--text-tertiary) }
-.mpHeaderText { display: inline-block; overflow: hidden; text-overflow: ellipsis }
-.mpHeaderText.swap { animation: mp-label-swap .22s ease-out }
-
-.mpSlider {
-  position: relative; width: 222px; height: 36px; border-radius: 999px;
-  background: #eceef2; cursor: pointer; user-select: none; touch-action: none;
-  overflow: hidden;
-}
-.mpSlider.locked { opacity: .62; cursor: default }
-.mpFill {
-  position: absolute; inset: 0 auto 0 0; height: 36px; border-radius: 999px;
-  background: linear-gradient(90deg, #41403c, #25241f);
-  transition: width .18s var(--ease-bui), opacity .15s ease;
-  pointer-events: none;
-}
-.mpSlider.dragging .mpFill, .mpSlider.dragging .mpThumb { transition: none }
-.mpStops {
-  position: absolute; inset: 0 18px; display: flex; align-items: center; justify-content: space-between;
-  pointer-events: none; z-index: 2;
-}
-.mpStopDot {
-  width: 4px; height: 4px; border-radius: 50%; background: #c5cbd6;
-  transition: background .15s ease, opacity .15s ease;
-}
-.mpStopDot.covered { background: rgb(255 255 255 / 0.55) }
-.mpStopDot.current { opacity: 0 }
-.mpThumb {
-  position: absolute; top: 4px; width: 28px; height: 28px; border-radius: 50%; z-index: 3;
-  background: var(--surface); box-shadow: 0 1px 4px rgb(0 0 0 / 0.18), 0 0 0 0.5px rgb(0 0 0 / 0.06);
-  transition: left .18s var(--ease-bui);
-  pointer-events: none;
-}
-.mpHint {
-  font-size: 11.5px; color: var(--text-tertiary); text-align: center;
-  max-height: 0; opacity: 0; overflow: hidden; margin-top: -6px;
-  transition: max-height .2s ease-out, opacity .18s ease-out, margin-top .2s ease-out;
-}
-.mpHint.show { max-height: 24px; opacity: 1; margin-top: 0 }
-
-.mpModelsPane { display: flex; flex-direction: column; gap: 6px; width: 232px; animation: mp-label-swap .16s ease-out }
-.mpModelsHead { display: flex; align-items: center; gap: 4px; padding-bottom: 2px }
-.mpBackBtn { width: 26px; height: 26px; color: var(--muted) }
-.mpBackBtn svg { width: 15px; height: 15px }
-.mpModelsTitle { font-size: 12.5px; font-weight: 580; color: var(--text-tertiary) }
-.mpModelsList { display: flex; flex-direction: column; gap: 2px; max-height: 220px; overflow-y: auto }
-.mpModelRow {
-  width: 100%; justify-content: flex-start; gap: 10px; padding: 8px 10px; min-height: 40px;
-  border-radius: 12px; text-align: left;
-}
-.mpModelRow:hover:not(:disabled), .mpModelRow.active { background: var(--bg-secondary) }
-.mpModelCopy { display: flex; flex-direction: column; line-height: 1.3; min-width: 0 }
-.mpModelCopy strong { font-size: 13px; font-weight: 560; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis }
-.mpModelCopy small { font-size: 11.5px; color: var(--text-tertiary); overflow: hidden; text-overflow: ellipsis }
 
 /* BoardUI Segmented Control */
 .segmented, .buiSegmented {
@@ -810,52 +692,7 @@ pre + .detailTitle { border-top: 1px solid var(--line); margin-top: 10px; paddin
 #queued { max-height: 92px; overflow: auto; margin: 0 4px 8px; font-size: 13px; color: var(--muted) }
 #queued div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.9 }
 #queued span { color: var(--accent-500); margin-right: 8px; font-weight: 500 }
-#queueActions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 4px 2px }
-#queueActions button { font-size: 12.5px; border: 1px solid var(--line-strong); padding: 4px 10px; min-height: 30px; color: var(--text-primary); background: var(--surface) }
-#queueActions #interrupt { color: light-dark(#92400e, #ffce82); background: light-dark(#fffbeb, #3c3322); border-color: #fde68a }
-#queueActions #steer { color: var(--accent-600); background: var(--accent-100); border-color: var(--accent-300) }
 #loopGuard { color: light-dark(#92400e, #ffce82); background: light-dark(#fffbeb, #3c3322); border: 1px solid #fde68a; border-radius: 10px; margin: 0 2px 8px; padding: 7px 11px; font-size: 13px; overflow-wrap: anywhere }
-.step .guard { width: 100%; color: light-dark(#92400e, #ffce82); overflow-wrap: anywhere }
-
-/* Right-edge Wave quick-jump minimap rail for multi-turn / long-report chats */
-.chatWave {
-  position: absolute; right: 12px; top: 50%; transform: translateY(-50%); z-index: 3;
-  display: flex; align-items: center; pointer-events: auto;
-}
-.waveList {
-  display: flex; flex-direction: column; align-items: flex-end; gap: 2px;
-  padding: 6px 4px; border-radius: 16px;
-}
-.waveTick {
-  width: 34px; height: 13px; min-height: 0; padding: 0 2px; border-radius: 6px;
-  justify-content: flex-end; background: transparent !important; cursor: pointer;
-}
-.waveBar {
-  display: block; height: 3px; border-radius: 999px;
-  width: calc(10px + var(--wave, 0) * 18px);
-  background: var(--line-strong); opacity: calc(.65 + var(--wave, 0) * .35);
-  transition: width .16s var(--ease-bui), background-color .16s ease, opacity .16s ease;
-}
-.waveTick.active .waveBar {
-  width: calc(18px + var(--wave, 0) * 12px);
-  background: var(--accent-500); opacity: 1;
-}
-.waveTick:is(:hover, :focus-visible) .waveBar { background: var(--accent-500); opacity: 1 }
-.waveTip {
-  position: absolute; right: calc(100% + 8px); top: 50%; transform: translateY(-50%);
-  width: max-content; max-width: 248px; padding: 7px 11px; border-radius: 11px;
-  background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-dropdown);
-  pointer-events: none; display: flex; flex-direction: column; gap: 2px;
-  transition: top .12s var(--ease-bui);
-}
-.waveTipLabel { font-size: 11px; font-weight: 600; color: var(--accent-500); line-height: 1.3 }
-.waveTipText {
-  font-size: 12.5px; color: var(--text-primary); line-height: 1.35;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 224px;
-}
-@container stage (max-width: 860px) {
-  .chatWave { display: none }
-}
 
 /* Footer, Concise HITL Floating Card, & BoardUI Pro ComposerLoader */
 footer { width: min(var(--composer-width), calc(100% - 28px)); margin: 0 auto; padding: 8px 0 calc(10px + env(safe-area-inset-bottom)); position: relative }
@@ -983,72 +820,30 @@ footer { width: min(var(--composer-width), calc(100% - 28px)); margin: 0 auto; p
   box-shadow: var(--float); container-type: inline-size;
 }
 #composer:focus-within { box-shadow: var(--float), 0 0 0 1px var(--line) }
-.inputLine { display: flex; align-items: flex-end; gap: 3px }
-#composer :is(#queued, #queueActions, #loopGuard) { margin: 3px 8px }
-#moreTools.caution { color: #9b450b; background: #ffedd5 }
-.inputLine .icon { color: var(--text-primary); border-radius: 50%; width: 35px; height: 35px }
+.inputLine { display: flex; align-items: flex-end; gap: 5px }
+#composer :is(#queued, #loopGuard) { margin: 3px 8px }
+.attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 6px 6px }
+.attachChip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 210px;
+  padding: 4px 6px 4px 8px; border-radius: 10px; background: var(--bg-secondary);
+  border: 1px solid var(--line); font-size: 12px; color: var(--text-primary);
+}
+.attachChip svg { width: 14px; height: 14px; color: var(--muted); flex: none }
+.attachThumb { width: 22px; height: 22px; border-radius: 5px; object-fit: cover; flex: none }
+.attachName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0 }
+.attachRemove { width: 20px; height: 20px; border-radius: 50%; flex: none; color: var(--muted) }
+.attachRemove svg { width: 12px; height: 12px }
+.inputLine .icon { color: var(--text-primary); border-radius: 50%; width: 35px; height: 35px; flex: none }
 .inputLine svg { width: 18px; height: 18px }
-#composer .inputLine #send:hover { color: white }
-#moreTools[aria-expanded=true] { background: var(--bg-secondary) }
-#moreTools[aria-expanded=true] svg { transform: rotate(45deg) }
-#moreTools svg { transition: transform .2s }
+#composer .inputLine #send:hover:not(:disabled) { color: white }
 textarea { outline: none; border: 0; padding: 6px 3px; width: 100%; background: none; resize: none; line-height: 23px; min-height: 35px; max-height: min(25dvh, 190px) }
 #prompt { display: block; min-width: 0; caret-color: var(--text-primary) }
 #prompt::placeholder { color: #92979c }
-.controls { display: flex; gap: 6px; align-items: center; padding: 1px 3px 6px; color: var(--muted) }
-.controls > :not(.modelAnchor) { flex-shrink: 0 }
-.controls #model { color: var(--text-primary); font-weight: 500 }
-.controls button { font-size: 13px; gap: 6px; min-width: 0; min-height: 32px }
-.controls button.locked { color: var(--text-tertiary) }
-.controls button.locked .chevron { display: none }
-.controls .icon { width: 32px; height: 32px; border-radius: 50% }
-.controls .chevron { color: var(--text-tertiary) }
-#attach { background: var(--bg-secondary); color: var(--ink); width: 35px; height: 35px }
-#attach svg { width: 19px; height: 19px }
+#attach { background: var(--bg-secondary); color: var(--ink) }
 #attach:hover:not(:disabled) { background: var(--hover) }
-
-/* Single highlight toggle button (no redundant inner switch) */
-.webToggle {
-  border: 1px solid transparent; background: transparent; color: var(--muted);
-  border-radius: 999px; padding: 0 11px; gap: 6px; font-weight: 500;
-}
-.webToggle:hover:not(.locked) { background: var(--bg-secondary); color: var(--text-primary) }
-.controls .webToggle[aria-checked="true"] {
-  background: var(--accent-100); border-color: var(--accent-300); color: var(--accent-600);
-}
-.controls .webToggle[aria-checked="true"]:hover:not(.locked) { background: var(--accent-200) }
-.controls .webToggle.locked { cursor: default }
-#composer.iconOnly .webToggle { padding: 0; width: 32px; height: 32px; border-radius: 50% }
-#composer.iconOnly .webToggle .ctrlLabel { display: none }
-
-/* Composer inline permission mode button (BoardUI ComposerPanel style) */
-.permToggle {
-  border: 1px solid transparent; background: transparent; color: var(--muted);
-  border-radius: 999px; padding: 0 9px; gap: 5px; font-weight: 500;
-}
-.permToggle:hover:not(:disabled) { background: var(--bg-secondary); color: var(--text-primary) }
-.permToggle svg { width: 15px; height: 15px }
-.permToggle .chevron { width: 12px; height: 12px }
-.permToggle[data-mode="yolo"] {
-  background: light-dark(#fff7ed, #462f20); border-color: #fed7aa; color: light-dark(#b63c08, #ffc394);
-}
-.permToggle[data-mode="yolo"]:hover:not(:disabled) { background: #ffedd5 }
-.permToggle[data-mode="strict"] {
-  background: var(--bg-secondary); border-color: #e5e7eb; color: var(--text-primary);
-}
-.policyOption[data-mode="yolo"].active { border-color: #fb923c; background: light-dark(#fff7ed, #462f20) }
-
-#uiMode { position: relative; color: #b45309; background: light-dark(#fffbeb, #3c3322); border-radius: 999px; padding: 0 10px }
-#uiMode.unavailable::after { content: ""; position: absolute; top: 2px; right: 2px; width: 6px; height: 6px; border-radius: 50%; background: #d97706 }
 #send { color: var(--surface); width: 35px; height: 35px; border-radius: 50% }
 #send svg { width: 18px; height: 18px; stroke-width: 2.25 }
 #send .stop { fill: currentColor }
-#pause { flex: none; color: var(--text-primary); background: var(--bg-secondary); border-radius: 999px; padding: 0 12px }
-#pause:disabled { color: var(--text-tertiary) }
-#meter { height: 26px; margin-top: 4px; color: var(--text-tertiary); font-size: 11.5px; display: flex; align-items: center; justify-content: center; gap: 6px }
-#meter svg { width: 13px; height: 13px }
-#meter span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
-#budget { color: var(--accent-500); min-height: 22px; padding: 0 5px; font-size: 11.5px }
 [data-state=paused] > .line .phase { color: #b45309 }
 
 /* BoardUI Dialogs & 2-Column SettingsModal */
@@ -1456,26 +1251,6 @@ details p { margin-top: 8px; color: var(--muted) }
 @keyframes spin { to { transform: rotate(360deg) } }
 @keyframes blink { to { opacity: .3 } }
 
-/* The column narrows independently of the viewport when the rail is open. */
-@container (max-width: 528px) {
-  .controls { gap: 4px }
-  .controls .ctrlLabel, .controls .permLabel, .controls .permToggle i { display: none }
-  .controls .webToggle, .controls .permToggle, .controls #uiMode {
-    padding: 0; width: 35px; height: 35px; border-radius: 50%;
-  }
-  .controls .permToggle svg { width: 18px; height: 18px }
-  .controls .popoverAnchor { position: static }
-  .controls .modelPopover { right: 0 }
-  .controls .permPopover { left: 0 }
-  .controls .buiPopover { max-width: 100% }
-  .controls #model { padding: 0 5px; gap: 3px; font-size: 12px }
-  .controls #pause { padding-inline: 6px; font-size: 12px }
-  .mpSlider, .mpModelsPane { max-width: 100% }
-}
-@container (max-width: 340px) {
-  .controls { gap: 2px }
-  .controls #model i { display: none }
-}
 @media (max-width: 1079px) {
   #profile { position: fixed; inset: 0 0 0 auto; margin: 0; transform: translateX(100%); z-index: 8; max-width: 93vw }
   .showProfile #profile { transform: none }
@@ -1515,14 +1290,12 @@ details p { margin-top: 8px; color: var(--muted) }
   #messages:not(:empty) { padding-bottom: 14px }
   .xg-export-bar { opacity: 1 }
   #chat .activity-head { gap: 6px; padding: 9px; font-size: 13px }
-  .limits label { grid-template-columns: 1fr; gap: 4px }
-  #queueActions { gap: 5px; margin-inline: 0 }
-  #queueActions button { font-size: 12px; padding-inline: 6px }
   .segmented button { padding: 0 8px; font-size: 12px }
   .settingsContent { padding: 12px }
   .settingsRow { padding: 12px; flex-wrap: wrap; gap: 10px }
   .settingsRowCopy { flex: 1 1 150px }
   .settingsRow :is(.segmented, .buiSegmented) { flex: none }
+  .providerFormGrid, .routerGrid { grid-template-columns: 1fr }
   .line { min-height: 38px; gap: 6px; width: 100%; justify-content: flex-start }
   .phase { margin-left: auto }
   .tool .inner { margin-left: 12px; padding: 9px }
@@ -1536,77 +1309,20 @@ details p { margin-top: 8px; color: var(--muted) }
   #prompt { font-size: 16px }
 }
 @media (max-height: 580px) {
-
   .profileHead { padding: 12px 0 }
   .face { width: 50px }
   #profileName { font-size: 14px }
   .hitlDock { max-height: 30dvh }
 }
 @media (max-height: 420px) {
-
   .accountPopover { max-height: 75dvh; overflow-y: auto }
-  .demoBar { margin-bottom: 1px }
   footer { padding-block: 3px }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::after, *::before { animation: none !important; transition: none !important }
 }
 
-/* Always-On Bunny Single-Screen Integration */
-.taskBunnyRow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0 4px 38px }
-.taskBunnyRow:empty { display: none }
-.bunnyBadge {
-  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
-  font-size: 11px; font-weight: 500; background: var(--bg-secondary); color: var(--muted);
-  border: 1px solid var(--line);
-}
-.bunnyBadge.isa { color: var(--blue); border-color: var(--accent-200); background: var(--accent-100) }
-.bunnyBadge.tier-heavy, .bunnyBadge.attn-L2 { color: #b85d14; background: rgba(217, 119, 6, 0.12); border-color: rgba(217, 119, 6, 0.3) }
-.bunnyBadge.attn-L1 { color: var(--blue); background: var(--accent-100); border-color: var(--accent-200) }
-.bunnyBadge.rework { color: #9a3412; background: rgba(234, 88, 12, 0.1) }
-.bunnyClaimBtn {
-  padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
-  background: var(--blue); color: #fff; border: 0; cursor: pointer;
-}
-.bunnyCard {
-  background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
-  padding: 10px 12px; margin-bottom: 10px;
-}
-.bunnyCardHead { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; font-size: 13px }
-.bunnyKpiGrid { display: grid; grid-template-columns: 1fr; gap: 4px; font-size: 12px; color: var(--muted); margin-bottom: 8px }
-.bunnyKpi { padding: 4px 8px; border-radius: 8px; background: var(--bg-secondary) }
-.bunnyActionRow { display: flex; gap: 6px; flex-wrap: wrap }
-.bunnyActionRow button { flex: 1; font-size: 12px; padding: 6px 8px }
-.bunnyGauge {
-  position: relative; height: 8px; border-radius: 999px; background: var(--bg-secondary);
-  overflow: hidden; margin: 6px 0;
-}
-.bunnyGaugeFill { height: 100%; background: var(--blue); transition: width .25s ease }
-.bunnyGaugeFill[data-level=soft] { background: #d97706 }
-.bunnyGaugeFill[data-level=hard] { background: #dc2626 }
-.bunnyGaugeMark { position: absolute; left: 60%; top: 0; bottom: 0; width: 2px; background: rgba(217, 119, 6, 0.7) }
-.bunnyEditor {
-  width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
-  line-height: 1.45; padding: 8px; border-radius: 9px; border: 1px solid var(--line);
-  background: var(--bg-secondary); color: var(--text-primary); resize: vertical; margin-bottom: 6px;
-}
-.bunnyInlineForm { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px }
-.bunnyInlineForm select, .bunnyInlineForm input {
-  width: 100%; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line);
-  background: var(--surface); color: var(--text-primary); font-size: 12px;
-}
-.bunnyOutboxItem {
-  font-size: 12px; padding: 7px 9px; border-radius: 9px; background: var(--bg-secondary);
-  margin-bottom: 6px; line-height: 1.4; overflow-wrap: anywhere;
-}
-.bunnyOutboxItem p { margin: 4px 0 0; color: var(--muted); white-space: pre-wrap }
-.btwDock {
-  max-width: var(--col); width: 100%; margin: 0 auto 8px;
-  background: var(--surface); border: 1px solid var(--accent-200); border-radius: 14px;
-  padding: 10px 14px; box-shadow: var(--float); font-size: 13px;
-}
-.btwHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px }
-.btwBody { margin: 0; white-space: pre-wrap; line-height: 1.5; color: var(--text-primary) }
+/* Connectors, Custom Rules & 3-Slot Model Router */
 .connectorCard {
   background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
   padding: 10px 12px; margin-bottom: 8px; display: flex; flex-direction: column; gap: 6px;
@@ -1622,6 +1338,11 @@ details p { margin-top: 8px; color: var(--muted) }
 }
 .connectorBadge.sensitive { color: #b85d14; background: rgba(217, 119, 6, 0.1); border-color: rgba(217, 119, 6, 0.28) }
 .connectorBadge.ok { color: var(--blue); background: var(--accent-100); border-color: var(--accent-200) }
+.ruleForm { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px }
+.ruleForm select, .ruleForm input {
+  width: 100%; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--surface); color: var(--text-primary); font-size: 12px;
+}
 .ruleItem {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
   padding: 7px 9px; border-radius: 9px; background: var(--bg-secondary); margin-bottom: 6px; font-size: 12px;
@@ -1630,3 +1351,45 @@ details p { margin-top: 8px; color: var(--muted) }
 .ruleItemText { color: var(--text-primary); line-height: 1.4; overflow-wrap: anywhere }
 .ruleDelBtn { flex: 0 0 auto; font-size: 11px; padding: 3px 7px; border-radius: 7px; color: var(--muted); background: var(--surface); border: 1px solid var(--line) }
 .hitlReason { margin: 4px 0 6px; font-size: 12.5px; line-height: 1.45; color: #b85d14 }
+
+.modelSectionHead { display: flex; align-items: center; justify-content: space-between; gap: 10px }
+.providerList { display: flex; flex-direction: column; gap: 8px }
+.providerRow {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--surface);
+}
+.providerRow.active { border-color: var(--accent-400); background: var(--accent-100) }
+.providerInfo { display: flex; flex-direction: column; gap: 3px; min-width: 0 }
+.providerTitleLine { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
+.providerTitleLine strong { font-size: 13px; color: var(--text-primary) }
+.providerInfo small { font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere }
+.providerBtns { display: flex; align-items: center; gap: 6px; flex: none }
+.providerForm {
+  border: 1px solid var(--line); border-radius: 12px; padding: 12px;
+  background: var(--bg-secondary); display: flex; flex-direction: column; gap: 10px;
+}
+.providerFormGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px }
+.providerField { display: flex; flex-direction: column; gap: 4px; font-size: 11.5px; color: var(--muted) }
+.providerField input, .providerField select {
+  margin: 0; width: 100%; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line-strong);
+  background: var(--surface); color: var(--text-primary); font-size: 12.5px;
+}
+.providerFormActions { display: flex; justify-content: flex-end; gap: 8px }
+.advancedRouter {
+  border: 1px solid var(--line); border-radius: 12px; background: var(--surface); padding: 10px 12px;
+}
+.advancedRouter summary {
+  display: flex; align-items: center; justify-content: space-between; cursor: pointer;
+  font-size: 13px; font-weight: 560; color: var(--text-primary); list-style: none;
+}
+.advancedRouter:not([open]) summary .chevron { transform: rotate(-90deg) }
+.routerBody { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line) }
+.routerGrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px }
+.routerSlot { display: flex; flex-direction: column; gap: 4px }
+.routerSlot strong { font-size: 12.5px; color: var(--text-primary) }
+.routerSlot small { font-size: 11.5px; color: var(--muted); line-height: 1.4 }
+.routerSlot select {
+  margin-top: 2px; padding: 7px 9px; border-radius: 9px; border: 1px solid var(--line-strong);
+  background: var(--surface); color: var(--text-primary); font-size: 12.5px;
+}
+

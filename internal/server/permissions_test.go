@@ -67,21 +67,6 @@ func TestEvaluateToolApprovalPresetsAndAllowSession(t *testing.T) {
 		t.Fatalf("default mode must require high-risk approval for rm -rf: req=%v risk=%q", req, risk)
 	}
 
-	// YOLO mode: skips all HITL prompts (catastrophic guard still runs inside shell tool).
-	for _, tc := range []struct {
-		tool string
-		args map[string]any
-	}{
-		{"write", map[string]any{"path": filepath.Join(filepath.Dir(cwd), "outside.txt")}},
-		{"bash", map[string]any{"command": "rm -rf ./dist"}},
-		{"bash", map[string]any{"command": `git commit -m "auto"`}},
-	} {
-		req, _, _ := EvaluateToolApproval(PermissionYolo, empty, empty, cwd, tc.tool, tc.args, nil)
-		if req {
-			t.Fatalf("yolo mode must skip approval for %s %v", tc.tool, tc.args)
-		}
-	}
-
 	// Strict mode: even read-only shell & in-workspace write require approval.
 	req, _, _ = EvaluateToolApproval(PermissionStrict, empty, empty, cwd, "bash", map[string]any{
 		"command": "ls -la",
@@ -96,8 +81,8 @@ func TestEvaluateToolApprovalPresetsAndAllowSession(t *testing.T) {
 		t.Fatal("strict mode must require approval for workspace writes")
 	}
 
-	// ask_user is an interactive question tool: always prompts with risk="input" and empty scope even in YOLO.
-	for _, mode := range []PermissionMode{PermissionDefault, PermissionYolo, PermissionStrict, PermissionLegacy} {
+	// ask_user is an interactive question tool: always prompts with risk="input" and empty scope.
+	for _, mode := range []PermissionMode{PermissionDefault, PermissionStrict, PermissionLegacy} {
 		req, scope, risk := EvaluateToolApproval(mode, empty, empty, cwd, "ask_user", map[string]any{"question": "请选择门店"}, func(string) bool { return true })
 		if !req || scope != "" || risk != "input" {
 			t.Fatalf("mode %q: ask_user must always require input without scope: got req=%v scope=%q risk=%q", mode, req, scope, risk)

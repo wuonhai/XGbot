@@ -11,15 +11,21 @@ import (
 	"time"
 
 	"github.com/wuonhai/XGbot/internal/ai"
+	"github.com/wuonhai/XGbot/internal/store"
 )
 
 func TestJournalStreamingRecoveryAndAnswerScopes(t *testing.T) {
 	dir := t.TempDir()
-	sessFile := filepath.Join(dir, "s1.jsonl")
-
-	j, err := OpenJournal(sessFile)
+	dbPath := filepath.Join(dir, "xgbot.db")
+	st, err := store.Open(dbPath)
 	if err != nil {
-		t.Fatalf("OpenJournal: %v", err)
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	j, err := OpenJournalInStore(st, "s1")
+	if err != nil {
+		t.Fatalf("OpenJournalInStore: %v", err)
 	}
 	if err := j.Initialize(JournalSettings{
 		SessionID: "s1",
@@ -30,14 +36,14 @@ func TestJournalStreamingRecoveryAndAnswerScopes(t *testing.T) {
 		t.Fatalf("Initialize: %v", err)
 	}
 
-	if _, err := j.Begin("hello", RunBudget{}, "", "idem-1", nil); err != nil {
+	if _, err := j.Begin("hello", RunBudget{}, "", "idem-1"); err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
-	if err := j.RecordPrepared("leaf-1", ai.Context{Messages: []ai.Message{{Role: "user", Content: []ai.ContentBlock{ai.TextBlock("hello")}, Timestamp: 1}}}, ai.ThinkingOff, nil, nil, nil, nil); err != nil {
+	if err := j.RecordPrepared("leaf-1", ai.Context{Messages: []ai.Message{{Role: "user", Content: []ai.ContentBlock{ai.TextBlock("hello")}, Timestamp: 1}}}, ai.ThinkingOff, nil, nil, nil); err != nil {
 		t.Fatalf("RecordPrepared: %v", err)
 	}
 
-	// Rapid small streaming updates coalesce fsyncs and survive reopen.
+	// Rapid small streaming updates persist atomically to SQLite WAL and survive reopen.
 	var acc strings.Builder
 	for i := 0; i < 40; i++ {
 		if i%2 == 0 {
@@ -58,9 +64,9 @@ func TestJournalStreamingRecoveryAndAnswerScopes(t *testing.T) {
 	}
 
 	// Simulate crash + reopen: running turn becomes interrupted and streamed output is preserved!
-	j2, err := OpenJournal(sessFile)
+	j2, err := OpenJournalInStore(st, "s1")
 	if err != nil {
-		t.Fatalf("reopen OpenJournal: %v", err)
+		t.Fatalf("reopen OpenJournalInStore: %v", err)
 	}
 	defer j2.Close()
 
@@ -90,7 +96,7 @@ func TestJournalStreamingRecoveryAndAnswerScopes(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RecordAnswer length: %v", err)
 	}
-	if err := j2.Finish(false, false, nil); err != nil {
+	if err := j2.Finish(false, false); err != nil {
 		t.Fatalf("Finish incomplete: %v", err)
 	}
 	if j2.Cursor()["status"] != StatusIncomplete {
@@ -117,7 +123,7 @@ func TestJournalStreamingRecoveryAndAnswerScopes(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RecordAnswer complete: %v", err)
 	}
-	if err := j2.Finish(false, false, nil); err != nil {
+	if err := j2.Finish(false, false); err != nil {
 		t.Fatalf("Finish completed: %v", err)
 	}
 	if j2.Cursor()["status"] != StatusCompleted {
@@ -131,19 +137,23 @@ func TestJournalStreamingRecoveryAndAnswerScopes(t *testing.T) {
 
 func TestJournalNeedsReviewReconciliationAndInboxIdempotency(t *testing.T) {
 	dir := t.TempDir()
-	sessFile := filepath.Join(dir, "s2.jsonl")
-	j, err := OpenJournal(sessFile)
+	st, err := store.Open(filepath.Join(dir, "xgbot.db"))
 	if err != nil {
-		t.Fatalf("OpenJournal: %v", err)
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	j, err := OpenJournalInStore(st, "s2")
+	if err != nil {
+		t.Fatalf("OpenJournalInStore: %v", err)
 	}
 	defer j.Close()
 	_ = j.Initialize(JournalSettings{SessionID: "s2", Model: DefaultDeepSeekAnthropicModel(), Thinking: ai.ThinkingOff})
 
-	_, err = j.Begin("run tool", RunBudget{}, "", "", nil)
+	_, err = j.Begin("run tool", RunBudget{}, "", "")
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
-	_ = j.RecordPrepared("l1", ai.Context{}, ai.ThinkingOff, nil, nil, nil, nil)
+	_ = j.RecordPrepared("l1", ai.Context{}, ai.ThinkingOff, nil, nil, nil)
 	_ = j.RecordAnswer(ai.Message{
 		Role:       "assistant",
 		Content:    []ai.ContentBlock{ai.ToolCallBlock("tc-1", "write", map[string]any{"path": "a.txt"})},
@@ -155,7 +165,7 @@ func TestJournalNeedsReviewReconciliationAndInboxIdempotency(t *testing.T) {
 		t.Fatalf("RecordIntent: admitted=%v err=%v", admitted, err)
 	}
 	_ = j.RecordUncertain("tc-1", "process crashed mid-write")
-	_ = j.Finish(true, false, nil)
+	_ = j.Finish(true, false)
 
 	cur := j.Cursor()
 	review, _ := cur["needsReview"].([]string)

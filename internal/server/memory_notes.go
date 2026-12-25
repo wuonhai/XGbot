@@ -17,7 +17,67 @@ import (
 	"github.com/google/uuid"
 	"github.com/wuonhai/XGbot/internal/agent"
 	"github.com/wuonhai/XGbot/internal/ai"
+	"github.com/wuonhai/XGbot/internal/store"
 )
+
+var sensitiveMemorySubstrings = []string{
+	"api_key", "apikey", "api-key", "secret_key", "secret-key", "private_key",
+	"access_token", "refresh_token", "bearer ", "sk-", "ghp_", "gho_", "xoxb-", "xoxp-",
+	"-----begin ", "password=", "passwd=", "密码是", "密码为", "秘钥", "密钥",
+}
+
+func normalizeMemoryWhitespace(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+func memoryTerms(norm string) map[string]struct{} {
+	out := make(map[string]struct{})
+	words := strings.FieldsFunc(norm, func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	for _, w := range words {
+		if w == "" {
+			continue
+		}
+		ascii := true
+		for i := 0; i < len(w); i++ {
+			if w[i] >= 0x80 {
+				ascii = false
+				break
+			}
+		}
+		if ascii {
+			if len(w) > 1 {
+				out[w] = struct{}{}
+			}
+		} else {
+			runes := []rune(w)
+			if len(runes) == 1 {
+				out[string(runes)] = struct{}{}
+			}
+			for i := 0; i+1 < len(runes); i++ {
+				out[string(runes[i:i+2])] = struct{}{}
+			}
+		}
+	}
+	return out
+}
+
+func intersectCount(a, b map[string]struct{}) int {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	n := 0
+	for k := range a {
+		if _, ok := b[k]; ok {
+			n++
+		}
+	}
+	return n
+}
 
 const (
 	MemoryIndexMaxLines              = 120
@@ -118,6 +178,7 @@ type ConsolidationState struct {
 type MemoryNoteStore struct {
 	mu  sync.Mutex
 	dir string
+	fts *store.LazyStore
 }
 
 // OpenMemoryNoteStore initializes <sessions_dir>/memory/{topics,inbox,archive} and migrates legacy root notes.
@@ -134,6 +195,53 @@ func OpenMemoryNoteStore(sessionsDir string) (*MemoryNoteStore, error) {
 	s.migrateLegacyRootNotesLocked()
 	_ = s.rebuildIndexLocked()
 	return s, nil
+}
+
+// SetStore attaches the shared SQLite WAL LazyStore for rebuildable FTS5 indexing of Markdown topics.
+func (s *MemoryNoteStore) SetStore(st *store.LazyStore) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.fts = st
+	s.mu.Unlock()
+}
+
+// SyncFTS rebuilds the FTS5 index entries for all Markdown topic pages currently on disk.
+func (s *MemoryNoteStore) SyncFTS() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fts == nil {
+		return
+	}
+	st, err := s.fts.Get()
+	if err != nil || st == nil {
+		return
+	}
+	for _, note := range s.listTopicsLocked() {
+		_ = st.IndexDocument("mem:"+note.Slug, "memory", note.SourceSession, note.Title, note.Summary+"\n"+note.Content)
+	}
+}
+
+func (s *MemoryNoteStore) indexTopicLocked(note MemoryNote) {
+	if s.fts == nil {
+		return
+	}
+	if st, err := s.fts.Get(); err == nil && st != nil {
+		_ = st.IndexDocument("mem:"+note.Slug, "memory", note.SourceSession, note.Title, note.Summary+"\n"+note.Content)
+	}
+}
+
+func (s *MemoryNoteStore) deleteTopicFTSLocked(slug string) {
+	if s.fts == nil {
+		return
+	}
+	if st, err := s.fts.Get(); err == nil && st != nil {
+		_ = st.DeleteIndexedDocument("mem:" + slug)
+	}
 }
 
 // Dir returns the root memory directory.
@@ -508,6 +616,7 @@ func (s *MemoryNoteStore) CommitTopic(note MemoryNote, automated bool) (MemoryNo
 	if err := atomicWriteFile(s.topicPath(slug), []byte(formatNoteMarkdown(note)), 0o600); err != nil {
 		return MemoryNote{}, false, err
 	}
+	s.indexTopicLocked(note)
 	if err := s.rebuildIndexLocked(); err != nil {
 		return MemoryNote{}, false, err
 	}
@@ -590,7 +699,7 @@ func (s *MemoryNoteStore) listTopicsLocked() []MemoryNote {
 	return out
 }
 
-// SearchTopics performs CJK bigram + ASCII keyword ranking over curated topics.
+// SearchTopics searches curated Markdown topics using SQLite FTS5 first, falling back to CJK/ASCII term ranking.
 func (s *MemoryNoteStore) SearchTopics(query string, limit int) []MemoryNote {
 	all := s.ListTopics()
 	q := strings.TrimSpace(strings.ToLower(query))
@@ -600,6 +709,39 @@ func (s *MemoryNoteStore) SearchTopics(query string, limit int) []MemoryNote {
 		}
 		return all
 	}
+	// Fast path: SQLite dual-column CJK/English FTS5 index.
+	s.mu.Lock()
+	ftsStore := s.fts
+	s.mu.Unlock()
+	if ftsStore != nil {
+		if st, err := ftsStore.Get(); err == nil && st != nil {
+			ftsLim := limit
+			if ftsLim <= 0 {
+				ftsLim = 50
+			}
+			if hits, fErr := st.SearchFTS(query, "memory", ftsLim); fErr == nil && len(hits) > 0 {
+				bySlug := make(map[string]MemoryNote, len(all))
+				for _, n := range all {
+					bySlug[n.Slug] = n
+				}
+				out := make([]MemoryNote, 0, len(hits))
+				seen := make(map[string]struct{}, len(hits))
+				for _, h := range hits {
+					slug := strings.TrimPrefix(h.DocID, "mem:")
+					if n, ok := bySlug[slug]; ok {
+						if _, dup := seen[slug]; !dup {
+							seen[slug] = struct{}{}
+							out = append(out, n)
+						}
+					}
+				}
+				if len(out) > 0 {
+					return out
+				}
+			}
+		}
+	}
+
 	terms := memoryTerms(normalizeMemoryWhitespace(q))
 	type scored struct {
 		note  MemoryNote
@@ -656,6 +798,7 @@ func (s *MemoryNoteStore) DeleteTopic(slug string, recordTombstone bool) (bool, 
 	if err := os.Remove(s.topicPath(clean)); err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
+	s.deleteTopicFTSLocked(clean)
 	if recordTombstone {
 		s.recordTombstoneLocked(clean, existing.Title, nowMillis())
 	}
@@ -678,6 +821,7 @@ func (s *MemoryNoteStore) PruneColdTopics(maxUnusedDays int) []string {
 			src := s.topicPath(n.Slug)
 			dst := filepath.Join(s.archiveTopicsDir(), fmt.Sprintf("%s-%d.md", n.Slug, nowMillis()))
 			if err := os.Rename(src, dst); err == nil {
+				s.deleteTopicFTSLocked(n.Slug)
 				archived = append(archived, n.Slug)
 			}
 		}

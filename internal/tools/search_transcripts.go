@@ -14,6 +14,7 @@ import (
 
 	"github.com/wuonhai/XGbot/internal/agent"
 	"github.com/wuonhai/XGbot/internal/ai"
+	"github.com/wuonhai/XGbot/internal/store"
 )
 
 const (
@@ -23,14 +24,19 @@ const (
 	searchTranscriptsMaxLineB   = 2 * 1024 * 1024
 )
 
-// CreateSearchTranscriptsTool creates a read-only tool for searching historical
-// session JSONL transcripts (Anthropic Layer 1 ground-truth memory search).
+// CreateSearchTranscriptsTool creates a read-only tool for searching historical transcripts.
 func CreateSearchTranscriptsTool(sessionsDir string) agent.Tool {
 	return &searchTranscriptsTool{sessionsDir: sessionsDir}
 }
 
+// CreateSearchTranscriptsToolWithStore creates a read-only tool backed by SQLite WAL FTS5.
+func CreateSearchTranscriptsToolWithStore(sessionsDir string, st *store.LazyStore) agent.Tool {
+	return &searchTranscriptsTool{sessionsDir: sessionsDir, lazyStore: st}
+}
+
 type searchTranscriptsTool struct {
 	sessionsDir string
+	lazyStore   *store.LazyStore
 }
 
 func (t *searchTranscriptsTool) Name() string                         { return "search_transcripts" }
@@ -90,6 +96,51 @@ func (t *searchTranscriptsTool) Execute(ctx context.Context, _ string, args map[
 	var cutoff time.Time
 	if v, ok := floatArg(args, "days"); ok && int(v) > 0 {
 		cutoff = time.Now().Add(-time.Duration(int(v)) * 24 * time.Hour)
+	}
+
+	if t.lazyStore != nil {
+		if st, err := t.lazyStore.Get(); err == nil && st != nil {
+			ftsHits, fErr := st.SearchFTS(query, "session", limit*2)
+			if fErr == nil {
+				var hits []transcriptHit
+				cutoffMs := int64(0)
+				if !cutoff.IsZero() {
+					cutoffMs = cutoff.UnixMilli()
+				}
+				for _, h := range ftsHits {
+					if cutoffMs > 0 && h.UpdatedMs < cutoffMs {
+						continue
+					}
+					dateStr := time.UnixMilli(h.UpdatedMs).Local().Format("2006-01-02 15:04")
+					hits = append(hits, transcriptHit{
+						SessionID: h.SessionID,
+						Date:      dateStr,
+						Role:      "transcript",
+						Snippet:   h.Snippet,
+						Score:     100,
+						Timestamp: h.UpdatedMs,
+					})
+					if len(hits) >= limit {
+						break
+					}
+				}
+				if len(hits) == 0 {
+					return agent.ToolResult{
+						Content: []ai.ContentBlock{ai.TextBlock(fmt.Sprintf("未在历史会话索引中找到与「%s」相关的记录。", query))},
+						Details: map[string]any{"query": query, "backend": "sqlite_fts5", "hits": []transcriptHit{}},
+					}, nil
+				}
+				var b strings.Builder
+				fmt.Fprintf(&b, "在历史对话中找到 %d 条相关原文：\n", len(hits))
+				for i, h := range hits {
+					fmt.Fprintf(&b, "\n%d. [%s | session:%s]\n%s\n", i+1, h.Date, h.SessionID, h.Snippet)
+				}
+				return agent.ToolResult{
+					Content: []ai.ContentBlock{ai.TextBlock(strings.TrimSpace(b.String()))},
+					Details: map[string]any{"query": query, "backend": "sqlite_fts5", "hits": hits},
+				}, nil
+			}
+		}
 	}
 
 	hits, filesScanned, err := SearchTranscriptFiles(ctx, t.sessionsDir, query, cutoff, limit)

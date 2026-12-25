@@ -15,7 +15,6 @@ import (
 
 	"github.com/wuonhai/XGbot/internal/agent"
 	"github.com/wuonhai/XGbot/internal/ai"
-	"github.com/wuonhai/XGbot/internal/bunny"
 	"github.com/wuonhai/XGbot/internal/session"
 	"github.com/wuonhai/XGbot/internal/store"
 	"github.com/wuonhai/XGbot/internal/tools"
@@ -107,10 +106,8 @@ func (r CreateSessionRequest) effectiveThinkingLevel() *ai.ThinkingLevel {
 type ManagedSession struct {
 	app             *AppState
 	classifyTopics  func(context.Context, ai.Context) ai.Message
-	Memory          *MemoryStore
 	WorkspaceNotes  string
 	Journal         *Journal
-	UIState         *UIStateStore
 	EnableUI        bool
 	EnableWebTools  bool
 	Broker          *EventBroker
@@ -231,7 +228,6 @@ func (m *ManagedSession) Close() {
 // AppState is the shared application state for the HTTP/SSE server.
 type AppState struct {
 	config         ServerConfig
-	memory         *MemoryStore
 	memoryNotes    *MemoryNoteStore
 	providers      *ProviderStore
 	extensions     []ExtensionInfo
@@ -248,7 +244,7 @@ type AppState struct {
 	mcp        []*mcpHub
 
 	lazyStore   *store.LazyStore
-	bunnyActor  *bunny.Actor
+	bgGate      *BackgroundGate
 	connectors  *ConnectorRegistry
 	rules       *CustomRuleStore
 	healthCache atomic.Pointer[[]byte]
@@ -274,24 +270,28 @@ func NewAppState(cfg ServerConfig) (*AppState, error) {
 			return nil, err
 		}
 	}
-	var memStore *MemoryStore
+
+	dbPath := cfg.DBPath
+	if strings.TrimSpace(dbPath) == "" {
+		dbPath = filepath.Join(filepath.Dir(cfg.SessionsDir), "xgbot.db")
+	}
+	lazyStore := store.NewLazyStore(dbPath)
+
 	var memNotes *MemoryNoteStore
 	var exts []ExtensionInfo
 	if cfg.MemoryEnabled {
-		ms, err := OpenMemoryStore(cfg.Cwd, cfg.SessionsDir)
-		if err != nil {
-			return nil, err
-		}
 		mn, err := OpenMemoryNoteStore(cfg.SessionsDir)
 		if err != nil {
-			_ = ms.Close()
 			return nil, err
 		}
-		memStore = ms
+		mn.SetStore(lazyStore)
+		if len(mn.ListTopics()) > 0 {
+			mn.SyncFTS()
+		}
 		memNotes = mn
 		exts = append(exts, ExtensionInfo{
 			Name:         "learned-memory",
-			Version:      "1-" + ms.StoreID(),
+			Version:      "2",
 			Tools:        []string{},
 			Discoverable: []string{},
 		})
@@ -313,21 +313,9 @@ func NewAppState(cfg ServerConfig) (*AppState, error) {
 	auditLedger := NewAuditLedger(filepath.Join(cfg.SessionsDir, "audit_ledger.jsonl"))
 	providers := NewProviderStore(cfg.ConfigPath, cfg.ProvidersFile, cfg.DefaultModel, cfg.APIKey)
 
-	dbPath := cfg.DBPath
-	if strings.TrimSpace(dbPath) == "" {
-		dbPath = filepath.Join(filepath.Dir(cfg.SessionsDir), "xgbot.db")
-	}
-	lazyStore := store.NewLazyStore(dbPath)
-	bunnyRoot := filepath.Join(filepath.Dir(cfg.SessionsDir), "bunny")
-	coalesceMs := cfg.CoalesceMs
-	if coalesceMs <= 0 {
-		coalesceMs = bunny.DefaultCoalesceMs
-	}
-
 	app := &AppState{
 		mcp:          hubs,
 		config:       cfg,
-		memory:       memStore,
 		memoryNotes:  memNotes,
 		providers:    providers,
 		extensions:   exts,
@@ -338,21 +326,35 @@ func NewAppState(cfg ServerConfig) (*AppState, error) {
 		connectors:   NewConnectorRegistry(cfg.SessionsDir),
 		rules:        NewCustomRuleStore(cfg.SessionsDir),
 	}
-	app.bunnyActor = bunny.NewActor(bunny.Config{
-		Cwd:        cfg.Cwd,
-		BunnyRoot:  bunnyRoot,
-		CoalesceMs: coalesceMs,
-		Store:      lazyStore,
-		Executor:   app.defaultBunnyWorkerExecutor,
-	})
+	app.bgGate = NewBackgroundGate(MaxConcurrentBackgroundTasks, DefaultNotifyCoalesceWindow, app.flushBackgroundNotices)
 	return app, nil
 }
 
-// Close releases all open session journals, Bunny actor, SQLite store, and memory locks.
+func (a *AppState) flushBackgroundNotices(batch []BackgroundNotice) {
+	if len(batch) == 0 {
+		return
+	}
+	ev := NewLifecycleEvent("background_notices", map[string]any{
+		"notices": batch,
+		"count":   len(batch),
+	})
+	a.sessionsMu.RLock()
+	for _, m := range a.sessions {
+		if m != nil && m.Broker != nil {
+			h := m.Session.SessionManager().Header()
+			if h.TimelineID != "" && h.TaskID == "" {
+				m.Broker.Publish(ev)
+			}
+		}
+	}
+	a.sessionsMu.RUnlock()
+}
+
+// Close releases all open session journals, background gate timers, and the SQLite WAL store.
 func (a *AppState) Close() {
 	a.scheduler.stop()
-	if a.bunnyActor != nil {
-		a.bunnyActor.Close()
+	if a.bgGate != nil {
+		a.bgGate.Close()
 	}
 	a.sessionsMu.Lock()
 	for id, m := range a.sessions {
@@ -362,9 +364,6 @@ func (a *AppState) Close() {
 	a.sessionsMu.Unlock()
 	if a.lazyStore != nil {
 		_ = a.lazyStore.Close()
-	}
-	if a.memory != nil {
-		_ = a.memory.Close()
 	}
 }
 
@@ -377,7 +376,7 @@ func (a *AppState) SkillsResult() session.LoadSkillsResult { return a.skillsResu
 func (a *AppState) AuditLedger() *AuditLedger              { return a.auditLedger }
 func (a *AppState) Extensions() []ExtensionInfo            { return a.extensions }
 func (a *AppState) Store() *store.LazyStore                { return a.lazyStore }
-func (a *AppState) Bunny() *bunny.Actor                    { return a.bunnyActor }
+func (a *AppState) BackgroundGate() *BackgroundGate        { return a.bgGate }
 
 // CachedHealthJSON returns pre-serialized /health JSON bytes (built once and invalidated on provider mutation).
 func (a *AppState) CachedHealthJSON() []byte {
@@ -394,13 +393,6 @@ func (a *AppState) InvalidateHealthCache() {
 	a.healthCache.Store(nil)
 }
 
-func (a *AppState) Memory() (*MemoryStore, error) {
-	if a.memory == nil {
-		return nil, ErrNotFound("Learned memory disabled")
-	}
-	return a.memory, nil
-}
-
 func (a *AppState) MemoryNotes() (*MemoryNoteStore, error) {
 	if a.memoryNotes == nil {
 		return nil, ErrNotFound("Learned memory disabled")
@@ -411,6 +403,102 @@ func (a *AppState) MemoryNotes() (*MemoryNoteStore, error) {
 // ResolveAPIKey delegates to ProviderStore for dynamic runtime resolution.
 func (a *AppState) ResolveAPIKey(provider, baseURL string) (string, bool) {
 	return a.providers.ResolveAPIKey(provider, baseURL)
+}
+
+// ResolveModelForRole resolves (model, thinking, apiKey) for one of the 3 model orchestration tiers:
+//   - main:   session's primary model (preserves prompt cache)
+//   - fast:   optional cheap/fast slot (falls back strictly to parent/main + ThinkingLow, never cross-provider leaks)
+//   - strong: optional advisor/heavy specialist slot (falls back strictly to parent/main + ThinkingHigh)
+func (a *AppState) ResolveModelForRole(role ModelRole, parentModel ai.Model, parentThinking ai.ThinkingLevel) ResolvedModelRoute {
+	if parentModel.ID == "" {
+		parentModel = a.ActiveModel()
+	}
+	if parentThinking == "" {
+		parentThinking = a.config.ResolveThinkingLevel(parentModel, nil)
+	}
+	clampThinking := func(m ai.Model, lvl ai.ThinkingLevel) ai.ThinkingLevel {
+		if !m.Reasoning {
+			return ai.ThinkingOff
+		}
+		return lvl
+	}
+
+	switch role {
+	case ModelRoleFast:
+		if m, key, ok := a.providers.RoleModel(ModelRoleFast); ok {
+			if key == "" {
+				key, _ = a.ResolveAPIKey(m.Provider, m.BaseURL)
+			}
+			return ResolvedModelRoute{
+				Role:     ModelRoleFast,
+				Model:    m,
+				Thinking: clampThinking(m, ai.ThinkingLow),
+				APIKey:   key,
+			}
+		}
+		key, _ := a.ResolveAPIKey(parentModel.Provider, parentModel.BaseURL)
+		lvl := ai.ThinkingLow
+		if parentThinking == ai.ThinkingOff {
+			lvl = ai.ThinkingOff
+		}
+		return ResolvedModelRoute{
+			Role:     ModelRoleFast,
+			Model:    parentModel,
+			Thinking: clampThinking(parentModel, lvl),
+			APIKey:   key,
+		}
+
+	case ModelRoleStrong:
+		if m, key, ok := a.providers.RoleModel(ModelRoleStrong); ok {
+			if key == "" {
+				key, _ = a.ResolveAPIKey(m.Provider, m.BaseURL)
+			}
+			return ResolvedModelRoute{
+				Role:     ModelRoleStrong,
+				Model:    m,
+				Thinking: clampThinking(m, ai.ThinkingHigh),
+				APIKey:   key,
+			}
+		}
+		key, _ := a.ResolveAPIKey(parentModel.Provider, parentModel.BaseURL)
+		lvl := ai.ThinkingHigh
+		if parentThinking == ai.ThinkingMax || parentThinking == ai.ThinkingXhigh {
+			lvl = parentThinking
+		}
+		return ResolvedModelRoute{
+			Role:     ModelRoleStrong,
+			Model:    parentModel,
+			Thinking: clampThinking(parentModel, lvl),
+			APIKey:   key,
+		}
+
+	default:
+		key, _ := a.ResolveAPIKey(parentModel.Provider, parentModel.BaseURL)
+		return ResolvedModelRoute{
+			Role:     ModelRoleMain,
+			Model:    parentModel,
+			Thinking: clampThinking(parentModel, parentThinking),
+			APIKey:   key,
+		}
+	}
+}
+
+// ResolveBackgroundFastModel returns the configured fast model (or fallback) with ThinkingOff
+// for ultra-cheap background utility tasks (compaction, dreaming, topic classification).
+func (a *AppState) ResolveBackgroundFastModel(fallback ai.Model) (ai.Model, ai.ThinkingLevel, string) {
+	route := a.ResolveModelForRole(ModelRoleFast, fallback, ai.ThinkingOff)
+	return route.Model, ai.ThinkingOff, route.APIKey
+}
+
+func (a *AppState) subagentModelResolver(mode session.SubagentMode, parentModel ai.Model) ai.Model {
+	switch mode {
+	case session.SubagentModeFast:
+		return a.ResolveModelForRole(ModelRoleFast, parentModel, a.config.DefaultThinkingLevel).Model
+	case session.SubagentModeStrong, session.SubagentModeDeep:
+		return a.ResolveModelForRole(ModelRoleStrong, parentModel, a.config.DefaultThinkingLevel).Model
+	default:
+		return parentModel
+	}
 }
 
 // ResolveWebToolsConfig resolves effective WebToolsConfig honoring ProviderStore DeepSeek credentials.
@@ -443,7 +531,7 @@ func (a *AppState) WebToolsActive(enableOverride *bool) bool {
 	return enabled && a.WebToolsReady()
 }
 
-// BuildBaseTools returns sorted parent tools (including subagent when registered) using runtime web credentials.
+// BuildBaseTools returns sorted parent tools (including subagent & advisor when registered) using runtime web credentials.
 func (a *AppState) BuildBaseTools() []agent.Tool {
 	webCfg := a.ResolveWebToolsConfig()
 	list := a.config.BuildChildBaseToolsWithWeb(nil, webCfg)
@@ -452,6 +540,10 @@ func (a *AppState) BuildBaseTools() []agent.Tool {
 		thinking := a.config.ResolveThinkingLevel(activeModel, nil)
 		apiKey, _ := a.ResolveAPIKey(activeModel.Provider, activeModel.BaseURL)
 		comp := a.config.Compaction
+		resolver := a.config.SubagentModelResolver
+		if resolver == nil {
+			resolver = a.subagentModelResolver
+		}
 		sub := session.NewSubagentTool(session.SubagentToolConfig{
 			Cwd:                 a.config.Cwd,
 			ParentModel:         activeModel,
@@ -461,7 +553,7 @@ func (a *AppState) BuildBaseTools() []agent.Tool {
 			Compaction:          &comp,
 			StreamFn:            a.config.StreamFn,
 			APIKey:              apiKey,
-			ModelResolver:       a.config.SubagentModelResolver,
+			ModelResolver:       resolver,
 			CurrentDepth:        0,
 			MaxDepth:            session.DefaultSubagentMaxDepth,
 		})
@@ -469,9 +561,12 @@ func (a *AppState) BuildBaseTools() []agent.Tool {
 	}
 	if a.config.ToolsMode != ToolsModeNone {
 		list = append(list, tools.CreateAskUserTool())
-		if a.config.SessionsDir != "" {
-			list = append(list, tools.CreateSearchTranscriptsTool(a.config.SessionsDir))
-		}
+		list = append(list, tools.CreateSearchTranscriptsToolWithStore(a.config.SessionsDir, a.lazyStore))
+		list = append(list, session.NewAdvisorTool(session.AdvisorToolConfig{
+			ParentModel:         a.ActiveModel(),
+			ParentThinkingLevel: a.config.DefaultThinkingLevel,
+			StreamFn:            a.config.StreamFn,
+		}))
 		if a.memoryNotes != nil {
 			list = append(list, CreateMemoryReadTool(a.memoryNotes), CreateMemoryRememberTool(a.memoryNotes, ""))
 		}
@@ -480,9 +575,13 @@ func (a *AppState) BuildBaseTools() []agent.Tool {
 	return list
 }
 
-// ListSessions returns all persisted session summaries in sessions_dir.
+// ListSessions returns all persisted session summaries directly from SQLite WAL.
 func (a *AppState) ListSessions() ([]session.SessionSummary, error) {
-	items, err := session.ListSessions(a.config.SessionsDir)
+	st, err := a.lazyStore.Get()
+	if err != nil {
+		return nil, ErrInternal(fmt.Sprintf("store: %v", err))
+	}
+	items, err := session.ListSessionsInStore(st)
 	if err != nil {
 		return nil, mapSessionError(err)
 	}
@@ -614,18 +713,6 @@ func (a *AppState) buildManagedSession(
 		}
 	}
 
-	var uiState *UIStateStore
-	if enableUI {
-		st, err := OpenUIStateStore(sm.SessionFile())
-		if err != nil {
-			uiState = UnavailableUIStateStore(sm.SessionFile())
-		} else {
-			uiState = st
-		}
-	} else {
-		uiState = NewMemoryUIStateStore()
-	}
-
 	// Session-scoped L1 spill directory strictly inside OS temp dir, composed with secret output redaction.
 	spillDir := filepath.Join(os.TempDir(), "xgbot-spill", sessionID)
 	baseSpillHook := a.afterToolRedactHook(session.NewSpillPolicy(spillDir).AfterToolCallHook())
@@ -645,10 +732,8 @@ func (a *AppState) buildManagedSession(
 	parentTools := a.config.BuildChildBaseToolsWithWeb(&webEnabled, webCfg)
 	managed := &ManagedSession{
 		app:             a,
-		Memory:          a.memory,
 		WorkspaceNotes:  a.config.WorkspaceNotes,
 		Journal:         journal,
-		UIState:         uiState,
 		EnableUI:        enableUI,
 		EnableWebTools:  webEnabled,
 		Broker:          broker,
@@ -673,6 +758,10 @@ func (a *AppState) buildManagedSession(
 	}
 	if a.config.SubagentRegistry != nil && len(a.config.SubagentRegistry.Names()) > 0 {
 		comp := a.config.Compaction
+		resolver := a.config.SubagentModelResolver
+		if resolver == nil {
+			resolver = a.subagentModelResolver
+		}
 		sub := session.NewSubagentTool(session.SubagentToolConfig{
 			Cwd:                 a.config.Cwd,
 			ParentModel:         model,
@@ -685,12 +774,17 @@ func (a *AppState) buildManagedSession(
 			AfterToolCall:       spillHook,
 			StreamFn:            managed.childStream(baseStream),
 			APIKey:              initialAPIKey,
-			GetAPIKey:           dynamicGetAPIKey,
+			GetAPIKey: func(_ context.Context, provider string) string {
+				if k, ok := a.providers.ResolveAPIKey(provider, ""); ok {
+					return k
+				}
+				return dynamicGetAPIKey(context.Background(), provider)
+			},
 			StreamOptions: &ai.StreamOptions{
 				CacheRetention: a.config.CacheRetention,
 				Reasoning:      effectiveThinking,
 			},
-			ModelResolver: a.config.SubagentModelResolver,
+			ModelResolver: resolver,
 			Reports:       subagentReports,
 			CurrentDepth:  0,
 			MaxDepth:      session.DefaultSubagentMaxDepth,
@@ -699,9 +793,17 @@ func (a *AppState) buildManagedSession(
 	}
 	if a.config.ToolsMode != ToolsModeNone {
 		parentTools = append(parentTools, tools.CreateAskUserTool())
-		if a.config.SessionsDir != "" {
-			parentTools = append(parentTools, tools.CreateSearchTranscriptsTool(a.config.SessionsDir))
-		}
+		parentTools = append(parentTools, tools.CreateSearchTranscriptsToolWithStore(a.config.SessionsDir, a.lazyStore))
+		parentTools = append(parentTools, session.NewAdvisorTool(session.AdvisorToolConfig{
+			ParentModel:         model,
+			ParentThinkingLevel: effectiveThinking,
+			StreamFn:            baseStream,
+			CacheRetention:      a.config.CacheRetention,
+			ResolveModel: func(_ context.Context, pm ai.Model, pt ai.ThinkingLevel) (ai.Model, ai.ThinkingLevel, string) {
+				r := a.ResolveModelForRole(ModelRoleStrong, pm, pt)
+				return r.Model, r.Thinking, r.APIKey
+			},
+		}))
 		if a.memoryNotes != nil {
 			parentTools = append(parentTools, CreateMemoryReadTool(a.memoryNotes), CreateMemoryRememberTool(a.memoryNotes, sessionID))
 		}
@@ -721,8 +823,9 @@ func (a *AppState) buildManagedSession(
 	if h.TimelineID != "" && h.TaskID == "" {
 		compactHistory = managed.compactTopics
 		managed.classifyTopics = func(ctx context.Context, input ai.Context) ai.Message {
-			opts := &ai.StreamOptions{APIKey: dynamicGetAPIKey(ctx, model.Provider), SessionID: sessionID, Reasoning: ai.ThinkingOff}
-			return baseStream(ctx, model, input, opts).Result()
+			fastModel, fastThink, fastKey := a.ResolveBackgroundFastModel(model)
+			opts := &ai.StreamOptions{APIKey: fastKey, SessionID: sessionID, Reasoning: fastThink}
+			return baseStream(ctx, fastModel, input, opts).Result()
 		}
 	}
 	streamFn := managed.wrapStreamFunc(baseStream, sm)
@@ -739,14 +842,23 @@ func (a *AppState) buildManagedSession(
 		StreamFn:         streamFn,
 		HasPreparedInput: func() bool { return managed.replay.Load() != nil },
 		CompactHistory:   compactHistory,
-		CompactionStreamFn: func(ctx context.Context, model ai.Model, input ai.Context, opts *ai.StreamOptions) *ai.EventStream {
+		CompactionStreamFn: func(ctx context.Context, curModel ai.Model, input ai.Context, opts *ai.StreamOptions) *ai.EventStream {
 			if _, err := managed.applyBot(&input); err != nil {
 				return stoppedStream(err)
 			}
 			if ok, err := journal.chargeCompaction(); err != nil || !ok {
 				return stoppedStream(err)
 			}
-			return baseStream(ctx, model, input, opts)
+			fastModel, fastThink, fastKey := a.ResolveBackgroundFastModel(curModel)
+			var cOpts ai.StreamOptions
+			if opts != nil {
+				cOpts = *opts
+			}
+			cOpts.Reasoning = fastThink
+			if fastKey != "" {
+				cOpts.APIKey = fastKey
+			}
+			return baseStream(ctx, fastModel, input, &cOpts)
 		},
 		APIKey:    initialAPIKey,
 		GetAPIKey: dynamicGetAPIKey,
@@ -871,11 +983,9 @@ func (m *ManagedSession) wrapStreamFunc(base ai.StreamFunc, sm *session.SessionM
 			}
 			leaf := sm.LeafID()
 			var inboxID *uint64
-			var revisedMem *MemoryPlan
-			if claimed, rev, ok := m.Journal.ClaimInbox(InboxSteer); ok {
+			if claimed, ok := m.Journal.ClaimInbox(InboxSteer); ok {
 				id := claimed.ID
 				inboxID = &id
-				revisedMem = rev
 				wrapMidTurnSteer(&llmCtx, claimed)
 			}
 			thinking := ai.ThinkingOff
@@ -884,7 +994,7 @@ func (m *ManagedSession) wrapStreamFunc(base ai.StreamFunc, sm *session.SessionM
 			}
 			err := sm.Checkpoint()
 			if err == nil {
-				err = m.Journal.RecordPrepared(leaf, llmCtx, thinking, nil, inboxID, revisedMem, report, skillNames...)
+				err = m.Journal.RecordPrepared(leaf, llmCtx, thinking, nil, inboxID, report, skillNames...)
 			}
 			if err != nil {
 				return stoppedStream(err)
@@ -934,16 +1044,6 @@ func (m *ManagedSession) addContextNotes(llmCtx *ai.Context, brief *TaskBrief, e
 	}
 	if lgNote, ok := m.Journal.CurrentLoopGuardNote(); ok {
 		notes = append(notes, lgNote)
-	}
-	if m.Memory != nil {
-		userPrompt, latest := m.Journal.CurrentUserPrompt()
-		q := userPrompt
-		if latest != "" {
-			q = latest
-		}
-		if memNote, ok := m.Memory.ContextNote(q, 1024); ok {
-			notes = append(notes, memNote)
-		}
 	}
 	if strings.TrimSpace(m.WorkspaceNotes) != "" {
 		notes = append(notes, ContextNote{
@@ -1185,12 +1285,17 @@ func (a *AppState) CreateSession(req CreateSessionRequest) (*ManagedSession, err
 }
 
 func (a *AppState) createSession(req CreateSessionRequest, binding session.TimelineBinding) (*ManagedSession, error) {
-	sm, err := session.CreateWithBinding(a.config.Cwd, a.config.SessionsDir, true, binding)
+	st, err := a.lazyStore.Get()
+	if err != nil {
+		return nil, ErrInternal(fmt.Sprintf("store: %v", err))
+	}
+	sm, err := session.CreateInStore(st, a.config.Cwd, true, binding)
 	if err != nil {
 		return nil, mapSessionError(err)
 	}
 	if name := strings.TrimSpace(req.Name); name != "" {
 		if _, err := sm.AppendSessionInfo(name); err != nil {
+			_ = session.DeleteInStore(st, sm.SessionID())
 			return nil, mapSessionError(err)
 		}
 	}
@@ -1209,11 +1314,13 @@ func (a *AppState) createSession(req CreateSessionRequest, binding session.Timel
 	)
 	if modelOverridden {
 		if _, err := sm.AppendModelChange(model.Provider, model.ID); err != nil {
+			_ = session.DeleteInStore(st, sm.SessionID())
 			return nil, mapSessionError(err)
 		}
 	}
 	thinkingOverride := req.effectiveThinkingLevel()
 	if _, err := sm.AppendThinkingLevelChange(a.config.ResolveThinkingLevel(model, thinkingOverride)); err != nil {
+		_ = session.DeleteInStore(st, sm.SessionID())
 		return nil, mapSessionError(err)
 	}
 
@@ -1226,10 +1333,9 @@ func (a *AppState) createSession(req CreateSessionRequest, binding session.Timel
 		confirmTools = req.ConfirmTools
 	}
 
-	sessPath := sm.SessionFile()
-	journal, err := OpenJournal(sessPath)
+	journal, err := OpenJournalInStore(st, sm.SessionID())
 	if err != nil {
-		_ = session.Delete(sessPath)
+		_ = session.DeleteInStore(st, sm.SessionID())
 		return nil, err
 	}
 
@@ -1247,8 +1353,7 @@ func (a *AppState) createSession(req CreateSessionRequest, binding session.Timel
 	)
 	if err != nil {
 		_ = journal.Close()
-		_ = session.Delete(sessPath)
-		_ = os.Remove(RunLogPath(sessPath))
+		_ = session.DeleteInStore(st, sm.SessionID())
 		return nil, err
 	}
 
@@ -1264,7 +1369,7 @@ func (a *AppState) createSession(req CreateSessionRequest, binding session.Timel
 	return managed, nil
 }
 
-// GetOrOpenSession retrieves a cached session or reopens it cleanly from disk.
+// GetOrOpenSession retrieves a cached session or reopens it cleanly from SQLite WAL.
 func (a *AppState) GetOrOpenSession(id string) (*ManagedSession, error) {
 	a.sessionsMu.RLock()
 	if existing, ok := a.sessions[id]; ok {
@@ -1273,18 +1378,15 @@ func (a *AppState) GetOrOpenSession(id string) (*ManagedSession, error) {
 	}
 	a.sessionsMu.RUnlock()
 
-	summaries, err := session.ListSessions(a.config.SessionsDir)
+	st, err := a.lazyStore.Get()
 	if err != nil {
-		return nil, mapSessionError(err)
+		return nil, ErrInternal(fmt.Sprintf("store: %v", err))
 	}
-	var target *session.SessionSummary
-	for i := range summaries {
-		if summaries[i].ID == id {
-			target = &summaries[i]
-			break
-		}
+	meta, err := st.GetSession(id)
+	if err != nil {
+		return nil, ErrInternal(fmt.Sprintf("store: %v", err))
 	}
-	if target == nil {
+	if meta == nil {
 		return nil, ErrNotFound(fmt.Sprintf("Session '%s' not found", id))
 	}
 
@@ -1294,18 +1396,18 @@ func (a *AppState) GetOrOpenSession(id string) (*ManagedSession, error) {
 		return existing, nil
 	}
 
-	journal, err := OpenJournal(target.Path)
+	journal, err := OpenJournalInStore(st, id)
 	if err != nil {
 		return nil, err
 	}
-	sm, err := session.Open(target.Path)
+	sm, err := session.OpenInStore(st, id)
 	if err != nil {
 		_ = journal.Close()
 		return nil, mapSessionError(err)
 	}
 	if sm.Header().RequiresRunLog && journal.Settings() == nil {
 		_ = journal.Close()
-		return nil, ErrConflict("Missing execution journal. Restore the matching .run.jsonl file before continuing.")
+		return nil, ErrConflict("Missing execution journal records for this session.")
 	}
 
 	ctx := sm.BuildSessionContext()
@@ -1349,8 +1451,8 @@ func (a *AppState) GetOrOpenSession(id string) (*ManagedSession, error) {
 	return managed, nil
 }
 
-// DeleteSession aborts any running turn, releases all file handles cleanly (Windows-safe!),
-// and removes .jsonl, .idx.json, .ui.json, .run.jsonl, and session spill directory.
+// DeleteSession aborts any running turn, releases resources cleanly,
+// and atomically deletes the session, its entries, journal records, FTS index, and spill directory.
 func (a *AppState) DeleteSession(ctx context.Context, id string) error {
 	unlock, err := a.lockTimeline()
 	if err != nil {
@@ -1415,15 +1517,16 @@ func (a *AppState) DeleteSession(ctx context.Context, id string) error {
 			a.sessionsMu.Unlock()
 			return ErrConflict("Session is busy; delete canceled before active run finished")
 		}
-		sessPath := managed.Session.SessionFile()
 		spillDir := managed.SpillDir
 		managed.Close()
 		release()
 
-		if sessPath != "" {
-			if err := removeSessionFiles(sessPath); err != nil {
-				return err
-			}
+		st, err := a.lazyStore.Get()
+		if err != nil {
+			return ErrInternal(fmt.Sprintf("store: %v", err))
+		}
+		if err := session.DeleteInStore(st, id); err != nil {
+			return mapSessionError(err)
 		}
 		if spillDir != "" {
 			_ = os.RemoveAll(spillDir)
@@ -1433,50 +1536,22 @@ func (a *AppState) DeleteSession(ctx context.Context, id string) error {
 	}
 	defer unlock()
 
-	summaries, err := session.ListSessions(a.config.SessionsDir)
+	st, err := a.lazyStore.Get()
 	if err != nil {
-		return mapSessionError(err)
+		return ErrInternal(fmt.Sprintf("store: %v", err))
 	}
-	var target *session.SessionSummary
-	for i := range summaries {
-		if summaries[i].ID == id {
-			target = &summaries[i]
-			break
-		}
+	meta, err := st.GetSession(id)
+	if err != nil {
+		return ErrInternal(fmt.Sprintf("store: %v", err))
 	}
-	if target == nil {
+	if meta == nil {
 		return ErrNotFound(fmt.Sprintf("Session '%s' not found", id))
 	}
 
-	// Verify no external writer holds the journal lock, then close BEFORE unlinking on Windows.
-	if j, err := OpenJournal(target.Path); err != nil {
-		return err
-	} else {
-		_ = j.Close()
-	}
-
-	if err := removeSessionFiles(target.Path); err != nil {
-		return err
+	if err := session.DeleteInStore(st, id); err != nil {
+		return mapSessionError(err)
 	}
 	_ = os.RemoveAll(filepath.Join(os.TempDir(), "xgbot-spill", id))
 	_, _ = a.auditLedger.Record(id, "session_deleted", "", "deleted", "", "api")
-	return nil
-}
-
-func removeSessionFiles(sessPath string) error {
-	if _, err := os.Stat(sessPath); err == nil {
-		if err := session.Delete(sessPath); err != nil {
-			return mapSessionError(err)
-		}
-	}
-	for _, p := range []string{
-		session.SessionSidecarPath(sessPath),
-		UIStatePath(sessPath),
-		RunLogPath(sessPath),
-	} {
-		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return ErrInternal(err.Error())
-		}
-	}
 	return nil
 }

@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Conversation, buildResolutions, canReconcile, canResume, readEvents } from './events.mjs'
-import { demoTurns, playback } from './demo.mjs'
 import { Timeline, pageSize } from './timeline.mjs'
 import { editPreview, groupState, registerToolRenderer, searchResult, terminalTail, toolRenderer } from './tools.mjs'
 
@@ -362,21 +361,32 @@ test('a reader can page through thousands of messages while streaming stays at t
   assert.deepEqual([t.start, t.end], [0, 20])
 })
 
-test('demo approval gates the terminal and leaves each tool in the trace', () => {
+test('approval lifecycle transitions tool rows cleanly on approve and reject', () => {
   for (const decision of ['approve', 'reject']) {
     const c = new Conversation()
-    const events = playback()
-    let next = events.next()
-    while (!next.done) {
-      const [, type, data] = next.value
-      c.event(type, data)
-      next = events.next(type === 'approval_required' ? decision : undefined)
-    }
+    c.event('run_start', { turn: 1, step: 0, attempt: 1, status: 'running' })
+    c.event('approval_required', {
+      approval_id: 'ap-1',
+      tool_call_id: 'tc-edit',
+      tool_name: 'edit',
+      args: { path: 'a.txt', oldText: 'old', newText: 'new' },
+      risk: 'medium',
+      reason: '修改重要文件前确认',
+      connector_name: '工作区与文件',
+    })
+    assert.equal(c.rows.find(r => r.id === 'tc-edit').state, 'approval')
+    assert.equal(c.rows.find(r => r.id === 'tc-edit').connectorName, '工作区与文件')
+    c.event('approval_resolved', { approval_id: 'ap-1', tool_call_id: 'tc-edit', decision })
     const accepted = decision === 'approve'
-    assert.equal(c.rows.some(r => r.name === 'bash'), accepted)
-    assert.equal(c.rows.find(r => r.name === 'edit').state, accepted ? 'done' : 'failed')
+    c.event('tool_execution_end', {
+      toolCallId: 'tc-edit',
+      toolName: 'edit',
+      isError: !accepted,
+      result: { content: [text(accepted ? 'edited' : 'rejected')] },
+    })
+    c.event('run_end', { turn: 1, step: 1, attempt: 1, status: 'completed' })
+    assert.equal(c.rows.find(r => r.id === 'tc-edit').state, accepted ? 'done' : 'failed')
     assert.equal(c.run.status, 'completed')
-    assert.equal(demoTurns(c)[0].steps.flatMap(s => s.calls).length, accepted ? 6 : 5)
   }
 })
 

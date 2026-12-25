@@ -1065,26 +1065,25 @@ function activityGroupView(node, decide, uiContext = null) {
   return update
 }
 
-function taskView(card, open, onClaimVerdict) {
+function taskView(card, open) {
   const node = el('section', 'taskCard')
   node.dataset.task = card.id
   const title = el('strong')
   const status = el('span', 'taskState')
   const detail = el('p')
-  const bunnyRow = el('div', 'taskBunnyRow')
   const date = el('time')
   const toggle = button('', () => { card.expanded = !expanded(); update() }, 'taskFold')
   const expanded = () => card.live || (card.expanded ?? !card.folded)
   const arrow = icon('chevron')
-  const glyph = el('span','taskGlyph')
-  const tools = el('div','taskTools')
-  let toolSig, bunnySig
+  const glyph = el('span', 'taskGlyph')
+  const tools = el('div', 'taskTools')
+  let toolSig
   glyph.append(icon(card.scheduledAt ? 'calendar' : 'task'))
   toggle.append(glyph, title, status, arrow)
-  const bottom = el('div','taskFoot')
+  const bottom = el('div', 'taskFoot')
   const jump = button('进入任务', () => open(card.sessionId), 'openTask', 'diagonal')
   bottom.append(date, jump)
-  node.append(toggle, detail, bunnyRow, tools, bottom)
+  node.append(toggle, detail, tools, bottom)
   function update() {
     const label = taskLabels[card.status] || '任务'
     node.dataset.status = card.status
@@ -1096,23 +1095,6 @@ function taskView(card, open, onClaimVerdict) {
     title.textContent = card.title
     status.textContent = label + (card.step ? ' · 第 ' + card.step + ' 步' : '')
     detail.textContent = card.detail || (card.live ? '正在准备…' : '进入任务，发送第一条消息')
-    const isAdmin = typeof document !== 'undefined' && document.body.classList.contains('adminMode')
-    const bSig = [isAdmin ? 1 : 0, card.bunnyTier, card.bunnyAttention, card.bunnyStatus, card.bunnyReworkCount, card.bunnyClaimPending, card.bunnyClaimRevision].join('|')
-    if (bSig !== bunnySig) {
-      bunnySig = bSig
-      bunnyRow.replaceChildren()
-      if (isAdmin) {
-        if (card.bunnyTier) bunnyRow.append(el('span', 'bunnyBadge tier-' + card.bunnyTier, '验收:' + card.bunnyTier))
-        if (card.bunnyAttention) bunnyRow.append(el('span', 'bunnyBadge attn-' + card.bunnyAttention, card.bunnyAttention))
-        if (card.bunnyReworkCount > 0) bunnyRow.append(el('span', 'bunnyBadge rework', '静默返工 ' + card.bunnyReworkCount + '/2'))
-      } else {
-        if (card.bunnyClaimPending) bunnyRow.append(el('span', 'bunnyBadge attn-L2', '待你确认'))
-        else if (card.bunnyStatus === 'completed') bunnyRow.append(el('span', 'bunnyBadge attn-L1', '已核验'))
-      }
-      if (card.bunnyClaimPending && onClaimVerdict) {
-        bunnyRow.append(button('确认验收', () => onClaimVerdict(card), 'bunnyClaimBtn'))
-      }
-    }
     const sig = JSON.stringify(card.tools)
     if (sig !== toolSig) {
       toolSig = sig
@@ -1122,10 +1104,10 @@ function taskView(card, open, onClaimVerdict) {
         return tag
       }))
     }
-    date.textContent = (card.scheduledAt ? '预定 · ' : '') + new Date(card.scheduledAt || card.time).toLocaleString('zh-CN', {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'})
+    date.textContent = (card.scheduledAt ? '预定 · ' : '') + new Date(card.scheduledAt || card.time).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
     jump.setAttribute('aria-label', '进入任务 ' + card.title)
   }
-  return {node, update}
+  return { node, update }
 }
 
 // Keep keyed disclosures across stream updates and page changes. An explicit
@@ -1162,10 +1144,10 @@ export function transcript(root, scroll, decide, uiContext = null) {
       }
     }
     let next = root.firstChild
-    const host = uiContext && session?.uiStore && (session.enableUi || session.demo)
+    const host = uiContext && session?.enableUi
       ? {
           openblocks: uiContext.openblocks,
-          store: session.uiStore,
+          store: null,
           onDraft: uiContext.onDraft,
           onAsk: uiContext.onAsk,
         }
@@ -1174,7 +1156,7 @@ export function transcript(root, scroll, decide, uiContext = null) {
     for (const entry of entries) {
       if (!views.has(entry.key)) {
         if (entry.kind === 'task') {
-          views.set(entry.key, taskView(entry.key, uiContext.openTask, uiContext.onClaimVerdict))
+          views.set(entry.key, taskView(entry.key, uiContext.openTask))
         } else if (entry.kind === 'assistant') {
           const node = el('article', 'text')
           const update = messageView(node, { kind: 'text' }, host, uiContext, decide)
@@ -1233,31 +1215,6 @@ export function transcript(root, scroll, decide, uiContext = null) {
       }
       timeline.sync(rows, follow)
       draw()
-    },
-    questions() {
-      return timeline.items.flatMap(([r], index) => r.kind === 'user' ? [{ text: r.text, index }] : [])
-    },
-    jump(index) {
-      timeline.jump(index)
-      draw()
-      const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches
-      views.get(timeline.items[index]?.[0])?.node.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' })
-    },
-    anchors() {
-      const qs = timeline.items.flatMap(([r], index) => r.kind === 'user' && r.text?.trim() ? [{ row: r, text: r.text.trim(), index }] : [])
-      if (qs.length < 2) return []
-      return qs.map((q, i) => ({
-        id: 'q:' + q.index,
-        label: `第 ${i + 1} 轮`,
-        text: q.text,
-        getEl: () => views.get(q.row)?.node || null,
-        jump: () => {
-          timeline.jump(q.index)
-          draw()
-          const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches
-          views.get(q.row)?.node.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' })
-        },
-      }))
     },
     lastAnswerNode() {
       const list = root.querySelectorAll('article.text:not([hidden]):not(.activity-only)')
@@ -1330,29 +1287,3 @@ export function guardLabel({ kind, count, tool }) {
   return (pattern[kind] || '重复调用') + ' · 连续 ' + count + (kind === 'batch' ? ' 批' : ' 次') + '没有新结果，最后调用了 ' + tool
 }
 
-export function showTrace(turns, outputs = []) {
-  const root = $('#trace')
-  root.replaceChildren()
-  if (!turns.length) root.append(el('p', 'empty', '发出消息后，可以在这里查看每一轮的执行步骤。'))
-  for (const turn of turns) {
-    const h = el('h3', '', '第 ' + turn.turn + ' 轮')
-    h.append(el('span', 'tag', states[turn.status]))
-    root.append(h)
-    if (turn.usage) root.append(el('p', 'usage', usageLabel(turn)))
-    for (const step of turn.steps) {
-      const node = el('div', 'step')
-      const label = el('strong', '', '步骤 ' + step.step)
-      node.append(label, el('span', '', '第 ' + step.attempt + ' 次尝试'), el('span', 'stepState', states[step.status]))
-      if (step.loopGuard) node.append(el('div', 'guard', guardLabel(step.loopGuard)))
-      for (const call of step.calls) {
-        const line = el('div', 'call')
-        line.append(icon('wrench'), el('code', '', call.name), el('span', '', call.skipped === 'interrupt' ? '用户干预，已跳过' : call.skipped === 'abort' ? '已停止，跳过' : call.childLimited ? '子任务达到上限' : states[call.state]))
-        node.append(line)
-      }
-      for (const o of outputs) {
-        if (o.turn === turn.turn && o.step === step.step) node.append(attempt(o))
-      }
-      root.append(node)
-    }
-  }
-}

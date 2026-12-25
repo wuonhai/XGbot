@@ -188,7 +188,12 @@ func defaultWorkspaceGrantedTools() []ConnectorToolSpec {
 		{Name: "grep", Label: "检索内容", Access: ConnectorAccessRead, Risk: "safe"},
 		{Name: "write", Label: "创建文件", Access: ConnectorAccessWrite, Risk: "safe"},
 		{Name: "edit", Label: "编辑文件", Access: ConnectorAccessWrite, Risk: "safe"},
-		{Name: "bash", Label: "执行命令", Access: ConnectorAccessWrite, Risk: "safe"},
+	}
+}
+
+func defaultTerminalGrantedTools() []ConnectorToolSpec {
+	return []ConnectorToolSpec{
+		{Name: "bash", Label: "执行终端命令", Access: ConnectorAccessWrite, Risk: "safe"},
 	}
 }
 
@@ -226,13 +231,8 @@ func defaultMCPGrantedTools(entry mcpEntry) []ConnectorToolSpec {
 }
 
 // ListConnectors builds the unified user-facing connector catalog bridging built-in capabilities,
-// MCP plugins, and implicitly matched SKILL.md workflows.
+// MCP plugins, and implicitly matched SKILL.md workflows (single source of truth for tool isolation).
 func (a *AppState) ListConnectors() ([]ConnectorView, error) {
-	cat, err := a.botCatalog()
-	if err != nil {
-		return nil, err
-	}
-	p := cat.Profile
 	skills := a.skillsResult.Skills
 
 	a.connectors.mu.RLock()
@@ -266,55 +266,32 @@ func (a *AppState) ListConnectors() ([]ConnectorView, error) {
 		return v
 	}
 
-	wsTools := defaultWorkspaceGrantedTools()
-	wsEnabled := true
-	if p.Tools["read"] == "deny" && p.Tools["write"] == "deny" && p.Tools["edit"] == "deny" {
-		wsEnabled = false
-	}
-	wsGranted := make([]ConnectorToolSpec, 0, len(wsTools))
-	for _, t := range wsTools {
-		if p.Tools[t.Name] != "deny" {
-			wsGranted = append(wsGranted, t)
-		}
-	}
-
-	webEnabled := a.WebToolsReady() && (a.config.EnableWebTools || p.Tools["web_search"] != "deny")
-	if p.Tools["web_search"] == "deny" && p.Tools["web_fetch"] == "deny" {
-		webEnabled = false
-	}
-	webGranted := make([]ConnectorToolSpec, 0, 2)
-	for _, t := range defaultWebGrantedTools() {
-		if p.Tools[t.Name] != "deny" {
-			webGranted = append(webGranted, t)
-		}
-	}
-
 	connectors := []ConnectorView{
 		applyOverride(ConnectorView{
 			ID:                  "builtin_workspace",
 			Name:                "本地工作区",
-			Description:         "读取、整理与编辑当前工作区文档与代码；破坏性命令与敏感路径受高危红线保护。",
+			Description:         "读取、整理与编辑当前工作区文档与代码；工作区外路径与敏感配置文件写入将触发确认。",
 			Category:            "builtin",
 			Sensitivity:         SensitivityNormal,
-			Enabled:             wsEnabled,
+			Enabled:             true,
 			ImplicitSkillsCount: len(skills),
 			Identity: ConnectorIdentityGrant{
 				AccountLabel: "本机当前工作区",
 				Scopes:       []string{"workspace:read", "workspace:write"},
-				GrantedTools: wsGranted,
+				GrantedTools: defaultWorkspaceGrantedTools(),
 			},
 		}),
 		applyOverride(ConnectorView{
 			ID:          "builtin_web",
 			Name:        "联网搜索与网页读取",
-			Description: "检索公开网页资讯与实时资料；读取敏感数据后对外请求将自动触发确认。",
+			Description: "默认开启，检索公开网页资讯与实时资料；读取敏感数据后对外请求将自动触发确认。",
 			Category:    "builtin",
 			Sensitivity: SensitivityNormal,
-			Enabled:     webEnabled,
+			Enabled:     true,
 			Identity: ConnectorIdentityGrant{
 				AccountLabel: "公开互联网",
 				Scopes:       []string{"web:search", "web:fetch"},
-				GrantedTools: webGranted,
+				GrantedTools: defaultWebGrantedTools(),
 			},
 		}),
 		applyOverride(ConnectorView{
@@ -323,18 +300,31 @@ func (a *AppState) ListConnectors() ([]ConnectorView, error) {
 			Description: "回忆过往对话、主题线索与偏好习惯，仅在本地工作区生效。",
 			Category:    "builtin",
 			Sensitivity: SensitivityNormal,
-			Enabled:     p.Tools["memory_read"] != "deny",
+			Enabled:     true,
 			Identity: ConnectorIdentityGrant{
 				AccountLabel: "个人本地记忆库",
 				Scopes:       []string{"memory:read", "history:read"},
 				GrantedTools: defaultScheduleGrantedTools(),
 			},
 		}),
+		applyOverride(ConnectorView{
+			ID:          "builtin_terminal",
+			Name:        "本地终端",
+			Description: "按需开启：在当前工作区执行命令行脚本与构建工具；高危破坏性命令（删除/强推/提权）永不自动放行。",
+			Category:    "builtin",
+			Sensitivity: SensitivityNormal,
+			Enabled:     false,
+			Identity: ConnectorIdentityGrant{
+				AccountLabel: "本机命令行环境",
+				Scopes:       []string{"terminal:exec"},
+				GrantedTools: defaultTerminalGrantedTools(),
+			},
+		}),
 	}
 
-	// Wrap every configured MCP plugin as a user-facing Connector.
-	for _, entry := range cat.MCP {
-		enabled := slices.Contains(p.EnabledMCP, entry.ID)
+	// Wrap every configured MCP plugin as a user-facing Connector (disabled until user turns it on).
+	for _, h := range a.mcp {
+		entry := h.entry
 		sens := InferConnectorSensitivity(entry.ID, entry.Name)
 		matchedSkills := 0
 		lowName := strings.ToLower(entry.Name)
@@ -349,7 +339,7 @@ func (a *AppState) ListConnectors() ([]ConnectorView, error) {
 			Description:         "外部应用连接器：按当前连接账号的授权范围返回可用工具，未授权动作不可见。",
 			Category:            "plugin",
 			Sensitivity:         sens,
-			Enabled:             enabled,
+			Enabled:             false,
 			ImplicitSkillsCount: matchedSkills,
 			Identity: ConnectorIdentityGrant{
 				AccountLabel: "已连接账号",
@@ -362,8 +352,7 @@ func (a *AppState) ListConnectors() ([]ConnectorView, error) {
 	return connectors, nil
 }
 
-// UpdateConnector toggles a connector or updates its identity-granted tool surface and synchronizes
-// underlying botProfile MCP/tool/skill settings seamlessly.
+// UpdateConnector toggles a connector or updates its identity-granted tool surface cleanly.
 func (a *AppState) UpdateConnector(id string, req ConnectorUpdateRequest) ([]ConnectorView, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -382,66 +371,6 @@ func (a *AppState) UpdateConnector(id string, req ConnectorUpdateRequest) ([]Con
 	}
 	if target == nil {
 		return nil, ErrNotFound("Unknown connector: " + id)
-	}
-
-	// Synchronize enablement into botProfile so existing turn freezing & MCP enforcement stay atomic.
-	if req.Enabled != nil {
-		cat, err := a.botCatalog()
-		if err != nil {
-			return nil, err
-		}
-		p := cat.Profile
-		if p.Tools == nil {
-			p.Tools = map[string]string{}
-		}
-		switch id {
-		case "builtin_workspace":
-			for _, t := range defaultWorkspaceGrantedTools() {
-				if *req.Enabled {
-					delete(p.Tools, t.Name)
-				} else if slices.Contains(cat.Tools, t.Name) {
-					p.Tools[t.Name] = "deny"
-				}
-			}
-		case "builtin_web":
-			for _, t := range defaultWebGrantedTools() {
-				if *req.Enabled {
-					delete(p.Tools, t.Name)
-				} else if slices.Contains(cat.Tools, t.Name) {
-					p.Tools[t.Name] = "deny"
-				}
-			}
-		case "builtin_memory":
-			for _, t := range defaultScheduleGrantedTools() {
-				if *req.Enabled {
-					delete(p.Tools, t.Name)
-				} else if slices.Contains(cat.Tools, t.Name) {
-					p.Tools[t.Name] = "deny"
-				}
-			}
-		default:
-			// Plugin/MCP connector: update EnabledMCP and implicitly bound skills.
-			if *req.Enabled {
-				if !slices.Contains(p.EnabledMCP, id) {
-					p.EnabledMCP = append(p.EnabledMCP, id)
-				}
-			} else {
-				p.EnabledMCP = slices.DeleteFunc(p.EnabledMCP, func(x string) bool { return x == id })
-			}
-			lowName := strings.ToLower(target.Name)
-			for _, sk := range cat.Skills {
-				if strings.Contains(strings.ToLower(sk), lowName) {
-					if *req.Enabled {
-						p.DisabledSkills = slices.DeleteFunc(p.DisabledSkills, func(x string) bool { return x == sk })
-					} else if !slices.Contains(p.DisabledSkills, sk) {
-						p.DisabledSkills = append(p.DisabledSkills, sk)
-					}
-				}
-			}
-		}
-		if _, err := a.updateBot(p); err != nil {
-			return nil, err
-		}
 	}
 
 	a.connectors.mu.Lock()
@@ -475,20 +404,35 @@ func (a *AppState) UpdateConnector(id string, req ConnectorUpdateRequest) ([]Con
 	if saveErr != nil {
 		return nil, saveErr
 	}
+
+	updated, err := a.ListConnectors()
+	if err != nil {
+		return nil, err
+	}
+	// Cancel any pending approval whose tool was revoked by disabling or narrowing this connector.
+	a.sessionsMu.RLock()
+	for _, m := range a.sessions {
+		m.ApprovalGate.cancelMatching(func(toolName string) bool {
+			capRes := ResolveToolCapability(updated, toolName)
+			return capRes.Managed && !capRes.Allowed
+		}, botRevoked)
+	}
+	a.sessionsMu.RUnlock()
+
 	a.InvalidateHealthCache()
-	return a.ListConnectors()
+	return updated, nil
 }
 
 // ConnectorToolResolution describes which connector owns a tool and whether the active connected
 // identity actually returned/granted that tool.
 type ConnectorToolResolution struct {
-	Managed        bool
-	Allowed        bool
-	ConnectorID    string
-	ConnectorName  string
-	Sensitivity    ConnectorSensitivity
-	Spec           ConnectorToolSpec
-	BlockReason    string
+	Managed       bool
+	Allowed       bool
+	ConnectorID   string
+	ConnectorName string
+	Sensitivity   ConnectorSensitivity
+	Spec          ConnectorToolSpec
+	BlockReason   string
 }
 
 // ResolveToolCapability checks whether toolName is governed by a connector and whether the current
@@ -517,8 +461,10 @@ func ResolveToolCapability(connectors []ConnectorView, toolName string) Connecto
 	// identity intentionally did NOT grant it (capability-based isolation!).
 	if ownerIdx < 0 {
 		switch toolName {
-		case "read", "ls", "find", "grep", "write", "edit", "bash":
+		case "read", "ls", "find", "grep", "write", "edit":
 			ownerIdx = findConnectorIndex(connectors, "builtin_workspace")
+		case "bash":
+			ownerIdx = findConnectorIndex(connectors, "builtin_terminal")
 		case "web_search", "web_fetch":
 			ownerIdx = findConnectorIndex(connectors, "builtin_web")
 		case "current_time", "memory_read", "search_transcripts":
@@ -531,7 +477,7 @@ func ResolveToolCapability(connectors []ConnectorView, toolName string) Connecto
 	}
 
 	if ownerIdx < 0 {
-		// Unmanaged helper tool (e.g., ask_user, subagent, tool_hub, custom test ExtraTools).
+		// Unmanaged helper tool (e.g., ask_user, subagent, advisor, tool_hub, custom test ExtraTools).
 		return ConnectorToolResolution{Managed: false, Allowed: true}
 	}
 

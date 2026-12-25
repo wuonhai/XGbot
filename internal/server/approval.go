@@ -159,6 +159,8 @@ type ApprovalGate struct {
 	auditLedger   *AuditLedger
 	onEvent       func(ServerEvent)
 	waitTracker   *userwait.Tracker
+	bgGate        *BackgroundGate
+	isBackground  bool
 }
 
 // NewApprovalGate creates an ApprovalGate wired to an EventBroker and optional AuditLedger.
@@ -174,6 +176,15 @@ func NewApprovalGate(broker *EventBroker, auditLedger *AuditLedger, onEvent func
 		onEvent:       onEvent,
 		waitTracker:   userwait.NewTracker(),
 	}
+}
+
+// SetBackgroundGate attaches a BackgroundGate so background tasks temporarily release their
+// concurrency slot while blocked waiting for human approval.
+func (g *ApprovalGate) SetBackgroundGate(bg *BackgroundGate) {
+	g.mu.Lock()
+	g.bgGate = bg
+	g.isBackground = bg != nil
+	g.mu.Unlock()
 }
 
 // WaitTracker returns the pause-aware userwait.Tracker used to freeze active timers during HITL waits.
@@ -231,6 +242,13 @@ func (g *ApprovalGate) Ask(
 	}
 	endWait := g.waitTracker.Begin(sessionID)
 	defer endWait()
+	g.mu.Lock()
+	bgGate, isBg := g.bgGate, g.isBackground
+	g.mu.Unlock()
+	if isBg && bgGate != nil {
+		resumeSlot := bgGate.PauseForApproval(ctx)
+		defer func() { _ = resumeSlot() }()
+	}
 	if approvalID == "" {
 		approvalID = uuid.NewString()
 	}

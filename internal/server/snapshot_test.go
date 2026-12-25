@@ -4,48 +4,28 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/wuonhai/XGbot/internal/ai"
+	"github.com/wuonhai/XGbot/internal/store"
 )
 
-func TestLegacyJournalReplaysPreparedMessages(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "old.jsonl")
-	// A pre-environment journal interrupted immediately after preparation.
-	const log = `{"seq":1,"event":"settings","version":1,"config":{"session_id":"old","system_prompt":"saved"}}
-{"seq":2,"event":"begin","prompt":"hi"}
-{"seq":3,"event":"prepared","leaf":"l1","tail":[{"role":"user","content":"hi","timestamp":1},{"role":"user","content":"old note","timestamp":2}]}
-`
-	if err := os.WriteFile(RunLogPath(path), []byte(log), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	j, err := OpenJournal(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer j.Close()
-	a, err := j.Resume(ResumeRequest{Turn: 1, Step: 1, Attempt: 1}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r := a.Recovery; r == nil || len(r.Messages) != 2 || r.Messages[1].PlainText() != "old note" || j.Settings().SystemPrompt != "saved" {
-		t.Fatalf("legacy prepared request was lost: %+v", r)
-	}
-}
-
 func TestInterruptedSnapshotPreservesNumericToolData(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test.jsonl")
-	j, err := OpenJournal(path)
+	st, err := store.Open(filepath.Join(t.TempDir(), "xgbot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	j, err := OpenJournalInStore(st, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := j.Initialize(JournalSettings{SessionID: "test", Model: ai.NewFauxProvider().Model()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := j.Begin("check invoice", RunBudget{}, "", "", nil); err != nil {
+	if _, err := j.Begin("check invoice", RunBudget{}, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	input := ai.Context{Messages: []ai.Message{
@@ -53,13 +33,13 @@ func TestInterruptedSnapshotPreservesNumericToolData(t *testing.T) {
 		{Role: "assistant", Content: []ai.ContentBlock{ai.ToolCallBlock("c1", "read", map[string]any{"invoice": int64(9007199254740993)})}},
 		{Role: "toolResult", ToolCallID: "c1", Content: []ai.ContentBlock{ai.TextBlock("paid")}},
 	}}
-	if err := j.RecordPrepared("leaf", input, ai.ThinkingHigh, nil, nil, nil, nil); err != nil {
+	if err := j.RecordPrepared("leaf", input, ai.ThinkingHigh, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reloaded, err := OpenJournal(path)
+	reloaded, err := OpenJournalInStore(st, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,27 +142,21 @@ func TestResumeAfterActualCompaction(t *testing.T) {
 	}
 }
 
-func TestRetrySecondStepKeepsToolReceiptAndOriginalMemory(t *testing.T) {
-	state, ts, faux := newTestServer(t, func(cfg *ServerConfig) { cfg.MemoryEnabled = true })
+func TestRetrySecondStepKeepsToolReceipt(t *testing.T) {
+	state, ts, faux := newTestServer(t, nil)
 	s, err := state.CreateSession(CreateSessionRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := "/sessions/" + s.Session.SessionID()
-	if _, ok, err := s.Memory.Learn("personal", 1, "My name is Alice"); err != nil || !ok {
-		t.Fatalf("seed memory: %v", err)
-	}
 	faux.QueueToolCalls(ai.ToolCallBlock("clock-1", "current_time", map[string]any{})).QueueError("timeout")
 	runTestStep(t, ts.URL+path+"/prompt", map[string]string{"message": "what time is it?"})
 	if faux.CallCount() != 2 {
 		t.Fatalf("missing tool step: %v", s.Journal.Cursor())
 	}
 	before, _ := json.Marshal(faux.Requests()[1].Context)
-	if !bytes.Contains(before, []byte("Alice")) || !bytes.Contains(before, []byte("toolResult")) {
-		t.Fatal("expected memory and clock receipt")
-	}
-	if _, ok, err := s.Memory.Learn("personal", 2, "My name is Bob"); err != nil || !ok {
-		t.Fatalf("revise memory: %v", err)
+	if !bytes.Contains(before, []byte("toolResult")) {
+		t.Fatal("expected clock tool receipt")
 	}
 	reopened, restarted := reopenTestServer(t, state, ts, nil)
 	faux.QueueText("done")
@@ -192,7 +166,7 @@ func TestRetrySecondStepKeepsToolReceiptAndOriginalMemory(t *testing.T) {
 	}
 	after, _ := json.Marshal(faux.Requests()[2].Context)
 	if !bytes.Equal(before, after) {
-		t.Fatal("second step lost tool receipt or used updated memory")
+		t.Fatal("second step lost tool receipt")
 	}
 	m, err := reopened.GetOrOpenSession(s.Session.SessionID())
 	if err != nil {
@@ -201,12 +175,6 @@ func TestRetrySecondStepKeepsToolReceiptAndOriginalMemory(t *testing.T) {
 	cur := m.Journal.Cursor()
 	if usage := cur["usage"].(RunUsage); usage.ToolCalls != 1 || usage.Steps != 2 || usage.ModelCalls != 3 {
 		t.Fatalf("replayed a previous step: %v", cur)
-	}
-	faux.QueueText("Bob")
-	runTestStep(t, restarted.URL+path+"/prompt", map[string]string{"message": "what is my name?"})
-	next, _ := json.Marshal(faux.Requests()[3].Context)
-	if bytes.Contains(next, []byte("Alice")) || !bytes.Contains(next, []byte("Bob")) {
-		t.Fatal("new turn did not use current memory")
 	}
 }
 

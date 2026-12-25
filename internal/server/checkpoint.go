@@ -1,28 +1,34 @@
 package server
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/wuonhai/XGbot/internal/agent"
 	"github.com/wuonhai/XGbot/internal/ai"
+	"github.com/wuonhai/XGbot/internal/store"
 )
 
-const (
-	outputSyncInterval = 250 * time.Millisecond
-	outputSyncBytes    = 4096
-)
+func canonicalJSONEqual(a any, aPresent bool, b any, bPresent bool) bool {
+	if aPresent != bPresent {
+		return false
+	}
+	if !aPresent {
+		return true
+	}
+	ba, err1 := json.Marshal(a)
+	bb, err2 := json.Marshal(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return bytes.Equal(ba, bb)
+}
 
 // InboxKind enumerates persistent inbox message types.
 type InboxKind string
@@ -151,15 +157,6 @@ type StartAction struct {
 	Prompt   string
 	Leaf     string
 	Recovery *StepRecovery
-}
-
-// RunLogPath derives the .run.jsonl sidecar path from a .jsonl session file path.
-func RunLogPath(sessionFile string) string {
-	ext := filepath.Ext(sessionFile)
-	if ext == "" {
-		return sessionFile + ".run.jsonl"
-	}
-	return strings.TrimSuffix(sessionFile, ext) + ".run.jsonl"
 }
 
 // outputPatch represents a compact incremental update to streaming text blocks.
@@ -580,24 +577,22 @@ func (s *journalStep) outputs(turn, step int, running bool) []map[string]any {
 }
 
 type journalTurn struct {
-	bot           *botTurn
-	topicID       string
-	guard         LoopGuard
-	guardVersion  uint8
-	lastInbox     *uint64
-	control       BudgetControl
-	wakeCh        chan struct{}
-	wakeClosed    bool
-	memory        *MemoryPlan
-	memoryOutcome string
-	userBytes     int
-	key           string
-	prompt        string
-	leaf          string
-	status        TurnStatus
-	startedAt     int64
-	attempts      uint32
-	steps         []*journalStep
+	bot          *botTurn
+	topicID      string
+	guard        LoopGuard
+	guardVersion uint8
+	lastInbox    *uint64
+	control      BudgetControl
+	wakeCh       chan struct{}
+	wakeClosed   bool
+	userBytes    int
+	key          string
+	prompt       string
+	leaf         string
+	status       TurnStatus
+	startedAt    int64
+	attempts     uint32
+	steps        []*journalStep
 }
 
 func newJournalTurn() *journalTurn {
@@ -730,10 +725,6 @@ func (t *journalTurn) cursor(turnNum uint64) map[string]any {
 	if stop != "" {
 		stopVal = stop
 	}
-	var memVal any
-	if t.memoryOutcome != "" {
-		memVal = t.memoryOutcome
-	}
 	var keyVal any
 	if t.key != "" {
 		keyVal = t.key
@@ -756,13 +747,12 @@ func (t *journalTurn) cursor(turnNum uint64) map[string]any {
 		"status":         t.status,
 		"stepStatus":     stepStatus,
 		"inboxId":        inboxID,
-		"memory":         memVal,
 		"idempotencyKey": keyVal,
 		"needsReview":    review,
 	}
 }
 
-// journalRecord is the JSONL wire format for .run.jsonl entries.
+// journalRecord is the JSON wire format for journal_records rows in SQLite WAL.
 type journalRecord struct {
 	Seq   uint64 `json:"seq"`
 	At    int64  `json:"at"`
@@ -776,14 +766,13 @@ type journalRecord struct {
 	TopicID        string               `json:"topic_id,omitempty"`
 
 	// Begin
-	Bot          *botTurn    `json:"bot,omitempty"`
-	GuardVersion uint8       `json:"guard_version,omitempty"`
-	Budget       *RunBudget  `json:"budget,omitempty"`
-	Prompt       string      `json:"prompt,omitempty"`
-	UserBytes    *int        `json:"user_bytes,omitempty"`
-	Memory       *MemoryPlan `json:"memory,omitempty"`
-	Leaf         string      `json:"leaf,omitempty"`
-	Key          string      `json:"key,omitempty"`
+	Bot          *botTurn   `json:"bot,omitempty"`
+	GuardVersion uint8      `json:"guard_version,omitempty"`
+	Budget       *RunBudget `json:"budget,omitempty"`
+	Prompt       string     `json:"prompt,omitempty"`
+	UserBytes    *int       `json:"user_bytes,omitempty"`
+	Leaf         string     `json:"leaf,omitempty"`
+	Key          string     `json:"key,omitempty"`
 
 	// Enqueued
 	Kind    InboxKind `json:"kind,omitempty"`
@@ -796,7 +785,6 @@ type journalRecord struct {
 	Thinking      ai.ThinkingLevel     `json:"thinking,omitempty"`
 	ContextReport map[string]any       `json:"context_report,omitempty"`
 	InboxID       *uint64              `json:"inbox_id,omitempty"`
-	RevisedMemory *MemoryPlan          `json:"revised_memory,omitempty"`
 	ParallelTools []string             `json:"parallel_tools,omitempty"`
 
 	// Answer / Continue / Result
@@ -819,10 +807,9 @@ type journalRecord struct {
 	Entry     any            `json:"entry,omitempty"`
 
 	// Pause / Retry / End
-	Pause         *PauseInfo   `json:"pause,omitempty"`
-	Resolutions   []Resolution `json:"resolutions,omitempty"`
-	Status        TurnStatus   `json:"status,omitempty"`
-	MemoryOutcome string       `json:"memory_outcome,omitempty"`
+	Pause       *PauseInfo   `json:"pause,omitempty"`
+	Resolutions []Resolution `json:"resolutions,omitempty"`
+	Status      TurnStatus   `json:"status,omitempty"`
 }
 
 type journalHistory struct {
@@ -918,10 +905,6 @@ func (h *journalHistory) apply(rec journalRecord) error {
 		if rec.UserBytes != nil && *rec.UserBytes <= len(rec.Prompt) {
 			t.userBytes = *rec.UserBytes
 		}
-		if rec.Memory != nil {
-			cp := *rec.Memory
-			t.memory = &cp
-		}
 		t.key = rec.Key
 		t.prompt = rec.Prompt
 		t.leaf = rec.Leaf
@@ -957,7 +940,6 @@ func (h *journalHistory) apply(rec journalRecord) error {
 	case "end":
 		h.inbox.release()
 		turn.status = rec.Status
-		turn.memoryOutcome = rec.MemoryOutcome
 
 	case "prepared", "request":
 		if rec.Keep < 0 || rec.Keep > len(h.messages) {
@@ -972,10 +954,6 @@ func (h *journalHistory) apply(rec journalRecord) error {
 			}
 			id := *rec.InboxID
 			turn.lastInbox = &id
-			if rec.RevisedMemory != nil {
-				cp := *rec.RevisedMemory
-				turn.memory = &cp
-			}
 			turn.guard.Reset()
 		}
 		h.messages = append(h.messages[:rec.Keep], rec.Tail...)
@@ -1172,99 +1150,57 @@ func (h *journalHistory) apply(rec journalRecord) error {
 	return nil
 }
 
-// Journal is the durable append-only execution log (.run.jsonl) for one session.
+// Journal is the durable append-only execution log persisted in SQLite WAL (journal_records) for one session.
 type Journal struct {
-	mu                  sync.Mutex
-	path                string
-	file                *os.File
-	h                   journalHistory
-	deferred            map[string]struct{}
-	fault               string
-	lastOutputSync      time.Time
-	unsyncedOutputBytes int
-	syncCount           uint64
+	mu        sync.Mutex
+	sessionID string
+	st        *store.Store
+	closed    bool
+	h         journalHistory
+	deferred  map[string]struct{}
+	fault     string
+	syncCount uint64
 }
 
-// OpenJournal opens or creates the .run.jsonl checkpoint log for sessionFile.
-func OpenJournal(sessionFile string) (*Journal, error) {
-	path := RunLogPath(sessionFile)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, ErrInternal(fmt.Sprintf("checkpoint: %v", err))
+// OpenJournalInStore opens or creates the SQLite WAL execution journal for sessionID.
+func OpenJournalInStore(st *store.Store, sessionID string) (*Journal, error) {
+	if st == nil {
+		return nil, ErrInternal("checkpoint: sqlite store is nil")
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, ErrBadRequest("checkpoint: sessionID is required")
+	}
+	rows, err := st.LoadJournalRecords(sessionID)
 	if err != nil {
 		return nil, ErrInternal(fmt.Sprintf("checkpoint: %v", err))
 	}
-	if err := tryLockFile(f); err != nil {
-		_ = f.Close()
-		return nil, ErrConflict("Session is already open in another writer")
-	}
 
 	h := newJournalHistory()
-	var offset int64
-	reader := bufio.NewReader(f)
-	for {
-		line, readErr := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			if line[len(line)-1] != '\n' {
-				// Truncate partial trailing frame from an unclean crash.
-				if err := f.Truncate(offset); err != nil {
-					unlockFile(f)
-					_ = f.Close()
-					return nil, ErrInternal(fmt.Sprintf("checkpoint: %v", err))
-				}
-				_ = f.Sync()
-				break
-			}
-			offset += int64(len(line))
-			trimmed := bytes.TrimSpace(line)
-			if len(trimmed) > 0 {
-				var rec journalRecord
-				// Preserve opaque tool IDs and numeric values inside map[string]any.
-				dec := json.NewDecoder(bytes.NewReader(trimmed))
-				dec.UseNumber()
-				err := dec.Decode(&rec)
-				if err == nil && dec.InputOffset() != int64(len(trimmed)) {
-					err = errors.New("unexpected data after journal record")
-				}
-				if err != nil {
-					unlockFile(f)
-					_ = f.Close()
-					return nil, ErrInternal(fmt.Sprintf("checkpoint: %v", err))
-				}
-				if err := h.apply(rec); err != nil {
-					unlockFile(f)
-					_ = f.Close()
-					return nil, ErrInternal(fmt.Sprintf("checkpoint: %v", err))
-				}
-			}
+	for _, row := range rows {
+		trimmed := bytes.TrimSpace([]byte(row.PayloadJSON))
+		if len(trimmed) == 0 {
+			continue
 		}
-		if readErr == io.EOF {
-			break
+		var rec journalRecord
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&rec); err != nil {
+			return nil, ErrInternal(fmt.Sprintf("checkpoint: decode seq %d: %v", row.RecordSeq, err))
 		}
-		if readErr != nil {
-			unlockFile(f)
-			_ = f.Close()
-			return nil, ErrInternal(fmt.Sprintf("checkpoint: %v", readErr))
+		if err := h.apply(rec); err != nil {
+			return nil, ErrInternal(fmt.Sprintf("checkpoint: apply seq %d: %v", row.RecordSeq, err))
 		}
-	}
-	if _, err := f.Seek(0, io.SeekEnd); err != nil {
-		unlockFile(f)
-		_ = f.Close()
-		return nil, ErrInternal(fmt.Sprintf("checkpoint: %v", err))
 	}
 	if h.seq > 0 && h.settings == nil {
-		unlockFile(f)
-		_ = f.Close()
 		return nil, ErrInternal("checkpoint: invalid journal header")
 	}
 
 	// Reconcile any turn that was running when the process died.
 	if t := h.currentTurn(); t != nil && t.status == StatusRunning {
-		st := h.currentStep()
+		stStep := h.currentStep()
 		if t.control.Aborted {
 			t.status = StatusAborted
-		} else if t.control.Pause != nil && (st == nil || len(st.unresolved()) == 0) {
+		} else if t.control.Pause != nil && (stStep == nil || len(stStep.unresolved()) == 0) {
 			t.status = StatusPaused
 		} else {
 			t.status = StatusInterrupted
@@ -1272,26 +1208,30 @@ func OpenJournal(sessionFile string) (*Journal, error) {
 	}
 
 	return &Journal{
-		path:     path,
-		file:     f,
-		h:        h,
-		deferred: make(map[string]struct{}),
+		sessionID: sessionID,
+		st:        st,
+		h:         h,
+		deferred:  make(map[string]struct{}),
 	}, nil
 }
 
-// Close unlocks and closes the underlying .run.jsonl file handle (essential on Windows before deletion).
+// OpenJournalInMemory creates a transient in-memory Journal (useful in unit tests).
+func OpenJournalInMemory(sessionID string) *Journal {
+	return &Journal{
+		sessionID: sessionID,
+		h:         newJournalHistory(),
+		deferred:  make(map[string]struct{}),
+	}
+}
+
+// Close marks the Journal closed. SQLite connection lifecycle is owned by AppState.
 func (j *Journal) Close() error {
 	if j == nil {
 		return nil
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.file != nil {
-		unlockFile(j.file)
-		err := j.file.Close()
-		j.file = nil
-		return err
-	}
+	j.closed = true
 	return nil
 }
 
@@ -1299,29 +1239,13 @@ func (j *Journal) appendLocked(rec journalRecord, forceSync bool) error {
 	if j.fault != "" {
 		return errors.New(j.fault)
 	}
-	if j.file == nil {
+	if j.closed {
 		return errors.New("journal closed")
 	}
 	rec.Seq = j.h.seq + 1
 	rec.At = nowMillis()
-	data, err := json.Marshal(rec)
-	if err != nil {
-		j.fault = err.Error()
-		return err
-	}
-	data = append(data, '\n')
-
-	shouldSync := forceSync ||
-		j.unsyncedOutputBytes+len(data) >= outputSyncBytes ||
-		j.lastOutputSync.IsZero() ||
-		time.Since(j.lastOutputSync) >= outputSyncInterval
-
-	if _, err := j.file.Write(data); err != nil {
-		j.fault = err.Error()
-		return err
-	}
-	if shouldSync {
-		if err := j.file.Sync(); err != nil {
+	if j.st != nil {
+		if err := j.st.AppendJournalRecord(j.sessionID, rec.Seq, rec); err != nil {
 			j.fault = err.Error()
 			return err
 		}
@@ -1330,12 +1254,8 @@ func (j *Journal) appendLocked(rec journalRecord, forceSync bool) error {
 		j.fault = err.Error()
 		return err
 	}
-	if shouldSync {
-		j.unsyncedOutputBytes = 0
-		j.lastOutputSync = time.Now()
+	if forceSync {
 		j.syncCount++
-	} else {
-		j.unsyncedOutputBytes += len(data)
 	}
 	return nil
 }
@@ -1645,11 +1565,11 @@ func hStep(t *journalTurn) *journalStep {
 }
 
 // Begin starts a new durable turn after validating readiness, budget, and Idempotency-Key.
-func (j *Journal) Begin(prompt string, budget RunBudget, leaf, idempotencyKey string, memStore *MemoryStore) (StartAction, error) {
-	return j.begin(prompt, budget, leaf, idempotencyKey, memStore, "", nil)
+func (j *Journal) Begin(prompt string, budget RunBudget, leaf, idempotencyKey string) (StartAction, error) {
+	return j.begin(prompt, budget, leaf, idempotencyKey, "", nil)
 }
 
-func (j *Journal) begin(prompt string, budget RunBudget, leaf, idempotencyKey string, memStore *MemoryStore, topicID string, bot *botTurn) (StartAction, error) {
+func (j *Journal) begin(prompt string, budget RunBudget, leaf, idempotencyKey string, topicID string, bot *botTurn) (StartAction, error) {
 	j.mu.Lock()
 	if err := j.readyLocked(); err != nil {
 		j.mu.Unlock()
@@ -1667,18 +1587,8 @@ func (j *Journal) begin(prompt string, budget RunBudget, leaf, idempotencyKey st
 			}
 		}
 	}
-	j.mu.Unlock()
-
-	var memPlan *MemoryPlan
-	if memStore != nil {
-		if plan, ok := memStore.Plan(prompt); ok {
-			memPlan = &plan
-		}
-	}
 	userBytes := len(prompt)
 	bCopy := budget.Clone()
-
-	j.mu.Lock()
 	if bot != nil && j.h.settings != nil {
 		bot.Mode = j.h.settings.PermissionMode
 	}
@@ -1690,7 +1600,6 @@ func (j *Journal) begin(prompt string, budget RunBudget, leaf, idempotencyKey st
 		Budget:       &bCopy,
 		Prompt:       prompt,
 		UserBytes:    &userBytes,
-		Memory:       memPlan,
 		Leaf:         leaf,
 		Key:          idempotencyKey,
 	}, true)
@@ -1864,7 +1773,6 @@ func (j *Journal) RecordPrepared(
 	thinking ai.ThinkingLevel,
 	parallelTools []string,
 	inboxID *uint64,
-	revisedMemory *MemoryPlan,
 	contextReport map[string]any,
 	skills ...string,
 ) error {
@@ -1893,7 +1801,6 @@ func (j *Journal) RecordPrepared(
 		Thinking:      thinking,
 		ContextReport: contextReport,
 		InboxID:       inboxID,
-		RevisedMemory: revisedMemory,
 		ParallelTools: parallelTools,
 	}, true)
 }
@@ -2419,29 +2326,23 @@ func (j *Journal) PendingInbox() []InboxItem {
 }
 
 // ClaimInbox claims the next pending inbox item of the requested kind for the active running turn.
-func (j *Journal) ClaimInbox(kind InboxKind) (*InboxItem, *MemoryPlan, bool) {
+func (j *Journal) ClaimInbox(kind InboxKind) (*InboxItem, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	t := j.h.currentTurn()
 	if j.fault != "" || j.h.aborted() || t == nil || t.status != StatusRunning {
-		return nil, nil, false
+		return nil, false
 	}
 	it, ok := j.h.inbox.claim(kind)
 	if !ok {
-		return nil, nil, false
-	}
-	var revised *MemoryPlan
-	if t.memory != nil && it.Kind != InboxFollowUp {
-		if rev, changed := t.memory.Revised(it.Message); changed {
-			revised = &rev
-		}
+		return nil, false
 	}
 	cp := *it
-	return &cp, revised, true
+	return &cp, true
 }
 
-// Finish commits the terminal End record for the active turn and commits any derived memory plan.
-func (j *Journal) Finish(failed, aborted bool, memStore *MemoryStore) error {
+// Finish commits the terminal End record for the active turn.
+func (j *Journal) Finish(failed, aborted bool) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.fault != "" {
@@ -2481,31 +2382,9 @@ func (j *Journal) Finish(failed, aborted bool, memStore *MemoryStore) error {
 		}
 	}
 
-	var memoryOutcome string
-	if status == StatusCompleted && t.memory != nil {
-		if memStore == nil {
-			return ErrConflict("Missing learned memory store")
-		}
-		sessID := ""
-		if j.h.settings != nil {
-			sessID = j.h.settings.SessionID
-		}
-		outcome, err := memStore.Commit(sessID, uint64(len(j.h.turns)), *t.memory)
-		if err != nil {
-			_ = j.appendLocked(journalRecord{
-				Event:         "end",
-				Status:        StatusFailed,
-				MemoryOutcome: "failed",
-			}, true)
-			return err
-		}
-		memoryOutcome = outcome
-	}
-
 	if err := j.appendLocked(journalRecord{
-		Event:         "end",
-		Status:        status,
-		MemoryOutcome: memoryOutcome,
+		Event:  "end",
+		Status: status,
 	}, true); err != nil {
 		return ErrInternal(fmt.Sprintf("checkpoint: %v", err))
 	}

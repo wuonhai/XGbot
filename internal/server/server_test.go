@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/wuonhai/XGbot/internal/ai"
-	"github.com/wuonhai/XGbot/internal/session"
 )
 
 func newTestServer(t *testing.T, mut func(*ServerConfig)) (*AppState, *httptest.Server, *ai.FauxProvider) {
@@ -165,6 +164,8 @@ func TestWebAssetsAndCORSBoundaries(t *testing.T) {
 	}{
 		{"/", "text/html"},
 		{"/ui/app.mjs", "text/javascript"},
+		{"/ui/hitl.mjs", "text/javascript"},
+		{"/ui/settings.mjs", "text/javascript"},
 		{"/ui/events.mjs", "text/javascript"},
 		{"/ui/style.css", "text/css"},
 		{"/ui/mark.svg", "image/svg+xml"},
@@ -298,8 +299,8 @@ func TestProvidersHTTPApiAndDynamicKeyRotation(t *testing.T) {
 	}
 }
 
-func TestSessionCRUDSSEResumeUIStateAndCleanWindowsDelete(t *testing.T) {
-	_, ts, faux := newTestServer(t, nil)
+func TestSessionCRUDSSEResumeAndCleanSQLiteDelete(t *testing.T) {
+	state, ts, faux := newTestServer(t, nil)
 
 	// Create session with enableUi: true.
 	resp, raw := doJSON(t, "POST", ts.URL+"/sessions", map[string]any{"name": "demo", "enableUi": true}, nil)
@@ -307,12 +308,11 @@ func TestSessionCRUDSSEResumeUIStateAndCleanWindowsDelete(t *testing.T) {
 		t.Fatalf("POST /sessions: %d %s", resp.StatusCode, string(raw))
 	}
 	var created struct {
-		ID          string `json:"id"`
-		EnableUI    bool   `json:"enableUi"`
-		SessionFile string `json:"session_file"`
+		ID       string `json:"id"`
+		EnableUI bool   `json:"enableUi"`
 	}
 	_ = json.Unmarshal(raw, &created)
-	if !created.EnableUI || created.SessionFile == "" {
+	if !created.EnableUI || created.ID == "" {
 		t.Fatalf("unexpected create response: %s", string(raw))
 	}
 
@@ -330,16 +330,6 @@ func TestSessionCRUDSSEResumeUIStateAndCleanWindowsDelete(t *testing.T) {
 	frames := readSSEStream(t, sseResp)
 	if len(frames) == 0 {
 		t.Fatal("expected SSE events from /prompt")
-	}
-
-	// Save UI state on scope 1:1:1:plan.
-	resp, _ = doJSON(t, "PUT", ts.URL+"/sessions/"+created.ID+"/ui-state", map[string]any{
-		"scopeKey": "1:1:1:plan",
-		"expected": map[string]any{},
-		"state":    map[string]any{"size": 9},
-	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT ui-state: %d", resp.StatusCode)
 	}
 
 	// Check GET /sessions/{id}: status=incomplete, answerScopes=[{turn:1,step:1,attempt:1}].
@@ -389,20 +379,23 @@ func TestSessionCRUDSSEResumeUIStateAndCleanWindowsDelete(t *testing.T) {
 		t.Fatalf("GET /context: %d", resp.StatusCode)
 	}
 
-	// DELETE /sessions/{id} MUST remove .jsonl, .idx.json, .ui.json, and .run.jsonl cleanly on Windows!
+	// Verify zero session/journal .jsonl files were created on disk (only audit_ledger.jsonl is allowed).
+	if matches, _ := filepath.Glob(filepath.Join(state.Config().SessionsDir, "*.jsonl")); len(matches) > 0 {
+		for _, m := range matches {
+			if filepath.Base(m) != "audit_ledger.jsonl" {
+				t.Fatalf("expected zero session/journal .jsonl files in sessions dir, found %v", matches)
+			}
+		}
+	}
+
+	// DELETE /sessions/{id} atomically removes session + journal + FTS rows from SQLite WAL.
 	resp, delRaw := doJSON(t, "DELETE", ts.URL+"/sessions/"+created.ID, nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE /sessions: %d %s", resp.StatusCode, string(delRaw))
 	}
-	for _, p := range []string{
-		created.SessionFile,
-		session.SessionSidecarPath(created.SessionFile),
-		UIStatePath(created.SessionFile),
-		RunLogPath(created.SessionFile),
-	} {
-		if _, err := os.Stat(p); !os.IsNotExist(err) {
-			t.Fatalf("expected %s to be deleted, stat err=%v", p, err)
-		}
+	resp, _ = doJSON(t, "GET", ts.URL+"/sessions/"+created.ID, nil, nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 after DELETE /sessions, got %d", resp.StatusCode)
 	}
 }
 
@@ -420,7 +413,7 @@ func TestHITLApprovalMemoryAndAuditEndpoints(t *testing.T) {
 		t.Fatalf("expected memory_enabled=true, got %+v", health)
 	}
 
-	// Create session and trigger tool call requiring approval + learned memory!
+	// Create session and trigger tool call requiring approval!
 	_, sRaw := doJSON(t, "POST", ts.URL+"/sessions", map[string]any{"name": "hitl"}, nil)
 	var created struct {
 		ID string `json:"id"`
@@ -474,21 +467,13 @@ func TestHITLApprovalMemoryAndAuditEndpoints(t *testing.T) {
 		t.Fatal("expected SSE frames")
 	}
 
-	// Verify learned memory was committed and editable via PUT /memories/name & DELETE /memories/name!
-	_, mRaw := doJSON(t, "GET", ts.URL+"/memories?q=name", nil, nil)
-	var mems []Memory
-	_ = json.Unmarshal(mRaw, &mems)
-	if len(mems) != 1 || mems[0].Value != "小明" {
-		t.Fatalf("expected learned memory 小明, got %+v", mems)
-	}
-
-	resp, _ = doJSON(t, "PUT", ts.URL+"/memories/name", map[string]any{"revision": mems[0].Revision, "value": "大明"}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT /memories/name: %d", resp.StatusCode)
-	}
-	resp, _ = doJSON(t, "DELETE", ts.URL+"/memories/name", map[string]any{"revision": mems[0].Revision + 1}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("DELETE /memories/name: %d", resp.StatusCode)
+	// Verify Markdown memory inbox endpoint works cleanly!
+	resp, mRaw := doJSON(t, "POST", ts.URL+"/memories/inbox", map[string]any{
+		"statement": "用户名叫小明，偏好简洁中文回复",
+		"action":    "remember",
+	}, nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(mRaw), "小明") {
+		t.Fatalf("POST /memories/inbox: %d %s", resp.StatusCode, string(mRaw))
 	}
 
 	// Audit chain must be 100% valid with session + approval entries.

@@ -14,7 +14,6 @@ type PermissionMode string
 const (
 	PermissionLegacy        PermissionMode = ""
 	PermissionDefault       PermissionMode = "default"
-	PermissionYolo          PermissionMode = "yolo"
 	PermissionStrict        PermissionMode = "strict"
 	PermissionSmart         PermissionMode = "smart"          // legacy alias of default
 	PermissionWorkspaceAuto PermissionMode = "workspace_auto" // legacy alias of default
@@ -25,8 +24,6 @@ func NormalizePermissionMode(raw string) PermissionMode {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "default", "smart", "auto", "workspace_auto", "workspace-auto", "workspace_write", "workspace-write":
 		return PermissionDefault
-	case "yolo", "bypass", "bypass_permissions", "bypasspermissions", "full_auto":
-		return PermissionYolo
 	case "strict", "all", "ask", "manual":
 		return PermissionStrict
 	default:
@@ -203,11 +200,6 @@ func EvaluateToolApproval(
 	}
 
 	switch mode {
-	case PermissionYolo:
-		// YOLO skips all HITL confirmation prompts; catastrophic commands remain blocked
-		// by the non-bypassable InspectShellCommand hard safety rail inside the shell tool.
-		return false, scopeKey, ""
-
 	case PermissionStrict:
 		if isShellToolName(toolName) {
 			risk := "medium"

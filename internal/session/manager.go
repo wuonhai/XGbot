@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wuonhai/XGbot/internal/ai"
+	"github.com/wuonhai/XGbot/internal/store"
 )
 
 const (
@@ -950,6 +951,7 @@ type SessionManager struct {
 	persistenceError string
 	header           SessionHeader
 	sessionFile      string
+	db               *store.Store
 	entries          []SessionEntry
 	byID             map[string]int
 	labelsByID       map[string]string
@@ -1352,7 +1354,7 @@ func (sm *SessionManager) Checkpoint() error {
 	if sm.persistenceError != "" {
 		return fmt.Errorf("%w: %s", ErrInvalidSessionFile, sm.persistenceError)
 	}
-	if sm.sessionFile == "" {
+	if sm.db != nil || sm.sessionFile == "" {
 		return nil
 	}
 	f, err := os.OpenFile(sm.sessionFile, os.O_WRONLY, 0o600)
@@ -1381,7 +1383,11 @@ func (sm *SessionManager) appendEntryLocked(entry SessionEntry) (string, error) 
 
 func (sm *SessionManager) tryAppendEntryLocked(entry SessionEntry) (string, error) {
 	var entryOffset int64
-	if sm.sessionFile != "" {
+	if sm.db != nil {
+		if err := sm.appendEntryToStoreLocked(entry); err != nil {
+			return "", err
+		}
+	} else if sm.sessionFile != "" {
 		if info, err := os.Stat(sm.sessionFile); err == nil {
 			entryOffset = info.Size()
 		}

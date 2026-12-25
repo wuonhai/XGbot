@@ -210,7 +210,19 @@ func (a *AppState) dispatchJob(file scheduleFile, job *scheduledJob, view Timeli
 		}
 		m, err = a.GetOrOpenSession(task.SessionID)
 	} else {
-		m, err = a.newTimelineSession(job.Title, binding, nil)
+		fastRoute := a.ResolveModelForRole(ModelRoleFast, a.ActiveModel(), a.config.DefaultThinkingLevel)
+		ui := true
+		think := fastRoute.Thinking
+		m, err = a.createSession(CreateSessionRequest{
+			Name:           job.Title,
+			EnableUI:       &ui,
+			PermissionMode: string(PermissionDefault),
+			Provider:       fastRoute.Model.Provider,
+			Model:          fastRoute.Model.ID,
+			API:            fastRoute.Model.API,
+			BaseURL:        fastRoute.Model.BaseURL,
+			ThinkingLevel:  &think,
+		}, binding)
 	}
 	if err != nil {
 		return err
@@ -241,11 +253,33 @@ func (a *AppState) dispatchJob(file scheduleFile, job *scheduledJob, view Timeli
 		}
 		// Even if acknowledging fails, the pending slot and journal have been
 		// synced. The next tick reconciles the same task without a second Begin.
+		title := job.Title
+		taskID := binding.TaskID
 		a.scheduler.workers.Go(func() {
 			defer release()
-			if err := runManaged(runCtx, m, action); err != nil {
-				log.Printf("scheduled task %s failed: %v", binding.TaskID, err)
+			releaseSlot, slotErr := a.bgGate.Acquire(runCtx)
+			if slotErr != nil {
+				return
 			}
+			defer releaseSlot()
+			m.ApprovalGate.SetBackgroundGate(a.bgGate)
+			defer m.ApprovalGate.SetBackgroundGate(nil)
+			if err := runManaged(runCtx, m, action); err != nil {
+				log.Printf("scheduled task %s failed: %v", taskID, err)
+				a.bgGate.Notify(taskID, title, "定时任务执行失败："+err.Error())
+				return
+			}
+			var summary string
+			msgs := m.Session.Messages()
+			for i := len(msgs) - 1; i >= 0; i-- {
+				if msgs[i].Role == "assistant" {
+					if txt := msgs[i].PlainText(); txt != "" {
+						summary = txt
+						break
+					}
+				}
+			}
+			a.bgGate.Notify(taskID, title, summary)
 		})
 	} else {
 		release()

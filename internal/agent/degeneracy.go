@@ -1,9 +1,8 @@
 package agent
 
 import (
+	"bytes"
 	"strings"
-
-	"github.com/wuonhai/XGbot/internal/simdaccel"
 )
 
 const (
@@ -70,7 +69,7 @@ func (d *ReasoningLoopDetector) Feed(delta string) bool {
 	count := 0
 	pos := 0
 	for pos+len(needle) <= len(d.buf) {
-		rel := simdaccel.IndexLiteral(d.buf[pos:], needle)
+		rel := bytes.Index(d.buf[pos:], needle)
 		if rel < 0 {
 			break
 		}

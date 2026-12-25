@@ -68,15 +68,11 @@ type ServerConfig struct {
 	WorkspaceNotes string
 	// Enable opt-in learned workspace memory (--memory).
 	MemoryEnabled bool
-	// Enable administrator UI inspection views (--admin or XGBOT_ADMIN=1).
-	AdminMode bool
 	// Optional local frontend directory (--web-dir or XGBOT_WEB_DIR) served live from disk
 	// via os.DirFS instead of embedded assets (zero Go rebuild needed while editing web/*).
 	WebDir string
 	// Persistent WAL SQLite database path (--db, defaults to <cwd>/.xgbot/xgbot.db).
 	DBPath string
-	// Bunny batch coalescing window in milliseconds (--coalesce-ms, defaults to 2000).
-	CoalesceMs int
 }
 
 // CLIArgs holds parsed CLI configuration for the xgbot binary.
@@ -378,22 +374,10 @@ func ParseCLIArgsWithEnv(args []string, env map[string]string) (*CLIArgs, error)
 				return nil, err
 			}
 			cfg.DBPath = v
-		case "--coalesce-ms":
-			v, err := nextVal(&i, "--coalesce-ms")
-			if err != nil {
-				return nil, err
-			}
-			ms, err := strconv.Atoi(v)
-			if err != nil || ms <= 0 {
-				return nil, fmt.Errorf("invalid coalesce-ms '%s'", v)
-			}
-			cfg.CoalesceMs = ms
 		case "--memory":
 			memory = true
 		case "--no-memory":
 			memory = false
-		case "--admin":
-			cfg.AdminMode = true
 		case "--memory-file":
 			v, err := nextVal(&i, "--memory-file")
 			if err != nil {
@@ -523,10 +507,6 @@ func ParseCLIArgsWithEnv(args []string, env map[string]string) (*CLIArgs, error)
 		default:
 			return nil, fmt.Errorf("unknown argument '%s' (use --help)", arg)
 		}
-	}
-
-	if v := strings.ToLower(strings.TrimSpace(env["XGBOT_ADMIN"])); v == "1" || v == "true" {
-		cfg.AdminMode = true
 	}
 
 	// Discover .xgbot/config.toml (--config/XGBOT_CONFIG > <cwd>/.xgbot/config.toml > ~/.xgbot/config.toml).

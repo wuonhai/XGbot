@@ -17,8 +17,16 @@ const (
 	SubagentToolName        = "subagent"
 	DefaultSubagentMaxDepth = 2
 	DocumentPresetName      = "document"
+	ResearchPresetName      = "research"
 	DocumentOfficeSkillName = "document-office"
 )
+
+const researchPresetSystemPrompt = `You are a fast, read-only research and synthesis subagent.
+
+Core responsibilities:
+1. Search workspace files, historical transcripts, long-term memory notes, or public web sources thoroughly using read-only tools.
+2. Never attempt to edit files or run destructive commands.
+3. Return a crisp, well-structured factual digest quoting exact filenames, dates, numbers, and source references so the main assistant can answer the user cleanly.`
 
 const documentPresetSystemPrompt = `You are an autonomous document and quantitative modeling specialist subagent.
 
@@ -38,8 +46,10 @@ Core responsibilities:
 type SubagentMode string
 
 const (
-	SubagentModeDeep SubagentMode = "deep"
-	SubagentModeFast SubagentMode = "fast"
+	SubagentModeFast   SubagentMode = "fast"
+	SubagentModeMain   SubagentMode = "main"
+	SubagentModeStrong SubagentMode = "strong"
+	SubagentModeDeep   SubagentMode = "deep" // alias for strong
 )
 
 // SubagentPreset is a declarative specification of a specialist subagent.
@@ -49,6 +59,7 @@ type SubagentPreset struct {
 	DefaultMode  SubagentMode `json:"defaultMode"`
 	SystemPrompt string       `json:"systemPrompt"`
 	SkillNames   []string     `json:"skillNames"`
+	ReadOnly     bool         `json:"readOnly,omitempty"`
 }
 
 // SubagentRegistry stores declarative specialist subagent presets.
@@ -64,9 +75,10 @@ func NewSubagentRegistry() *SubagentRegistry {
 	}
 }
 
-// WithDefaultDocumentPreset constructs a SubagentRegistry pre-loaded with the `document` preset.
+// WithDefaultDocumentPreset constructs a SubagentRegistry pre-loaded with the built-in
+// `document` (strong) and `research` (fast, read-only) specialist presets.
 func WithDefaultDocumentPreset() *SubagentRegistry {
-	return NewSubagentRegistry().WithDefaultDocumentPreset()
+	return NewSubagentRegistry().WithDefaultDocumentPreset().WithDefaultResearchPreset()
 }
 
 // DefaultDocumentPreset returns the built-in `document` preset owning the `document-office` skill.
@@ -74,15 +86,31 @@ func DefaultDocumentPreset() SubagentPreset {
 	return SubagentPreset{
 		Name:         DocumentPresetName,
 		Description:  "Autonomous specialist for creating, modifying, and auditing Excel (.xlsx), Word (.docx), and PDF (.pdf) deliverables and multi-file financial/quantitative models.",
-		DefaultMode:  SubagentModeDeep,
+		DefaultMode:  SubagentModeStrong,
 		SystemPrompt: documentPresetSystemPrompt,
 		SkillNames:   []string{DocumentOfficeSkillName},
+	}
+}
+
+// DefaultResearchPreset returns the built-in read-only `research` preset running on the fast/cheap tier.
+func DefaultResearchPreset() SubagentPreset {
+	return SubagentPreset{
+		Name:         ResearchPresetName,
+		Description:  "Fast read-only specialist for multi-file workspace exploration, transcript/memory lookup, web fact gathering, and concise synthesis.",
+		DefaultMode:  SubagentModeFast,
+		SystemPrompt: researchPresetSystemPrompt,
+		ReadOnly:     true,
 	}
 }
 
 // WithDefaultDocumentPreset registers the default `document` preset and returns r for chaining.
 func (r *SubagentRegistry) WithDefaultDocumentPreset() *SubagentRegistry {
 	return r.Register(DefaultDocumentPreset())
+}
+
+// WithDefaultResearchPreset registers the default read-only `research` preset and returns r for chaining.
+func (r *SubagentRegistry) WithDefaultResearchPreset() *SubagentRegistry {
+	return r.Register(DefaultResearchPreset())
 }
 
 // Register adds or replaces a preset by name and returns r for chaining.
@@ -94,7 +122,7 @@ func (r *SubagentRegistry) Register(preset SubagentPreset) *SubagentRegistry {
 	}
 	cp := preset
 	if preset.DefaultMode == "" {
-		cp.DefaultMode = SubagentModeDeep
+		cp.DefaultMode = SubagentModeStrong
 	}
 	if preset.SkillNames != nil {
 		cp.SkillNames = make([]string, len(preset.SkillNames))
@@ -196,12 +224,12 @@ func (r *SubagentRegistry) FormatDelegationGuidance() string {
 	}
 	lines := []string{
 		"<subagent_delegation>",
-		"Subagent Delegation Policy:",
+		"Subagent & Advisor Orchestration Policy:",
 		"- Handle simple queries, quick inspections, and routine single-step lookups directly in the main session.",
-		"- MANDATORY: Whenever a task requires creating, modifying, or deeply auditing formal Office/PDF deliverables (.xlsx, .docx, .pdf), multi-file quantitative/financial modeling, or complex multi-constraint analytical reports, you MUST delegate execution to `subagent(preset=\"document\")` rather than authoring/computing deliverables directly in the main session.",
-		"- Omit `mode` (defaults to \"deep\" -> deepseek-reasoner) unless ALL 3 objective mechanical downgrade criteria hold simultaneously: (1) pure mechanical export or template fill with NO new formula derivation or cross-sheet reconciliation; (2) single data source with NO cross-file verification or conflict resolution; (3) NO analytical conclusions, risk judgments, or red-line compliance checks required.",
-		"- Pass ALL workspace paths, environment/directory notes, exact target deliverable filenames, numerical rules, and constraints verbatim in `task` (and list key files in `files`), because the subagent starts with a clean isolated context.",
-		"- After `subagent` returns, verify the reported deliverables and status cleanly before answering the user.",
+		"- Use `subagent(preset=\"research\", mode=\"fast\")` to offload bulky multi-file reading, web research, or history lookups so the main context stays compact.",
+		"- Use `subagent(preset=\"document\", mode=\"strong\")` whenever creating, modifying, or auditing formal Office/PDF deliverables (.xlsx, .docx, .pdf) or multi-file quantitative/financial models.",
+		"- When facing ambiguous high-stakes complexity, architectural trade-offs, or repeated tool failures, call `advisor` for quick high-IQ strategic guidance without switching the main session model.",
+		"- Pass ALL workspace paths, exact target deliverable filenames, numerical rules, and constraints verbatim in `task` (and list key files in `files`), because subagents start with a clean isolated context.",
 		"Registered presets:",
 	}
 	for _, p := range presets {
@@ -244,50 +272,25 @@ func FilterParentSkills(all []Skill, reg *SubagentRegistry) []Skill {
 // SubagentModelResolver resolves the child ai.Model given the requested SubagentMode and parent ai.Model.
 type SubagentModelResolver func(mode SubagentMode, parentModel ai.Model) ai.Model
 
-func isStandardDeepSeekBaseURL(raw string) bool {
-	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	return trimmed == "" ||
-		trimmed == ai.DeepSeekOpenAIBaseURL ||
-		trimmed == ai.DeepSeekOpenAIBaseURL+"/v1" ||
-		trimmed == ai.DeepSeekAnthropicBaseURL
-}
-
-// DefaultSubagentModelResolver routes DeepSeek parents appropriately while preserving custom proxy baseURLs,
-// and clones the parent model for non-DeepSeek providers.
-func DefaultSubagentModelResolver(mode SubagentMode, parentModel ai.Model) ai.Model {
-	if parentModel.Provider == ai.ProviderDeepSeek {
-		if parentModel.ID == ai.DeepSeekAnthropicDefaultModel ||
-			(parentModel.Reasoning && !strings.Contains(parentModel.ID, "reasoner")) {
-			return parentModel
-		}
-		var child ai.Model
-		if mode == SubagentModeFast {
-			child = ai.DeepSeekAnthropicModel("deepseek-chat")
-		} else {
-			child = ai.DeepSeekAnthropicModel("deepseek-reasoner")
-		}
-		if !isStandardDeepSeekBaseURL(parentModel.BaseURL) {
-			child.BaseURL = parentModel.BaseURL
-		}
-		return child
-	}
+// DefaultSubagentModelResolver is strictly provider-agnostic: without explicit fast/strong
+// slot bindings, child subagents stay on the user's own parentModel (never leaking across providers)
+// and differentiate cost/depth via thinking effort.
+func DefaultSubagentModelResolver(_ SubagentMode, parentModel ai.Model) ai.Model {
 	return parentModel
 }
 
 // ResolveChildThinkingLevel resolves the child ThinkingLevel from preset default mode,
-// optional explicit mode override, and parent ThinkingLevel (DSH thinking inheritance).
+// optional explicit mode override, parent ThinkingLevel, and child model reasoning capability.
 func ResolveChildThinkingLevel(presetDefault SubagentMode, requestedMode *SubagentMode, parentLevel ai.ThinkingLevel) ai.ThinkingLevel {
 	if parentLevel == "" {
 		parentLevel = ai.ThinkingOff
 	}
-	if requestedMode == nil {
-		if parentLevel == ai.ThinkingOff && presetDefault == SubagentModeDeep {
-			return ai.ThinkingHigh
-		}
-		return parentLevel
+	effMode := presetDefault
+	if requestedMode != nil && *requestedMode != "" {
+		effMode = *requestedMode
 	}
-	switch *requestedMode {
-	case SubagentModeDeep:
+	switch effMode {
+	case SubagentModeStrong, SubagentModeDeep:
 		if parentLevel == ai.ThinkingMax || parentLevel == ai.ThinkingXhigh {
 			return parentLevel
 		}
@@ -297,6 +300,8 @@ func ResolveChildThinkingLevel(presetDefault SubagentMode, requestedMode *Subage
 			return ai.ThinkingOff
 		}
 		return ai.ThinkingLow
+	case SubagentModeMain:
+		return parentLevel
 	default:
 		return parentLevel
 	}
@@ -387,13 +392,10 @@ func buildSubagentToolDescription(reg *SubagentRegistry) string {
 	}
 	lines = append(lines,
 		"",
-		"Delegation & Mode Selection Policy (2-stage filter):",
-		"1. Delegate to `document` whenever creating, modifying, or analyzing Excel (.xlsx), Word (.docx), or PDF (.pdf) deliverables, or performing multi-file financial/quantitative modeling and reconciliation.",
-		"2. Default `mode` is `deep` (high-reasoning `deepseek-reasoner`). NEVER downgrade to `fast` (`deepseek-chat`) unless ALL 3 objective criteria hold simultaneously:",
-		"   (a) Pure mechanical export or template fill with NO new formula derivation or cross-sheet reconciliation;",
-		"   (b) Single data source with NO cross-file verification or conflict resolution;",
-		"   (c) NO analytical conclusions, risk judgments, or compliance/red-line checking required.",
-		"3. Context isolation: the subagent does NOT see parent conversation history. Never summarize away file paths or requirements when delegating — pass exact workspace paths, target deliverable filenames, numerical rules, and constraints verbatim (and list key files in `files`).",
+		"Delegation & Mode Selection Policy:",
+		"1. Delegate bulky read/search/research gathering to `research` (defaults to `fast` tier, read-only) so the main context stays compact.",
+		"2. Delegate formal Office/PDF deliverables (.xlsx, .docx, .pdf) or multi-file quantitative modeling to `document` (defaults to `strong` tier).",
+		"3. Context isolation: the subagent does NOT see parent conversation history. Pass exact workspace paths, target deliverable filenames, numerical rules, and constraints verbatim in `task` (and list key files in `files`).",
 	)
 	return strings.Join(lines, "\n")
 }
@@ -418,8 +420,8 @@ func buildSubagentToolParameters(reg *SubagentRegistry) map[string]any {
 			},
 			"mode": map[string]any{
 				"type":        "string",
-				"enum":        []any{"deep", "fast"},
-				"description": "Optional reasoning tier override. Omit to use the preset default (`deep` for `document`). Use `fast` ONLY when all 3 mechanical downgrade criteria hold.",
+				"enum":        []any{"fast", "main", "strong", "deep"},
+				"description": "Optional model/reasoning tier override (`fast` for lightweight research/lookup, `main` for standard work, `strong`/`deep` for heavy modeling or audits). Omit to use the preset default.",
 			},
 			"files": map[string]any{
 				"type":        "array",
@@ -471,15 +473,28 @@ func (t *SubagentTool) ExecutionMode() agent.ToolExecutionMode {
 	return agent.ToolExecParallel
 }
 
-func (t *SubagentTool) buildChildTools(childThinking ai.ThinkingLevel) []agent.Tool {
+func isSubagentReadOnlyTool(name string) bool {
+	switch name {
+	case "read", "ls", "find", "grep", "current_time", "web_search", "web_fetch", "search_transcripts", "memory_read":
+		return true
+	default:
+		return false
+	}
+}
+
+func (t *SubagentTool) buildChildTools(preset SubagentPreset, childThinking ai.ThinkingLevel) []agent.Tool {
 	childTools := make([]agent.Tool, 0, len(t.config.BaseTools))
 	for _, tool := range t.config.BaseTools {
-		if tool != nil && tool.Name() != SubagentToolName {
-			childTools = append(childTools, tool)
+		if tool == nil || tool.Name() == SubagentToolName || tool.Name() == AdvisorToolName {
+			continue
 		}
+		if preset.ReadOnly && !isSubagentReadOnlyTool(tool.Name()) {
+			continue
+		}
+		childTools = append(childTools, tool)
 	}
 
-	if t.config.CurrentDepth+1 < t.maxDepth {
+	if !preset.ReadOnly && t.config.CurrentDepth+1 < t.maxDepth {
 		nestedCfg := t.config
 		nestedCfg.CurrentDepth = t.config.CurrentDepth + 1
 		nestedCfg.MaxDepth = t.maxDepth
@@ -544,17 +559,20 @@ func (t *SubagentTool) Execute(ctx context.Context, _ string, args map[string]an
 	if rawMode, exists := args["mode"]; exists && rawMode != nil {
 		ms, ok := rawMode.(string)
 		if !ok {
-			return agent.ToolResult{}, fmt.Errorf("subagent 'mode' must be a string ('deep' or 'fast')")
+			return agent.ToolResult{}, fmt.Errorf("subagent 'mode' must be a string ('fast', 'main', 'strong', or 'deep')")
 		}
 		switch strings.ToLower(strings.TrimSpace(ms)) {
-		case "deep":
-			m := SubagentModeDeep
-			requestedMode = &m
 		case "fast":
 			m := SubagentModeFast
 			requestedMode = &m
+		case "main":
+			m := SubagentModeMain
+			requestedMode = &m
+		case "strong", "deep":
+			m := SubagentModeStrong
+			requestedMode = &m
 		default:
-			return agent.ToolResult{}, fmt.Errorf("invalid subagent mode %q (expected 'deep' or 'fast')", ms)
+			return agent.ToolResult{}, fmt.Errorf("invalid subagent mode %q (expected 'fast', 'main', 'strong', or 'deep')", ms)
 		}
 	}
 	mode := preset.DefaultMode
@@ -604,9 +622,12 @@ func (t *SubagentTool) Execute(ctx context.Context, _ string, args map[string]an
 		}
 	}
 
-	// 5. Build isolated child tools & thinking level
+	// 5. Build isolated child tools & thinking level (clamped to ThinkingOff if model lacks reasoning).
 	childThinking := ResolveChildThinkingLevel(preset.DefaultMode, requestedMode, t.config.ParentThinkingLevel)
-	childTools := t.buildChildTools(childThinking)
+	if !childModel.Reasoning {
+		childThinking = ai.ThinkingOff
+	}
+	childTools := t.buildChildTools(preset, childThinking)
 
 	compaction := DefaultCompactionSettings()
 	if t.config.Compaction != nil {

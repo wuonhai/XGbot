@@ -16,7 +16,6 @@ import (
 
 	"github.com/wuonhai/XGbot/internal/agent"
 	"github.com/wuonhai/XGbot/internal/ai"
-	"github.com/wuonhai/XGbot/internal/session"
 )
 
 func TestConcurrentTaskCreationAcrossServers(t *testing.T) {
@@ -223,14 +222,6 @@ func TestTimelineMapsIndependentSessionsAcrossRestart(t *testing.T) {
 		faux.QueueText("ok")
 		runTestStep(t, ts.URL+"/sessions/"+ids[i]+"/prompt", map[string]string{"message": text})
 	}
-	// Indexes are disposable. Removing one must not lose a binding or copy history.
-	m, err := state.GetOrOpenSession(ids[1])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(session.SessionSidecarPath(m.Session.SessionFile())); err != nil {
-		t.Fatal(err)
-	}
 	_, restarted := reopenTestServer(t, state, ts, nil)
 	for _, method := range []string{"GET", "PUT"} {
 		view := timelineAPI(t, method, restarted.URL+"/timeline", nil, "", 200)
@@ -300,11 +291,19 @@ func TestTimelineExposesNeedsReview(t *testing.T) {
 	}
 	state, ts, f := newTestServer(t, func(c *ServerConfig) { c.MCPConfig = mcpPath })
 	tlID, _ := topicChat(t, ts)
-	cat := timelineAPI(t, "GET", ts.URL+"/bot", nil, "", 200)
-	mcpID := cat["mcp"].([]any)[0].(map[string]any)["id"].(string)
-	p := cat["profile"].(map[string]any)
-	p["enabledMcp"] = []string{mcpID}
-	timelineAPI(t, "PUT", ts.URL+"/bot", p, "", 200)
+	connResp := timelineAPI(t, "GET", ts.URL+"/connectors", nil, "", 200)
+	var mcpID string
+	for _, item := range connResp["connectors"].([]any) {
+		cm := item.(map[string]any)
+		if cm["category"] == "plugin" {
+			mcpID = cm["id"].(string)
+			break
+		}
+	}
+	if mcpID == "" {
+		t.Fatalf("missing plugin connector: %v", connResp)
+	}
+	timelineAPI(t, "PUT", ts.URL+"/connectors/"+mcpID, map[string]any{"enabled": true}, "", 200)
 
 	task := timelineAPI(t, "POST", ts.URL+"/tasks", map[string]any{"timelineId": tlID, "title": "付款"}, "", 201)
 	sid := task["sessionId"].(string)

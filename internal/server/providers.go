@@ -139,9 +139,12 @@ func ApplyModelOverrides(
 
 // XgbotConfigFile represents the on-disk TOML schema modeled after Codex's config.toml.
 // Supports both Codex-native `model_provider` + `[model_providers.<id>]`
-// and shorthand `active_provider` + `[providers.<id>]`.
+// and shorthand `active_provider` + `[providers.<id>]`, plus optional `fast_provider`
+// and `strong_provider` role slots for 3-tier model orchestration.
 type XgbotConfigFile struct {
 	ModelProvider  string                     `toml:"model_provider,omitempty"`
+	FastProvider   string                     `toml:"fast_provider,omitempty"`
+	StrongProvider string                     `toml:"strong_provider,omitempty"`
 	Thinking       string                     `toml:"thinking,omitempty"`
 	ModelProviders map[string]ProviderProfile `toml:"model_providers,omitempty"`
 }
@@ -150,6 +153,8 @@ type XgbotConfigFile struct {
 type rawXgbotConfigFile struct {
 	ModelProvider  string                     `toml:"model_provider"`
 	ActiveProvider string                     `toml:"active_provider"`
+	FastProvider   string                     `toml:"fast_provider"`
+	StrongProvider string                     `toml:"strong_provider"`
 	Thinking       string                     `toml:"thinking"`
 	ModelProviders map[string]ProviderProfile `toml:"model_providers"`
 	Providers      map[string]ProviderProfile `toml:"providers"`
@@ -189,6 +194,8 @@ type ProviderSummary struct {
 type ProvidersSnapshot struct {
 	ConfigPath     string            `json:"configPath,omitempty"`
 	ActiveID       string            `json:"activeId,omitempty"`
+	FastID         string            `json:"fastId,omitempty"`
+	StrongID       string            `json:"strongId,omitempty"`
 	ActiveProvider string            `json:"activeProvider"`
 	ActiveModel    string            `json:"activeModel"`
 	ActiveAPI      string            `json:"activeApi"`
@@ -214,6 +221,13 @@ type UpsertProviderRequest struct {
 // SetActiveProviderRequest is the request body for PUT /providers/active.
 type SetActiveProviderRequest struct {
 	ID string `json:"id"`
+}
+
+// SetRoleProvidersRequest is the request body for PUT /providers/roles.
+// Passing an empty string for fastId or strongId clears the optional slot so it falls back to main.
+type SetRoleProvidersRequest struct {
+	FastID   *string `json:"fastId,omitempty"`
+	StrongID *string `json:"strongId,omitempty"`
 }
 
 // MaskAPIKey masks a secret key for display without leaking sensitive material.
@@ -515,6 +529,8 @@ func ParseXgbotConfigTOML(raw string) (XgbotConfigFile, error) {
 	}
 	cfg := XgbotConfigFile{
 		ModelProvider:  strings.TrimSpace(dec.ModelProvider),
+		FastProvider:   strings.TrimSpace(dec.FastProvider),
+		StrongProvider: strings.TrimSpace(dec.StrongProvider),
 		Thinking:       strings.TrimSpace(dec.Thinking),
 		ModelProviders: make(map[string]ProviderProfile),
 	}
@@ -591,6 +607,8 @@ func (c XgbotConfigFile) ParsedThinking() (ai.ThinkingLevel, bool, error) {
 func (c XgbotConfigFile) Clone() XgbotConfigFile {
 	out := XgbotConfigFile{
 		ModelProvider:  c.ModelProvider,
+		FastProvider:   c.FastProvider,
+		StrongProvider: c.StrongProvider,
 		Thinking:       c.Thinking,
 		ModelProviders: make(map[string]ProviderProfile, len(c.ModelProviders)),
 	}
@@ -725,15 +743,117 @@ func (s *ProviderStore) Snapshot() ProvidersSnapshot {
 		summaries = append(summaries, prof.ToSummary(id, s.baseModel, hasActive && id == activeID))
 	}
 
+	fastID := s.file.FastProvider
+	if fastID != "" {
+		if _, ok := s.file.ModelProviders[fastID]; !ok {
+			fastID = ""
+		}
+	}
+	strongID := s.file.StrongProvider
+	if strongID != "" {
+		if _, ok := s.file.ModelProviders[strongID]; !ok {
+			strongID = ""
+		}
+	}
+
 	return ProvidersSnapshot{
 		ConfigPath:     s.path,
 		ActiveID:       activeID,
+		FastID:         fastID,
+		StrongID:       strongID,
 		ActiveProvider: activeModel.Provider,
 		ActiveModel:    activeModel.ID,
 		ActiveAPI:      activeModel.API,
 		ActiveBaseURL:  activeModel.BaseURL,
 		Providers:      summaries,
 	}
+}
+
+// ModelRole identifies one of the 3 model orchestration tiers.
+type ModelRole string
+
+const (
+	ModelRoleMain   ModelRole = "main"
+	ModelRoleFast   ModelRole = "fast"
+	ModelRoleStrong ModelRole = "strong"
+)
+
+// ResolvedModelRoute carries the resolved model, thinking effort, and API key for a role.
+type ResolvedModelRoute struct {
+	Role     ModelRole
+	Model    ai.Model
+	Thinking ai.ThinkingLevel
+	APIKey   string
+}
+
+// RoleModel returns the configured model and API key for an optional role ("fast" or "strong"),
+// returning ok=false when that slot is unset (so the caller strictly falls back to main).
+func (s *ProviderStore) RoleModel(role ModelRole) (ai.Model, string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var id string
+	switch role {
+	case ModelRoleFast:
+		id = s.file.FastProvider
+	case ModelRoleStrong:
+		id = s.file.StrongProvider
+	default:
+		return ai.Model{}, "", false
+	}
+	if id == "" {
+		return ai.Model{}, "", false
+	}
+	prof, ok := s.file.ModelProviders[id]
+	if !ok {
+		return ai.Model{}, "", false
+	}
+	m := prof.ToModel(id, s.baseModel)
+	key, _ := prof.ResolveKey(id)
+	return m, key, true
+}
+
+// SetRoles updates the optional fastId and/or strongId model role slots and persists atomically.
+// Passing an empty string clears that slot so it falls back to the active main model.
+func (s *ProviderStore) SetRoles(req SetRoleProvidersRequest) (ProvidersSnapshot, error) {
+	s.mu.Lock()
+	next := s.file.Clone()
+	if req.FastID != nil {
+		fid := strings.TrimSpace(*req.FastID)
+		if fid != "" {
+			if err := ValidateProfileID(fid); err != nil {
+				s.mu.Unlock()
+				return ProvidersSnapshot{}, err
+			}
+			if _, ok := next.ModelProviders[fid]; !ok {
+				s.mu.Unlock()
+				return ProvidersSnapshot{}, ErrNotFound(fmt.Sprintf("未找到快模型配置 '%s'", fid))
+			}
+		}
+		next.FastProvider = fid
+	}
+	if req.StrongID != nil {
+		sid := strings.TrimSpace(*req.StrongID)
+		if sid != "" {
+			if err := ValidateProfileID(sid); err != nil {
+				s.mu.Unlock()
+				return ProvidersSnapshot{}, err
+			}
+			if _, ok := next.ModelProviders[sid]; !ok {
+				s.mu.Unlock()
+				return ProvidersSnapshot{}, ErrNotFound(fmt.Sprintf("未找到强模型/顾问配置 '%s'", sid))
+			}
+		}
+		next.StrongProvider = sid
+	}
+	if s.path != "" {
+		if err := next.SaveAtomic(s.path); err != nil {
+			s.mu.Unlock()
+			return ProvidersSnapshot{}, err
+		}
+	}
+	s.file = next
+	s.mu.Unlock()
+	return s.Snapshot(), nil
 }
 
 // SetActive switches the active provider profile and persists config.toml atomically.
@@ -857,7 +977,7 @@ func (s *ProviderStore) Upsert(id string, req UpsertProviderRequest) (ProvidersS
 	return s.Snapshot(), nil
 }
 
-// Delete removes a provider profile and switches active to the first remaining profile if needed.
+// Delete removes a provider profile and clears any role slot referencing it.
 func (s *ProviderStore) Delete(id string) (ProvidersSnapshot, error) {
 	if err := ValidateProfileID(id); err != nil {
 		return ProvidersSnapshot{}, err
@@ -869,6 +989,12 @@ func (s *ProviderStore) Delete(id string) (ProvidersSnapshot, error) {
 	}
 	next := s.file.Clone()
 	delete(next.ModelProviders, id)
+	if next.FastProvider == id {
+		next.FastProvider = ""
+	}
+	if next.StrongProvider == id {
+		next.StrongProvider = ""
+	}
 	if next.ModelProvider == id {
 		next.ModelProvider = ""
 		if len(next.ModelProviders) > 0 {

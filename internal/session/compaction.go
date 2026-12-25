@@ -1315,6 +1315,13 @@ func validateAndFinalizeSummary(response ai.Message, prep *CompactionPreparation
 	}
 
 	summary += formatFileOperations(prep.ReadFiles, prep.ModifiedFiles)
+	if idents := ExtractIdentifiersFromMessages(prep.MessagesToSummarize); len(idents) > 0 {
+		candidate, _ := BackstopDroppedIdentifiers(summary, idents)
+		// Only append backstop if it still respects the shrink gate.
+		if !enforceShrinkGate || EstimateFramedCompactionTokens(candidate) < estimateShadowedTokens(prep.MessagesToSummarize) {
+			summary = candidate
+		}
+	}
 
 	if enforceShrinkGate {
 		shadowedTokens := estimateShadowedTokens(prep.MessagesToSummarize)

@@ -304,6 +304,8 @@ type AgentSession struct {
 	cwd                   string
 	lastReportedCwd       string
 	stats                 CompactionStats
+	antiThrash            CompactionAntiThrash
+	toolClearedThrough    string
 	repeatReminder        *RepeatToolReminder
 	midLoop               midLoopState
 	unsubAgent            func()
@@ -376,6 +378,7 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 		lastEmittedSkillsBody: initialEmittedSkills,
 		cwd:                   initialCwd,
 		lastReportedCwd:       initialReportedCwd,
+		antiThrash:            NewCompactionAntiThrash(),
 		repeatReminder:        NewRepeatToolReminder(nil),
 	}
 
@@ -430,6 +433,7 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 
 		s.mu.Lock()
 		hasL2Prune := len(s.midLoop.l2PrunedMessages) > 0
+		prevCleared := s.toolClearedThrough
 		s.mu.Unlock()
 
 		var measured int
@@ -440,10 +444,23 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 		}
 
 		if !ShouldCompactForBudget(measured, ctxWindow, maxOut, s.compaction) {
+			s.mu.Lock()
+			if s.antiThrash.Phase != AntiThrashArmed {
+				s.antiThrash.ShouldCompact(measured, ctxWindow, s.compaction.ThresholdRatio)
+			}
+			s.mu.Unlock()
 			return systemPrompt, messages, nil
 		}
 
-		// DS-Bot/DSH warm-cache guard: avoid premature prefix-busting pruning while
+		// Anti-thrash circuit breaker: suppress repeated unproductive compactions unless hard ceiling or growth re-arms.
+		s.mu.Lock()
+		thrashBlocked := s.antiThrash.Phase != AntiThrashArmed && !s.antiThrash.ShouldCompact(measured, ctxWindow, s.compaction.ThresholdRatio)
+		s.mu.Unlock()
+		if thrashBlocked {
+			return systemPrompt, messages, nil
+		}
+
+		// Warm-cache guard: avoid premature prefix-busting pruning while
 		// provider KV cache is warm and headroom remains safely below the hard ceiling.
 		if ShouldDeferCompactionForWarmCache(measured, ctxWindow, maxOut, s.compaction, messages, time.Now().UnixMilli()) {
 			s.mu.Lock()
@@ -452,8 +469,25 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 			return systemPrompt, messages, nil
 		}
 
-		// Stage 1: L2 pressure-gated batch tool-result pruning
+		// Stage 0: Cache-stable bulk tool output clearing (>=8k saved tokens before moving boundary).
 		working := messages
+		clearedMsgs, nextCleared, clearedCnt, _ := ClearOldToolOutputsCacheStable(working, prevCleared, ctxWindow)
+		if clearedCnt > 0 {
+			working = clearedMsgs
+			s.mu.Lock()
+			s.toolClearedThrough = nextCleared
+			s.mu.Unlock()
+			if !ShouldCompactForBudget(rawMessagesTokens(working), ctxWindow, maxOut, s.compaction) {
+				s.mu.Lock()
+				s.stats.L2Prunes++
+				s.stats.L3SkippedAfterL2++
+				s.midLoop.l2PrunedMessages = working
+				s.mu.Unlock()
+				return systemPrompt, working, nil
+			}
+		}
+
+		// Stage 1: L2 pressure-gated batch tool-result pruning
 		pruned := PruneOversizedToolResults(working, DefaultPruneThresholdChars, DefaultPruneHeadChars, DefaultPruneTailChars)
 		if pruned.Stats.PrunedCount > 0 {
 			working = pruned.Messages
@@ -474,7 +508,7 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 		pathEntries := s.sessionManager.GetBranch()
 		prep := PrepareCompactionWithKeepRecent(pathEntries, s.compaction, budget.RetainTokens)
 		if prep == nil {
-			if pruned.Stats.PrunedCount > 0 {
+			if pruned.Stats.PrunedCount > 0 || clearedCnt > 0 {
 				s.mu.Lock()
 				s.midLoop.l2PrunedMessages = working
 				s.mu.Unlock()
@@ -493,8 +527,11 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 		}
 
 		res, err := s.compact(ctx, pathEntries, prep, "")
+		s.mu.Lock()
+		s.antiThrash.RecordCompactionOutcome(err)
+		s.mu.Unlock()
 		if err != nil {
-			if pruned.Stats.PrunedCount > 0 {
+			if pruned.Stats.PrunedCount > 0 || clearedCnt > 0 {
 				s.mu.Lock()
 				s.midLoop.l2PrunedMessages = working
 				s.mu.Unlock()

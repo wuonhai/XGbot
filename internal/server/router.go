@@ -72,13 +72,14 @@ func NewHandler(state *AppState) http.Handler {
 	registerTopicRoutes(mux, state)
 	registerScheduleRoutes(mux, state)
 	registerBotRoutes(mux, state)
-	registerBunnyRoutes(mux, state)
 	registerConnectorRoutes(mux, state)
 	registerRuleRoutes(mux, state)
 	state.startScheduler()
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		handleHealthFast(state, w, r)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(state.CachedHealthJSON())
 	})
 	mux.HandleFunc("GET /files/download", func(w http.ResponseWriter, r *http.Request) {
 		handleDownloadWorkspaceFile(state, w, r)
@@ -95,6 +96,20 @@ func NewHandler(state *AppState) http.Handler {
 			return
 		}
 		snap, err := state.Providers().SetActive(req.ID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		state.InvalidateHealthCache()
+		writeJSON(w, http.StatusOK, snap)
+	})
+	mux.HandleFunc("PUT /providers/roles", func(w http.ResponseWriter, r *http.Request) {
+		var req SetRoleProvidersRequest
+		if err := decodeStrictJSON(r.Body, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+		snap, err := state.Providers().SetRoles(req)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -161,64 +176,6 @@ func NewHandler(state *AppState) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, exts)
 	})
-	mux.HandleFunc("GET /memories", func(w http.ResponseWriter, r *http.Request) {
-		mem, err := state.Memory()
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		q := r.URL.Query().Get("q")
-		limit := 50
-		if raw := r.URL.Query().Get("limit"); raw != "" {
-			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
-				limit = n
-			}
-		}
-		if limit > 200 {
-			limit = 200
-		}
-		writeJSON(w, http.StatusOK, mem.Search(q, limit))
-	})
-	mux.HandleFunc("PUT /memories/{key}", func(w http.ResponseWriter, r *http.Request) {
-		mem, err := state.Memory()
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		var body struct {
-			Revision uint64 `json:"revision"`
-			Value    string `json:"value"`
-		}
-		if err := decodeStrictJSON(r.Body, &body); err != nil {
-			writeError(w, err)
-			return
-		}
-		updated, err := mem.Edit(r.PathValue("key"), body.Revision, &body.Value)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, updated)
-	})
-	mux.HandleFunc("DELETE /memories/{key}", func(w http.ResponseWriter, r *http.Request) {
-		mem, err := state.Memory()
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		var body struct {
-			Revision uint64 `json:"revision"`
-		}
-		if err := decodeStrictJSON(r.Body, &body); err != nil {
-			writeError(w, err)
-			return
-		}
-		if _, err := mem.Edit(r.PathValue("key"), body.Revision, nil); err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
 	memoryOverviewPayload := func(notes *MemoryNoteStore, q string) map[string]any {
 		topics := notes.ListTopics()
 		if strings.TrimSpace(q) != "" {
@@ -235,18 +192,10 @@ func NewHandler(state *AppState) http.Handler {
 			}
 			inbox = filtered
 		}
-		var legacy []Memory
-		if mem, err := state.Memory(); err == nil {
-			legacy = mem.Search(q, 50)
-		}
-		if legacy == nil {
-			legacy = []Memory{}
-		}
 		st := notes.State()
 		return map[string]any{
 			"topics":             topics,
 			"inbox":              inbox,
-			"legacy":             legacy,
 			"index":              notes.ReadMemoryIndex(),
 			"eligibility":        notes.Eligibility(nowMillis()),
 			"runs":               st.Runs,
@@ -390,53 +339,6 @@ func NewHandler(state *AppState) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
 	})
-	mux.HandleFunc("GET /sessions/{id}/ui-state", func(w http.ResponseWriter, r *http.Request) {
-		managed, err := state.GetOrOpenSession(r.PathValue("id"))
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, managed.UIState.Snapshot())
-	})
-	mux.HandleFunc("PUT /sessions/{id}/ui-state", func(w http.ResponseWriter, r *http.Request) {
-		managed, err := state.GetOrOpenSession(r.PathValue("id"))
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		if !managed.EnableUI {
-			writeError(w, ErrBadRequest("Interactive UI is disabled for this session"))
-			return
-		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, MaxUIStateBytes+4096))
-		if err != nil {
-			writeError(w, ErrBadRequest(err.Error()))
-			return
-		}
-		req, err := ParseUpdateUIStateRequest(body)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		snap, err := managed.UIState.Update(req)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, snap)
-	})
-	mux.HandleFunc("DELETE /sessions/{id}/ui-state", func(w http.ResponseWriter, r *http.Request) {
-		managed, err := state.GetOrOpenSession(r.PathValue("id"))
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		if err := managed.UIState.ResetUnavailable(); err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	})
 	mux.HandleFunc("GET /sessions/{id}/tree", func(w http.ResponseWriter, r *http.Request) {
 		managed, err := state.GetOrOpenSession(r.PathValue("id"))
 		if err != nil {
@@ -526,7 +428,7 @@ func NewHandler(state *AppState) http.Handler {
 	return originGuardMiddleware(state.Config().CORSOrigins, corsMiddleware(state.Config().CORSOrigins, mux))
 }
 
-func handleHealth(state *AppState, w http.ResponseWriter, _ *http.Request) {
+func buildHealthJSON(state *AppState) []byte {
 	cfg := state.Config()
 	activeModel := state.ActiveModel()
 	snap := state.Providers().Snapshot()
@@ -534,14 +436,13 @@ func handleHealth(state *AppState, w http.ResponseWriter, _ *http.Request) {
 	skillsCount := len(state.SkillsResult().Skills)
 	webToolsEnabled := state.WebToolsActive(nil)
 	webToolsReady := state.WebToolsReady()
-	_, memErr := state.Memory()
 
 	webMode := "embedded"
 	if strings.TrimSpace(cfg.WebDir) != "" {
 		webMode = "disk"
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	b, _ := json.Marshal(map[string]any{
 		"status":             "ok",
 		"provider":           activeModel.Provider,
 		"model":              activeModel.ID,
@@ -551,16 +452,18 @@ func handleHealth(state *AppState, w http.ResponseWriter, _ *http.Request) {
 		"max_tokens":         activeModel.MaxTokens,
 		"thinking_level":     cfg.DefaultThinkingLevel,
 		"active_provider_id": nullableString(snap.ActiveID),
+		"fast_provider_id":   nullableString(snap.FastID),
+		"strong_provider_id": nullableString(snap.StrongID),
 		"config_path":        nullableString(snap.ConfigPath),
 		"tools_count":        toolsCount,
 		"skills_count":       skillsCount,
 		"web_tools_enabled":  webToolsEnabled,
 		"web_tools_ready":    webToolsReady,
-		"memory_enabled":     memErr == nil,
-		"admin_mode":         cfg.AdminMode,
+		"memory_enabled":     state.memoryNotes != nil,
 		"web_mode":           webMode,
 		"web_dir":            nullableString(cfg.WebDir),
 	})
+	return b
 }
 
 func handleGetTools(state *AppState, w http.ResponseWriter) {
@@ -671,11 +574,9 @@ func handleGetSession(state *AppState, w http.ResponseWriter, id string) {
 		"enableUi":           managed.EnableUI,
 		"enableWebTools":     managed.EnableWebTools,
 		"permissionMode":     managed.GetPermissionMode(),
-		"messages":           msgs,
-		"answerScopes":       managed.Journal.AnswerScopes(),
-		"uiState":            managed.UIState.Snapshot(),
-		"uiStateUnavailable": managed.UIState.IsUnavailable(),
-		"pending_approvals":  managed.ApprovalGate.ListPending(),
+		"messages":          msgs,
+		"answerScopes":      managed.Journal.AnswerScopes(),
+		"pending_approvals": managed.ApprovalGate.ListPending(),
 		"run":                managed.Journal.Cursor(),
 		"inbox":              managed.Journal.PendingInbox(),
 		"outputs":            managed.Journal.Outputs(msgs),
@@ -979,41 +880,16 @@ func runManaged(runCtx context.Context, managed *ManagedSession, action StartAct
 	managed.lastEnd = nil
 	managed.endMu.Unlock()
 
-	extractMsgText := func(m ai.Message) string {
-		var b strings.Builder
-		for _, blk := range m.Content {
-			if blk.Text != "" {
-				if b.Len() > 0 {
-					b.WriteByte('\n')
-				}
-				b.WriteString(blk.Text)
-			}
-		}
-		return b.String()
-	}
 	var lastStop ai.StopReason
-	var lastUserText, lastAsstText string
 	msgs := managed.Session.Messages()
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if lastAsstText == "" && msgs[i].Role == "assistant" {
+		if msgs[i].Role == "assistant" {
 			lastStop = msgs[i].StopReason
-			lastAsstText = extractMsgText(msgs[i])
-		} else if lastUserText == "" && msgs[i].Role == "user" {
-			lastUserText = extractMsgText(msgs[i])
-		}
-		if lastAsstText != "" && lastUserText != "" {
 			break
 		}
 	}
-	if managed.app != nil && managed.app.Store() != nil && (lastUserText != "" || lastAsstText != "") {
-		if st, sErr := managed.app.Store().Get(); sErr == nil {
-			now := nowMillis()
-			sid := managed.Session.SessionID()
-			_ = st.AppendTurnPair(sid, fmt.Sprintf("%s-u-%d", sid, now), lastUserText, fmt.Sprintf("%s-a-%d", sid, now), lastAsstText, now)
-		}
-	}
 	failed := runErr != nil || endEv == nil
-	finishErr := managed.Journal.Finish(failed, lastStop == ai.StopReasonAborted, managed.Memory)
+	finishErr := managed.Journal.Finish(failed, lastStop == ai.StopReasonAborted)
 	if runErr == nil {
 		runErr = finishErr
 	}
@@ -1334,7 +1210,7 @@ func handleSetPermissionMode(state *AppState, w http.ResponseWriter, r *http.Req
 	}
 	mode := NormalizePermissionMode(req.PermissionMode)
 	if mode == PermissionLegacy {
-		writeError(w, ErrBadRequest("permissionMode must be 'default', 'yolo', or 'strict'"))
+		writeError(w, ErrBadRequest("permissionMode must be 'default' or 'strict'"))
 		return
 	}
 	managed, err := state.GetOrOpenSession(id)

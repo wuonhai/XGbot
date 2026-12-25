@@ -286,7 +286,7 @@ func TestScheduleCrashBoundaries(t *testing.T) {
 					t.Fatal(err)
 				}
 				if phase == "turn_started" {
-					if _, err = m.Journal.Begin(job.Prompt, RunBudget{}, m.Session.LeafID(), "cron/"+binding.TaskID, m.Memory); err != nil {
+					if _, err = m.Journal.Begin(job.Prompt, RunBudget{}, m.Session.LeafID(), "cron/"+binding.TaskID); err != nil {
 						t.Fatal(err)
 					}
 				}

@@ -2,140 +2,25 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
-	"sync"
 
 	"github.com/wuonhai/XGbot/internal/agent"
 	"github.com/wuonhai/XGbot/internal/ai"
-	"github.com/wuonhai/XGbot/internal/simdaccel"
 )
 
-const (
-	secretRedactedToken = simdaccel.RedactedToken
-	secretRefVaultCap   = 500
-)
+const secretRedactedToken = "[REDACTED]"
 
-// SecretRefVault stores redacted secrets in a bounded FIFO/LRU map keyed by deterministic
-// 10-hex SHA-256 placeholders (`{{xgbot-secret:<10hex>}}`), allowing local execution/edit
-// tools to safely round-trip credentials without ever exposing raw values to LLM transcripts
-// or external network tools (Alma secretRedaction pattern).
-type SecretRefVault struct {
-	mu    sync.RWMutex
-	refs  map[string]string
-	order []string
-}
-
-// NewSecretRefVault creates an empty bounded SecretRefVault.
-func NewSecretRefVault() *SecretRefVault {
-	return &SecretRefVault{refs: make(map[string]string, 32)}
-}
-
-// Register stores secret and returns its opaque reference token `{{xgbot-secret:<10hex>}}`.
-func (v *SecretRefVault) Register(secret string) string {
-	s := strings.TrimSpace(secret)
-	if len(s) < 8 {
-		return s
-	}
-	sum := sha256.Sum256([]byte(s))
-	ref := fmt.Sprintf("{{xgbot-secret:%s}}", hex.EncodeToString(sum[:])[:10])
-	v.mu.Lock()
-	if _, exists := v.refs[ref]; !exists {
-		if len(v.order) >= secretRefVaultCap {
-			oldest := v.order[0]
-			v.order = v.order[1:]
-			delete(v.refs, oldest)
-		}
-		v.order = append(v.order, ref)
-		v.refs[ref] = s
-	}
-	v.mu.Unlock()
-	return ref
-}
-
-// RedactToRefs replaces explicit secrets with opaque `{{xgbot-secret:<10hex>}}` refs, then
-// runs AVX2 generic secret redaction on any remaining unknown keys.
-func (v *SecretRefVault) RedactToRefs(text string, secrets []string) string {
-	if text == "" {
-		return text
-	}
-	out := text
-	for _, s := range secrets {
-		s = strings.TrimSpace(s)
-		if len(s) < 8 || !strings.Contains(out, s) {
-			continue
-		}
-		ref := v.Register(s)
-		out = strings.ReplaceAll(out, s, ref)
-	}
-	return simdaccel.RedactSecrets(out, nil)
-}
-
-// IsLocalSecretRestoreAllowed reports whether toolName is a local-only execution/edit tool
-// permitted to re-inject secret refs (NEVER web_fetch, web_search, or remote MCP tools).
-func IsLocalSecretRestoreAllowed(toolName string) bool {
-	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "bash", "sh", "zsh", "powershell", "shell", "edit", "write":
-		return true
-	default:
-		return false
-	}
-}
-
-// RestoreInArgs restores `{{xgbot-secret:<10hex>}}` tokens ONLY when toolName is a local-only tool.
-func (v *SecretRefVault) RestoreInArgs(toolName string, args map[string]any) (map[string]any, bool) {
-	if v == nil || args == nil || !IsLocalSecretRestoreAllowed(toolName) {
-		return args, false
-	}
-	v.mu.RLock()
-	if len(v.refs) == 0 {
-		v.mu.RUnlock()
-		return args, false
-	}
-	snapshot := make(map[string]string, len(v.refs))
-	for k, val := range v.refs {
-		snapshot[k] = val
-	}
-	v.mu.RUnlock()
-
-	changed := false
-	var walk func(any) any
-	walk = func(val any) any {
-		switch x := val.(type) {
-		case string:
-			if !strings.Contains(x, "{{xgbot-secret:") {
-				return x
-			}
-			cur := x
-			for ref, raw := range snapshot {
-				if strings.Contains(cur, ref) {
-					cur = strings.ReplaceAll(cur, ref, raw)
-					changed = true
-				}
-			}
-			return cur
-		case map[string]any:
-			cp := make(map[string]any, len(x))
-			for k, v2 := range x {
-				cp[k] = walk(v2)
-			}
-			return cp
-		case []any:
-			cp := make([]any, len(x))
-			for i, v2 := range x {
-				cp[i] = walk(v2)
-			}
-			return cp
-		default:
-			return val
-		}
-	}
-	out := walk(args).(map[string]any)
-	return out, changed
+var genericSecretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}\b`),
+	regexp.MustCompile(`\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{16,}\b`),
+	regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b`),
+	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
+	regexp.MustCompile(`\bAIza[0-9A-Za-z_\-]{30,}\b`),
+	regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9\-]{16,}\b`),
 }
 
 // IsProtectedStoragePath reports whether targetPath resolves to a sensitive host
@@ -157,7 +42,6 @@ func IsProtectedStoragePath(cwd, sessionsDir, targetPath string) bool {
 	norm := strings.ToLower(filepath.ToSlash(abs))
 	base := strings.ToLower(filepath.Base(abs))
 
-	// Block any .xgbot/config.toml or .xgbot/secrets* or .xgbot/api-tokens* file.
 	if strings.Contains(norm, "/.xgbot/") || strings.HasSuffix(norm, "/.xgbot") {
 		if base == "config.toml" || strings.HasPrefix(base, "secrets") || strings.HasPrefix(base, "api-tokens") {
 			return true
@@ -199,10 +83,47 @@ func CommandTargetsProtectedStorage(cmd string) bool {
 }
 
 // RedactSecrets masks configured provider API keys (plaintext, JSON-escaped, and
-// URL-encoded) plus generic sk-*/ghp_*/AKIA/AIza/xox*-/Bearer tokens from outbound tool text
-// using Go 1.28 AVX2 SIMD pre-filtering with zero-alloc fast paths.
+// URL-encoded) plus generic sk-*/ghp_*/AKIA/AIza/xox*-/Bearer tokens using Go stdlib.
 func RedactSecrets(text string, secrets []string) string {
-	return simdaccel.RedactSecrets(text, secrets)
+	if text == "" {
+		return text
+	}
+	out := text
+	for _, raw := range secrets {
+		s := strings.TrimSpace(raw)
+		if len(s) < 8 {
+			continue
+		}
+		if strings.Contains(out, s) {
+			out = strings.ReplaceAll(out, s, secretRedactedToken)
+		}
+		if esc := url.QueryEscape(s); esc != s && strings.Contains(out, esc) {
+			out = strings.ReplaceAll(out, esc, secretRedactedToken)
+		}
+	}
+	// Fast-path check before running regexes on clean tool outputs.
+	hasCandidate := strings.Contains(out, "sk-") ||
+		strings.Contains(out, "ghp_") ||
+		strings.Contains(out, "gho_") ||
+		strings.Contains(out, "ghu_") ||
+		strings.Contains(out, "ghs_") ||
+		strings.Contains(out, "ghr_") ||
+		strings.Contains(out, "AKIA") ||
+		strings.Contains(out, "AIza") ||
+		strings.Contains(out, "xox") ||
+		strings.Contains(strings.ToLower(out), "bearer ")
+	if !hasCandidate {
+		return out
+	}
+	for _, re := range genericSecretPatterns {
+		out = re.ReplaceAllStringFunc(out, func(m string) string {
+			if strings.HasPrefix(strings.ToLower(m), "bearer ") {
+				return "Bearer " + secretRedactedToken
+			}
+			return secretRedactedToken
+		})
+	}
+	return out
 }
 
 // collectActiveSecrets gathers currently configured plaintext API keys for output redaction.
