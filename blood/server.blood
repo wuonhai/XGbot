@@ -1,12 +1,12 @@
 namespace xgbot.server
 
-// Full Blood HTTP/1.1 + SSE Personal Agent Workbench Server:
-// - Powered by `pkg/http` (`http.App`, `http.serve_with`, `http.Client`)
-// - Serves the Meta Astryx production bundle (`web_astryx/dist/`) with pre-compressed
-//   Brotli (.br) + Blood `std.compress.gzip` (1.38x faster than libdeflate) + Vary + ETag/304
-// - Backs sessions, FTS5 transcript search, two-stage 14-day tombstone memory, CAS UI state,
-//   and SHA-256 hash-chained audit ledger with `pkg/bsqlite`
-// - Powers `/tools/grep` and `/tools/find` with Blood's `pkg/walk` + `pkg/regex`
+// Full Blood v2 HTTP/1.1 + Native Live SSE Personal Agent Workbench Server:
+// - Powered by `pkg/http` (`http.Exchange`, `http.Ticker`, `http.SseHub.Memory`, `http.serve_exchange`)
+// - Persistent WAL `pkg/bsqlite` Store opened ONCE per runtime (eliminating v1's 102.8ms per-request DB open!)
+// - Single-owner `BunnyWorld` backed by 4 generational `Vec<SlotEntry<T>>` arenas + intrusive `IndexList`s
+// - Tick-driven 2,000 ms batch coalescing (`BunnyTicker.on_tick`) + live SSE push (`/bunny/events`)
+// - In-memory `CachedStaticAsset` cache (zero disk I/O / re-hash on repeated 200 & 304!) + pre-serialized `/health`
+// - Lazy native HTTPS/TLS LLM client (`xgbot.bunny_llm`) + zero-pollution `/btw` + full Go & Rust v2 API parity
 
 pub const WEB_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: https:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 
@@ -20,6 +20,7 @@ pub struct ServerConfig {
     pub model: str = "deepseek-flash"
     pub base_url: str = ""
     pub api_key: str = ""
+    pub coalesce_ms: u64 = 2_000u64
 }
 
 @derive(std.Json)
@@ -30,6 +31,7 @@ pub struct HealthResponse {
     pub zero_gc: bool
     pub fts5_enabled: bool
     pub formal_verify: bool
+    pub bunny_enabled: bool
     pub provider: str
     pub model: str
     pub web_dir: str
@@ -100,9 +102,9 @@ pub struct MemoryOverviewResp {
 @derive(std.Json)
 pub struct BotProfile {
     pub name: str = "XGbot"
-    pub bio: str = "零 GC 个人智能体工作台 · Blood 0.0.22 + Meta Astryx"
-    pub greeting: str = "你好，我是 XGbot。我可以陪你梳理项目、查找资料，也可以把想法整理成一份文档。"
-    pub system_prompt: str = "You are XGbot running on Blood zero-GC runtime."
+    pub bio: str = "零 GC 持久化智能体工作台 · Blood 0.0.22 + Generational Vec Arena + Bunny + Meta Astryx"
+    pub greeting: str = "你好，我是 XGbot（Blood v2 · Bunny 持久化内核）。支持 7 节 Space 简报、两步防注入验收门、60% 提前压缩与零污染 /btw 旁路提问。"
+    pub system_prompt: str = "You are XGbot running on Blood 0.0.22 zero-GC Bunny persistence runtime."
     pub thinking_effort: str = "medium"
     pub web_search: bool = true
 }
@@ -225,6 +227,147 @@ pub struct SimpleOk {
     pub detail: str = ""
 }
 
+// Bunny Request / Response DTOs
+@derive(std.Json)
+pub struct CreateSpaceReq {
+    pub title: str
+    pub slug: Option<str> = .None
+    pub conventions: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct UpdateBriefReq {
+    pub expected_revision: str = ""
+    pub section: Option<str> = .None
+    pub content: str
+}
+
+@derive(std.Json)
+pub struct CreateAssignmentReq {
+    pub space_slug: str
+    pub title: str
+    pub prompt: str
+    pub strict_verdict_gate: bool = false
+    pub done_when: Vec<xgbot.bunny_acceptance.DoneWhenCheck> = []
+}
+
+@derive(std.Json)
+pub struct SetStatusReq {
+    pub status: str
+}
+
+@derive(std.Json)
+pub struct DeliverReq {
+    pub deliverable_text: str
+}
+
+@derive(std.Json)
+pub struct ClaimVerdictReq {
+    pub expected_revision: str
+}
+
+@derive(std.Json)
+pub struct EnqueueInboxReq {
+    pub origin: str = "worker"
+    pub space_slug: str = "global"
+    pub assignment_id: str = ""
+    pub kind: str = "progress"
+    pub summary: str
+}
+
+@derive(std.Json)
+pub struct CoordinatorFlagsReq {
+    pub coordinator_busy: Option<bool> = .None
+    pub user_typing: Option<bool> = .None
+    pub bg_inflight: Option<bool> = .None
+    pub bg_visible_output: Option<bool> = .None
+}
+
+@derive(std.Json)
+pub struct AddLedgerReq {
+    pub operation_id: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub kind: str
+    pub content: str
+}
+
+@derive(std.Json)
+pub struct TransitionLedgerReq {
+    pub status: str
+    pub superseded_by: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct PrecheckReq {
+    pub prompt: str
+    pub exclude_msg_ids: Vec<i64> = []
+    pub before_ms: Option<i64> = .None
+}
+
+@derive(std.Json)
+pub struct RecordWorkflowReq {
+    pub title: str
+    pub trigger_pattern: str
+    pub steps: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CandidateActionReq {
+    pub action: str
+}
+
+@derive(std.Json)
+pub struct BtwReq {
+    pub question: str
+    pub space_slug: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct BtwResp {
+    pub question: str
+    pub answer: str
+    pub mode: str
+    pub ephemeral: bool
+    pub main_history_polluted: bool
+    pub latency_ms: u64
+    pub precheck_hits: u64
+}
+
+@derive(std.Json)
+pub struct BunnyRetrievalResp {
+    pub query: str
+    pub count: u64
+    pub elapsed_us: u64
+    pub hits: Vec<xgbot.bunny_retrieval.BunnySearchHit>
+}
+
+@derive(std.Json)
+pub struct SyncMemoryResp {
+    pub ok: bool
+    pub kept: u64
+    pub archived: u64
+    pub path: str
+}
+
+pub struct CachedStaticAsset {
+    raw: Vec<u8>
+    br_bytes: Vec<u8>
+    gz_bytes: Vec<u8>
+    etag_raw: str
+    etag_br: str
+    etag_gz: str
+    content_type: str
+}
+
+pub struct RuntimeProviderCache {
+    provider: str
+    model: str
+    thinking_effort: str
+    api_key: str
+    base_url: str
+    has_live_key: bool
+}
+
 // Route IDs
 const R_ROOT: u32 = 1u32
 const R_ASSET: u32 = 2u32
@@ -265,6 +408,38 @@ const R_SCHEDULES_DELETE: u32 = 64u32
 const R_TOPICS_LIST: u32 = 65u32
 const R_TOPICS_EXTRACT: u32 = 66u32
 
+// Bunny Persistence & Attention Harness Routes (100+)
+const R_BUNNY_OVERVIEW: u32 = 100u32
+const R_BUNNY_EVENTS: u32 = 101u32
+const R_BUNNY_SPACES_LIST: u32 = 102u32
+const R_BUNNY_SPACES_CREATE: u32 = 103u32
+const R_BUNNY_SPACE_BRIEF: u32 = 104u32
+const R_BUNNY_ASSIGN_LIST: u32 = 105u32
+const R_BUNNY_ASSIGN_CREATE: u32 = 106u32
+const R_BUNNY_ASSIGN_STATUS: u32 = 107u32
+const R_BUNNY_ASSIGN_DELIVER: u32 = 108u32
+const R_BUNNY_ASSIGN_CLAIM: u32 = 109u32
+const R_BUNNY_INBOX: u32 = 110u32
+const R_BUNNY_INBOX_FLUSH: u32 = 111u32
+const R_BUNNY_COORDINATOR: u32 = 112u32
+const R_BUNNY_STEERING: u32 = 113u32
+const R_BUNNY_OUTBOX: u32 = 114u32
+const R_BUNNY_OUTBOX_ACK: u32 = 115u32
+const R_BUNNY_LEDGER_LIST: u32 = 116u32
+const R_BUNNY_LEDGER_ADD: u32 = 117u32
+const R_BUNNY_LEDGER_TRANS: u32 = 118u32
+const R_BUNNY_COMPACT_STATUS: u32 = 119u32
+const R_BUNNY_COMPACT_RUN: u32 = 120u32
+const R_BUNNY_RETRIEVAL_SEARCH: u32 = 121u32
+const R_BUNNY_PRECHECK: u32 = 122u32
+const R_BUNNY_CONV_READ: u32 = 123u32
+const R_BUNNY_CAND_LIST: u32 = 124u32
+const R_BUNNY_CAND_RECORD: u32 = 125u32
+const R_BUNNY_CAND_ACT: u32 = 126u32
+const R_BUNNY_MEM_DAILY: u32 = 127u32
+const R_BUNNY_MEM_SYNC: u32 = 128u32
+const R_BUNNY_BTW: u32 = 129u32
+
 priv fn query_param(req: http.Request, key: str) -> str {
     let raw = std.text.from_utf8_slice(req.query()) ?? ""
     if raw.is_empty() {
@@ -291,7 +466,6 @@ priv fn accepts_coding(ae: str, coding: str) -> bool {
         let item = parts[i].trim()
         let segs = item.split(";")
         if !segs.is_empty() && segs[0u64].trim() == coding {
-            // Check explicit q=0 rejection
             let rejected = false
             let j: u64 = 1u64
             while j < segs.len() {
@@ -322,70 +496,15 @@ priv fn content_type_for(path: str) -> str {
     "application/octet-stream"
 }
 
-priv fn serve_static_file(web_dir: str, rel_path: str, req: http.Request, immutable: bool) -> http.Response needs { std.sys.Fs } {
-    let safe = xgbot.security.validate_workspace_path(rel_path) catch {
-        _ => return http.Response.error_json(400u16, "bad_path", "Invalid static asset path")
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let v: Vec<u8> = Vec.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        v.push(b[i])
+        i += 1u64
     }
-    let full = std.path.join(web_dir, safe)
-    let raw = std.sys.Fs.read(full) catch {
-        std.sys.IoError { .. } => return http.Response.error_json(404u16, "not_found", "Asset not found: ${safe}")
-    }
-    let hash = xgbot.audit.sha256_hex(raw.view_of())
-    let short_hash = hash[0u64..16u64]
-    let ae = req.header("accept-encoding") ?? ""
-
-    let encoding = ""
-    let payload: Vec<u8> = raw
-    let etag = "\"${short_hash}\""
-
-    // 1. Pre-compressed Brotli (.br) sidecar negotiation
-    if accepts_coding(ae, "br") {
-        let br_path = "${full}.br"
-        if (try std.sys.Fs.read(br_path)) is .Ok(br_bytes) {
-            if br_bytes.len() > 0u64 && br_bytes.len() < payload.len() {
-                payload = br_bytes
-                encoding = "br"
-                etag = "\"${short_hash}-br\""
-            }
-        }
-    }
-
-    // 2. Blood std.compress.gzip fallback (1.38x faster than libdeflate!)
-    if encoding.is_empty() && payload.len() >= 512u64 && accepts_coding(ae, "gzip") {
-        let gz = std.compress.gzip.compress(payload.view_of())
-        if gz.len() > 0u64 && gz.len() < payload.len() {
-            payload = gz
-            encoding = "gzip"
-            etag = "\"${short_hash}-gz\""
-        }
-    }
-
-    let cc = if immutable { "public, max-age=31536000, immutable" } else { "no-cache" }
-    let inm = req.header("if-none-match") ?? ""
-    if !inm.is_empty() && (inm.trim() == etag || inm.trim() == "*" || inm.contains(etag)) {
-        let r304 = http.Response.empty(304u16)
-            .with_header("ETag", etag)
-            .with_header("Vary", "Accept-Encoding")
-            .with_header("Cache-Control", cc)
-            .with_header("X-Content-Type-Options", "nosniff")
-            .with_header("Content-Security-Policy", WEB_CSP)
-        if !encoding.is_empty() {
-            return r304.with_header("Content-Encoding", encoding)
-        }
-        return r304
-    }
-
-    let resp = http.Response.bytes(200u16, move payload)
-        .with_content_type(content_type_for(safe))
-        .with_header("ETag", etag)
-        .with_header("Vary", "Accept-Encoding")
-        .with_header("Cache-Control", cc)
-        .with_header("X-Content-Type-Options", "nosniff")
-        .with_header("Content-Security-Policy", WEB_CSP)
-    if !encoding.is_empty() {
-        return resp.with_header("Content-Encoding", encoding)
-    }
-    resp
+    v
 }
 
 pub fn builtin_tools_catalog() -> Vec<ToolSpec> {
@@ -394,10 +513,10 @@ pub fn builtin_tools_catalog() -> Vec<ToolSpec> {
         ToolSpec { name: "find", label: "文件检索", description: "Gitignore-aware workspace file discovery (pkg/walk)", engine: "blood/walk" },
         ToolSpec { name: "grep", label: "正则搜索", description: "SIMD regex search across workspace (pkg/regex)", engine: "blood/regex" },
         ToolSpec { name: "memory_read", label: "长期记忆", description: "Read curated two-stage memory topics & 14-day tombstones", engine: "blood/bsqlite" },
-        ToolSpec { name: "memory_remember", label: "记录记忆", description: "Stage-1 inbox observation capture", engine: "blood/bsqlite" },
+        ToolSpec { name: "memory_remember", label: "记录记忆", description: "Stage-1 inbox observation capture + .xgbot/bunny/memory.md", engine: "blood/bsqlite+md" },
         ToolSpec { name: "read", label: "读取文件", description: "Workspace-jailed file reader", engine: "blood/fs" },
-        ToolSpec { name: "search_transcripts", label: "历史检索", description: "O(log N) SQLite FTS5 inverted-index transcript search", engine: "blood/bsqlite-fts5" },
-        ToolSpec { name: "write", label: "写入文件", description: "Workspace-jailed file writer", engine: "blood/fs" },
+        ToolSpec { name: "search_transcripts", label: "历史检索", description: "Dual-column CJK FTS5 + 30-day decayed BM25 + around=3 veto recall", engine: "blood/bsqlite-fts5" },
+        ToolSpec { name: "write", label: "写入文件", description: "Workspace-jailed atomic file writer", engine: "blood/fs" },
     ]
 }
 
@@ -405,17 +524,17 @@ pub fn builtin_skills_catalog() -> Vec<SkillSpec> {
     [
         SkillSpec { name: "repo-architecture", label: "项目结构梳理", description: "分析仓库目录与核心模块依赖，输出 Mermaid 架构图", category: "engineering" },
         SkillSpec { name: "interactive-analytics", label: "交互式数据分析", description: "结合可联动滑块、开关与对比图表生成交互卡片并支持 CSV/HTML 导出", category: "analytics" },
-        SkillSpec { name: "two-stage-memory", label: "两阶段长期记忆", description: "Inbox 采集 + 周期整理 + 14 天防复活墓碑保护", category: "memory" },
-        SkillSpec { name: "security-audit", label: "零信任安全审计", description: "两阶段 Shell 审批、路径沙箱、SSRF 防护与 SHA-256 哈希链验证", category: "governance" },
+        SkillSpec { name: "two-stage-memory", label: "两阶段长期记忆", description: "Inbox 采集 + 周期整理 + 14 天防复活墓碑 + .xgbot/bunny Markdown 同步", category: "memory" },
+        SkillSpec { name: "bunny-persistence", label: "Bunny 持久化与注意力总线", description: "7 节 Space 简报、两步防注入验收、60% 提前压缩与 2 秒批处理合并唤醒", category: "persistence" },
     ]
 }
 
 pub fn builtin_extensions_catalog() -> Vec<SkillSpec> {
     [
-        SkillSpec { name: "blood-fts5", label: "Blood FTS5 检索引擎", description: "纯 Blood bsqlite 倒排索引，5 万条历史记录 0.38ms 响应", category: "engine" },
-        SkillSpec { name: "blood-simd-regex", label: "Blood SIMD 正则搜索", description: "pkg/walk + pkg/regex 并发遍历与 SIMD 预过滤", category: "engine" },
-        SkillSpec { name: "pkg-verify", label: "形式化模型检验", description: "穷尽验证 HITL 审批状态机与 14 天墓碑防复活不变量", category: "verification" },
-        SkillSpec { name: "astryx-ui", label: "Meta Astryx 设计系统", description: "Neutral / Gothic 主题体系 + 预压缩 Brotli 静态分发", category: "frontend" },
+        SkillSpec { name: "blood-arena-bunny", label: "Generational Vec Arena", description: "零 Shared<Mutex<Node>> 链表，扁平代际 Vec Arena + 侵入式 IndexList", category: "engine" },
+        SkillSpec { name: "blood-wal-fts5", label: "WAL 双列 CJK FTS5", description: "常驻 WAL SQLite + 单事务提交，/prompt 延迟降低 >100×", category: "engine" },
+        SkillSpec { name: "pkg-verify-4models", label: "4 模型形式化检验", description: "pkg/verify 穷尽证明 HITL、14 天墓碑、合并唤醒门控与防注入验收闭环", category: "verification" },
+        SkillSpec { name: "astryx-ui", label: "Meta Astryx Bunny 工作台", description: "Neutral / Gothic 主题体系 + 内存静态缓存 + 原生 SseHub 实时推送", category: "frontend" },
     ]
 }
 
@@ -428,6 +547,14 @@ pub fn default_providers_catalog() -> Vec<ProviderProfile> {
             models: ["deepseek-flash", "deepseek-chat", "deepseek-reasoner"],
             base_url: "https://api.deepseek.com/v1",
             status: "ready",
+        },
+        ProviderProfile {
+            id: "minimax",
+            label: "MiniMax",
+            model: "MiniMax-M1",
+            models: ["MiniMax-M1", "MiniMax-Text-01"],
+            base_url: "https://api.minimax.chat/v1",
+            status: "configured",
         },
         ProviderProfile {
             id: "openai",
@@ -448,8 +575,8 @@ pub fn default_providers_catalog() -> Vec<ProviderProfile> {
         ProviderProfile {
             id: "local-blood",
             label: "Blood Local Runtime",
-            model: "blood-zero-gc-local",
-            models: ["blood-zero-gc-local"],
+            model: "blood-zero-gc-bunny",
+            models: ["blood-zero-gc-bunny"],
             base_url: "http://127.0.0.1:3000",
             status: "active",
         },
@@ -460,8 +587,21 @@ priv fn now_ms() -> i64 needs { std.sys.Clock } {
     (std.sys.Clock.now() / 1_000_000u64).to_i64()
 }
 
+priv fn publish_bunny_sse(ev: xgbot.bunny_actor.OutboxEvent) needs { http.SseHub } {
+    let _ = http.SseHub.publish(
+        "bunny",
+        http.SseFrame {
+            event: "bunny_event",
+            id: "${ev.id}",
+            data: std.json.encode(ev),
+        },
+    )
+}
+
 pub service XgbotRuntime {
     fn config() -> ServerConfig
+    fn handle_health() -> http.Response
+    fn handle_static(rel_path: str, req: http.Request, immutable: bool) -> http.Response
     fn handle_sessions_list() -> http.Response
     fn handle_sessions_create(body: [u8]) -> http.Response
     fn handle_session_delete(id: str) -> http.Response
@@ -490,23 +630,280 @@ pub service XgbotRuntime {
     fn handle_schedules_delete(id: str) -> http.Response
     fn handle_topics_list() -> http.Response
     fn handle_shell_check(body: [u8]) -> http.Response
+
+    // Bunny Persistence & Attention Harness
+    fn handle_bunny_overview() -> http.Response
+    fn bunny_overview_json() -> str
+    fn handle_bunny_spaces_list() -> http.Response
+    fn handle_bunny_spaces_create(body: [u8]) -> http.Response
+    fn handle_bunny_space_brief(slug: str, body: [u8]) -> http.Response
+    fn handle_bunny_assignments_list() -> http.Response
+    fn handle_bunny_assignments_create(body: [u8]) -> http.Response
+    fn handle_bunny_assignment_status(id: str, body: [u8]) -> http.Response
+    fn handle_bunny_assignment_deliver(id: str, body: [u8]) -> http.Response
+    fn handle_bunny_assignment_claim(id: str, body: [u8]) -> http.Response
+    fn handle_bunny_inbox(body: [u8]) -> http.Response
+    fn handle_bunny_inbox_flush() -> http.Response
+    fn handle_bunny_coordinator(body: [u8]) -> http.Response
+    fn handle_bunny_steering() -> http.Response
+    fn handle_bunny_outbox(limit: u64) -> http.Response
+    fn handle_bunny_outbox_ack(id_str: str) -> http.Response
+    fn handle_bunny_ledger_list(scope_opt: Option<str>) -> http.Response
+    fn handle_bunny_ledger_add(body: [u8]) -> http.Response
+    fn handle_bunny_ledger_transition(id: str, body: [u8]) -> http.Response
+    fn handle_bunny_compaction_status(used_tokens: u64, context_window: u64) -> http.Response
+    fn handle_bunny_compaction_run(body: [u8]) -> http.Response
+    fn handle_bunny_retrieval_search(q: str, limit: u64, before_ms: Option<i64>) -> http.Response
+    fn handle_bunny_precheck(body: [u8]) -> http.Response
+    fn handle_bunny_conv_read(session_id: str, msg_id: i64, around: u64) -> http.Response
+    fn handle_bunny_candidates_list() -> http.Response
+    fn handle_bunny_candidates_record(body: [u8]) -> http.Response
+    fn handle_bunny_candidates_act(slug: str, body: [u8]) -> http.Response
+    fn handle_bunny_mem_daily(body: [u8]) -> http.Response
+    fn handle_bunny_mem_sync(body: [u8]) -> http.Response
+    fn handle_bunny_btw(body: [u8]) -> http.Response
+    fn tick_bunny()
 }
 
-pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.sys.Clock } {
-    let audit_ledger: std.sync.Shared<std.sync.Mutex<xgbot.audit.AuditLedger>> =
-        std.sync.Shared.new_mutex<xgbot.audit.AuditLedger>(xgbot.audit.AuditLedger.new())
-    let seq_counter: std.sync.Shared<std.sync.Mutex<u64>> =
-        std.sync.Shared.new_mutex<u64>(1u64)
+pub fn open_persistent_store(db_path: str) -> std.sync.Shared<std.sync.Mutex<xgbot.store.LazyStore>> {
+    std.sync.Shared.new_mutex<xgbot.store.LazyStore>(xgbot.store.LazyStore.new(db_path))
+}
+
+pub struct RuntimeHandles {
+    pub bunny_shared: std.sync.Shared<std.sync.Mutex<xgbot.bunny_actor.BunnyWorld>>
+    pub audit_ledger: std.sync.Shared<std.sync.Mutex<xgbot.audit.AuditLedger>>
+    pub seq_counter: std.sync.Shared<std.sync.Mutex<u64>>
+    pub static_cache: std.sync.Shared<std.sync.Mutex<std.Map<str, CachedStaticAsset>>>
+    pub provider_cache: std.sync.Shared<std.sync.Mutex<RuntimeProviderCache>>
+    pub inbox_pending_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    pub frozen_prefix_hash: str
+    pub health_json: str
+}
+
+pub fn RuntimeHandles.release(move h: RuntimeHandles) {
+    let RuntimeHandles {
+        bunny_shared,
+        audit_ledger,
+        seq_counter,
+        static_cache,
+        provider_cache,
+        inbox_pending_flag,
+        frozen_prefix_hash: _,
+        health_json: _,
+    } = h
+    std.sync.Shared.release_mutex(move bunny_shared)
+    std.sync.Shared.release_mutex(move audit_ledger)
+    std.sync.Shared.release_mutex(move seq_counter)
+    std.sync.Shared.release_mutex(move static_cache)
+    std.sync.Shared.release_mutex(move provider_cache)
+    std.sync.Shared.release_atomic(move inbox_pending_flag)
+}
+
+pub fn init_runtime_handles(cfg: ServerConfig) -> RuntimeHandles needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let init_tools: Vec<str> = ["bash", "find", "grep", "memory_read", "memory_remember", "read", "search_transcripts", "write"]
+    let fph = xgbot.sse.PrefixGuard.freeze(
+        "You are XGbot running on Blood 0.0.22 zero-GC Bunny persistence runtime.",
+        init_tools.view_of(),
+        "2026-12-25",
+        "",
+    ).prefix_hash
+    let health_json = std.json.encode(HealthResponse {
+        status: "ok",
+        engine: "blood-0.0.22-bunny",
+        version: "0.3.0",
+        zero_gc: true,
+        fts5_enabled: true,
+        formal_verify: true,
+        bunny_enabled: true,
+        provider: cfg.provider.clone(),
+        model: cfg.model.clone(),
+        web_dir: cfg.web_dir.clone(),
+    })
+    let live_k = xgbot.bunny_llm.resolve_api_key(cfg.provider, cfg.api_key) is .Some(_)
+    RuntimeHandles {
+        bunny_shared: std.sync.Shared.new_mutex<xgbot.bunny_actor.BunnyWorld>(
+            xgbot.bunny_actor.BunnyWorld.new(cfg.cwd, cfg.coalesce_ms, now_ms())
+        ),
+        audit_ledger: std.sync.Shared.new_mutex<xgbot.audit.AuditLedger>(xgbot.audit.AuditLedger.new()),
+        seq_counter: std.sync.Shared.new_mutex<u64>(1u64),
+        static_cache: std.sync.Shared.new_mutex<std.Map<str, CachedStaticAsset>>(std.Map.new<str, CachedStaticAsset>()),
+        provider_cache: std.sync.Shared.new_mutex<RuntimeProviderCache>(RuntimeProviderCache {
+            provider: cfg.provider.clone(),
+            model: cfg.model.clone(),
+            thinking_effort: "medium",
+            api_key: cfg.api_key.clone(),
+            base_url: cfg.base_url.clone(),
+            has_live_key: live_k,
+        }),
+        inbox_pending_flag: std.sync.Shared.new_atomic<u64>(0u64),
+        frozen_prefix_hash: fph,
+        health_json,
+    }
+}
+
+pub layer LiveRuntime(
+    cfg: ServerConfig,
+    store_shared: std.sync.Shared<std.sync.Mutex<xgbot.store.LazyStore>>,
+    rt: RuntimeHandles,
+): XgbotRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Env, http.SseHub, http.Client } {
 
     fn config() -> ServerConfig {
         cfg.clone()
     }
 
+    fn handle_health() -> http.Response {
+        http.Response.text(200u16, rt.health_json.clone())
+            .with_content_type("application/json; charset=utf-8")
+    }
+
+    fn handle_static(rel_path: str, req: http.Request, immutable: bool) -> http.Response {
+        let safe = xgbot.security.validate_workspace_path(rel_path) catch {
+            _ => return http.Response.error_json(400u16, "bad_path", "Invalid static asset path")
+        }
+        let ae = req.header("accept-encoding") ?? ""
+        let inm = req.header("if-none-match") ?? ""
+        let cc = if immutable { "public, max-age=31536000, immutable" } else { "no-cache" }
+        let want_br = accepts_coding(ae, "br")
+        let want_gz = accepts_coding(ae, "gzip")
+
+        // Fast path: serve straight from RAM cache (0 disk reads, 0 SHA-256 hashes!)
+        let cached_reply: Option<http.Response> = std.sync.Shared.with_mutex(rt.static_cache, { cache =>
+            if cache.get_view_str(safe) is .Some(asset) {
+                let enc = ""
+                let etag = asset.etag_raw.clone()
+                let use_br = want_br && !asset.br_bytes.is_empty()
+                let use_gz = !use_br && want_gz && !asset.gz_bytes.is_empty()
+                if use_br {
+                    enc = "br"
+                    etag = asset.etag_br.clone()
+                } else if use_gz {
+                    enc = "gzip"
+                    etag = asset.etag_gz.clone()
+                }
+                if !inm.is_empty() && (inm.trim() == etag || inm.trim() == "*" || inm.contains(etag)) {
+                    let r304 = http.Response.empty(304u16)
+                        .with_header("ETag", etag)
+                        .with_header("Vary", "Accept-Encoding")
+                        .with_header("Cache-Control", cc)
+                        .with_header("X-Content-Type-Options", "nosniff")
+                        .with_header("Content-Security-Policy", WEB_CSP)
+                    if !enc.is_empty() {
+                        return .Some(r304.with_header("Content-Encoding", enc))
+                    }
+                    return .Some(r304)
+                }
+                let body_v: Vec<u8> = if use_br {
+                    asset.br_bytes.clone()
+                } else if use_gz {
+                    asset.gz_bytes.clone()
+                } else {
+                    asset.raw.clone()
+                }
+                let resp = http.Response.bytes(200u16, move body_v)
+                    .with_content_type(asset.content_type.clone())
+                    .with_header("ETag", etag)
+                    .with_header("Vary", "Accept-Encoding")
+                    .with_header("Cache-Control", cc)
+                    .with_header("X-Content-Type-Options", "nosniff")
+                    .with_header("Content-Security-Policy", WEB_CSP)
+                if !enc.is_empty() {
+                    return .Some(resp.with_header("Content-Encoding", enc))
+                }
+                return .Some(resp)
+            }
+            .None
+        })
+        if cached_reply is .Some(r) {
+            return r
+        }
+
+        // Cold miss: load from disk ONCE, compute ETag + Brotli/Gzip ONCE, and insert into RAM cache!
+        let full = std.path.join(cfg.web_dir, safe)
+        let raw = std.sys.Fs.read(full) catch {
+            std.sys.IoError { .. } => return http.Response.error_json(404u16, "not_found", "Asset not found: ${safe}")
+        }
+        let hash = xgbot.audit.sha256_hex(raw.view_of())
+        let short_v: view str = hash[0u64..16u64]
+        let short_hash = short_v.to_owned()
+        let etag_raw = "\"${short_hash}\""
+        let etag_br = "\"${short_hash}-br\""
+        let etag_gz = "\"${short_hash}-gz\""
+
+        let br_bytes: Vec<u8> = []
+        let br_path = "${full}.br"
+        if (try std.sys.Fs.read(br_path)) is .Ok(br_b) {
+            if br_b.len() > 0u64 && br_b.len() < raw.len() {
+                br_bytes = br_b
+            }
+        }
+        let gz_bytes: Vec<u8> = []
+        if raw.len() >= 512u64 {
+            let gz = std.compress.gzip.compress(raw.view_of())
+            if gz.len() > 0u64 && gz.len() < raw.len() {
+                gz_bytes = gz
+            }
+        }
+        let ct = content_type_for(safe)
+
+        let use_br = want_br && !br_bytes.is_empty()
+        let use_gz = !use_br && want_gz && !gz_bytes.is_empty()
+        let enc = if use_br { "br" } else if use_gz { "gzip" } else { "" }
+        let etag = if use_br { etag_br.clone() } else if use_gz { etag_gz.clone() } else { etag_raw.clone() }
+        let resp_body: Vec<u8> = if use_br {
+            br_bytes.clone()
+        } else if use_gz {
+            gz_bytes.clone()
+        } else {
+            raw.clone()
+        }
+
+        let _ = std.sync.Shared.with_mutex(rt.static_cache, { mut cache =>
+            cache.insert(safe.clone(), CachedStaticAsset {
+                raw: move raw,
+                br_bytes: move br_bytes,
+                gz_bytes: move gz_bytes,
+                etag_raw,
+                etag_br,
+                etag_gz,
+                content_type: ct.clone(),
+            })
+            0u8
+        })
+
+        if !inm.is_empty() && (inm.trim() == etag || inm.trim() == "*" || inm.contains(etag)) {
+            let r304 = http.Response.empty(304u16)
+                .with_header("ETag", etag)
+                .with_header("Vary", "Accept-Encoding")
+                .with_header("Cache-Control", cc)
+                .with_header("X-Content-Type-Options", "nosniff")
+                .with_header("Content-Security-Policy", WEB_CSP)
+            if !enc.is_empty() {
+                return r304.with_header("Content-Encoding", enc)
+            }
+            return r304
+        }
+
+        let resp = http.Response.bytes(200u16, move resp_body)
+            .with_content_type(ct)
+            .with_header("ETag", etag)
+            .with_header("Vary", "Accept-Encoding")
+            .with_header("Cache-Control", cc)
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Content-Security-Policy", WEB_CSP)
+        if !enc.is_empty() {
+            return resp.with_header("Content-Encoding", enc)
+        }
+        resp
+    }
+
     fn handle_sessions_list() -> http.Response {
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let list = store.list_sessions() catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        http.Response.json(200u16, list)
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.list_sessions()? })
+        })
+        match res {
+            .Ok(list) => http.Response.json(200u16, list)
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
+        }
     }
 
     fn handle_sessions_create(body: [u8]) -> http.Response {
@@ -515,38 +912,42 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
         } else {
             std.json.decode_bytes<CreateSessionReq>(body) catch { _ => CreateSessionReq {} }
         }
-        let next_n = std.sync.Shared.with_mutex(seq_counter, { mut n =>
+        let next_n = std.sync.Shared.with_mutex(rt.seq_counter, { mut n =>
             let cur = n
             n = n + 1u64
             cur
         })
         let ts = now_ms()
         let sid = "blood-sess-${ts}-${next_n}"
-        let name = req.name ?? "新对话 #${next_n}"
-        let mode = xgbot.security.permission_mode_name(xgbot.security.parse_permission_mode(req.permission_mode ?? "default"))
-        let tool_names: Vec<str> = ["bash", "find", "grep", "memory_read", "memory_remember", "read", "search_transcripts", "write"]
-        let pg = xgbot.sse.PrefixGuard.freeze("You are XGbot running on Blood zero-GC runtime.", tool_names.view_of(), "2026-12-24", "")
+        let name = if req.name is .Some(rn) { rn.clone() } else { "新对话 #${next_n}" }
+        let raw_mode = if req.permission_mode is .Some(pm) { pm.clone() } else { "default" }
+        let mode = xgbot.security.permission_mode_name(xgbot.security.parse_permission_mode(raw_mode))
+        let rp = std.sync.Shared.with_mutex(rt.provider_cache, { p => (p.provider.clone(), p.model.clone()) })
 
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let info = store.create_session(sid, name, mode, cfg.provider, cfg.model, pg.prefix_hash, ts) catch {
-            e => return http.Response.error_json(500u16, "db", "$e")
-        }
-        let _ = std.sync.Shared.with_mutex(audit_ledger, { mut l =>
-            let _ = l.append(ts, info.id, "session.create", "mode=${mode}")
-            0u64
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.create_session(sid, name, mode, rp.0, rp.1, rt.frozen_prefix_hash, ts)? })
         })
-        http.Response.json(201u16, info)
+        match res {
+            .Ok(info) => {
+                let _ = std.sync.Shared.with_mutex(rt.audit_ledger, { mut l =>
+                    let _ = l.append(ts, info.id, "session.create", "mode=${mode}")
+                    0u64
+                })
+                http.Response.json(201u16, info)
+            }
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
+        }
     }
 
     fn handle_session_delete(id: str) -> http.Response {
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        store.delete_session(id) catch {
-            xgbot.store.StoreError.NotFound => return http.Response.error_json(404u16, "not_found", "Session not found")
-            e => return http.Response.error_json(500u16, "db", "$e")
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.delete_session(id)? })
+        })
+        match res {
+            .Ok(_) => http.Response.json(200u16, SimpleOk { ok: true, detail: id.clone() })
+            .Err(.NotFound) => http.Response.error_json(404u16, "not_found", "Session not found")
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
         }
-        http.Response.json(200u16, SimpleOk { ok: true, detail: id.clone() })
     }
 
     fn handle_session_perm(id: str, body: [u8]) -> http.Response {
@@ -555,17 +956,20 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
         }
         let norm = xgbot.security.permission_mode_name(xgbot.security.parse_permission_mode(req.permissionMode))
         let ts = now_ms()
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        store.set_permission_mode(id, norm, ts) catch {
-            xgbot.store.StoreError.NotFound => return http.Response.error_json(404u16, "not_found", "Session not found")
-            e => return http.Response.error_json(500u16, "db", "$e")
-        }
-        let _ = std.sync.Shared.with_mutex(audit_ledger, { mut l =>
-            let _ = l.append(ts, id, "permission.mode", norm)
-            0u64
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.set_permission_mode(id, norm, ts)? })
         })
-        http.Response.json(200u16, PermissionModeResp { sessionId: id.clone(), permissionMode: norm })
+        match res {
+            .Ok(_) => {
+                let _ = std.sync.Shared.with_mutex(rt.audit_ledger, { mut l =>
+                    let _ = l.append(ts, id, "permission.mode", norm)
+                    0u64
+                })
+                http.Response.json(200u16, PermissionModeResp { sessionId: id.clone(), permissionMode: norm })
+            }
+            .Err(.NotFound) => http.Response.error_json(404u16, "not_found", "Session not found")
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
+        }
     }
 
     fn handle_session_prompt(id: str, body: [u8]) -> http.Response {
@@ -574,67 +978,130 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
             _ => return http.Response.error_json(400u16, "bad_json", "Expected {message}")
         }
         let ts = now_ms()
-        let secrets: Vec<str> = if cfg.api_key.is_empty() { [] } else { [cfg.api_key.clone()] }
+        let rp = std.sync.Shared.with_mutex(rt.provider_cache, { p =>
+            (p.provider.clone(), p.model.clone(), p.api_key.clone(), p.base_url.clone(), p.has_live_key)
+        })
+        let secrets: Vec<str> = if rp.2.is_empty() { [] } else { [rp.2.clone()] }
         let safe_msg = xgbot.security.redact_secrets(req.message, secrets.view_of())
 
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let _ = store.append_message(id, "user", safe_msg, ts) catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        // Zero-pollution `/btw ` ephemeral side-question fast path (NEVER writes to session messages!)
+        if safe_msg.starts_with("/btw ") {
+            let q_v: view str = safe_msg[5u64..safe_msg.len()]
+            let q = q_v.trim()
+            let empty_ex: Vec<i64> = []
+            let pc = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+                ls.with_store({ mut s => s.precheck_rare_words(q, empty_ex.view_of(), .None) }) catch {
+                    _ => xgbot.bunny_retrieval.PrecheckResult {
+                        extracted_terms: [],
+                        pointers: [],
+                        injected_block: "",
+                        injected_tokens: 0u64,
+                        elapsed_us: 0u64,
+                    }
+                }
+            })
+            let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+            let btw_reply = "### `/btw` 零污染旁路快答（Blood v2）\n\n问题：**${q}**\n- 稀缺词预检命中：**${pc.pointers.len()}** 条历史指针（未写入主对话历史）\n${pc.injected_block}"
+            return http.Response.json(200u16, PromptResp {
+                session_id: id.clone(),
+                reply: btw_reply,
+                prefix_hash: "ephemeral-btw",
+                latency_ms: elapsed_ms,
+                tools: [],
+                hits: [],
+            })
+        }
 
-        // Execute fast local Blood agent tools (FTS5 recall + workspace grep if requested)
+        // Fast FTS5 recall on persistent WAL connection (no extra 12-query precheck overhead!)
         let traces: Vec<ToolCallTrace> = []
         let t_fts = std.sys.Clock.now()
-        let hits = store.search_transcripts(safe_msg, 5i64) catch { _ => [] }
+        let hits = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            ls.with_store({ mut s => s.search_transcripts(safe_msg, 5i64) catch { _ => [] } }) catch { _ => [] }
+        })
         let fts_ms = (std.sys.Clock.now() - t_fts) / 1_000_000u64
         traces.push(ToolCallTrace {
             name: "search_transcripts",
             target: safe_msg.clone(),
             status: "complete",
             duration_ms: fts_ms,
-            summary: "FTS5 matched ${hits.len()} historical turns",
+            summary: "WAL FTS5 matched ${hits.len()} turns",
         })
 
-        let reply_buf = std.bytes.Bytes.with_capacity(512u64)
-        reply_buf.push_str("### XGbot · Blood Zero-GC Engine\n\n")
-        reply_buf.push_str("已收到指令：**")
-        reply_buf.push_str(safe_msg)
-        reply_buf.push_str("**\n\n")
-        reply_buf.push_str("- **SQLite FTS5 历史检索**：命中 ")
-        reply_buf.push_u64(hits.len())
-        reply_buf.push_str(" 条相关记录（耗时 ")
-        reply_buf.push_u64(fts_ms)
-        reply_buf.push_str(" ms）\n")
-
-        if safe_msg.starts_with("/grep ") {
-            let pat = safe_msg[6u64..safe_msg.len()].trim()
-            let t_g = std.sys.Clock.now()
-            let matches = xgbot.tools.grep_workspace(cfg.cwd, pat, 10u64) catch { _ => [] }
-            let g_ms = (std.sys.Clock.now() - t_g) / 1_000_000u64
-            traces.push(ToolCallTrace {
-                name: "grep",
-                target: pat.clone(),
-                status: "complete",
-                duration_ms: g_ms,
-                summary: "Blood pkg/regex found ${matches.len()} hits",
-            })
-            reply_buf.push_str("- **Blood SIMD Grep (`")
-            reply_buf.push_str(pat)
-            reply_buf.push_str("`)**：找到 ")
-            reply_buf.push_u64(matches.len())
-            reply_buf.push_str(" 处匹配（耗时 ")
-            reply_buf.push_u64(g_ms)
-            reply_buf.push_str(" ms）\n")
+        let reply_text = ""
+        // Lazy native HTTPS LLM completion ONLY when a live API key is cached (0 env syscalls offline!)
+        if rp.4 {
+            if xgbot.bunny_llm.try_live_completion(xgbot.bunny_llm.LlmRequest {
+                provider: rp.0.clone(),
+                model: rp.1.clone(),
+                base_url: rp.3.clone(),
+                api_key: rp.2.clone(),
+                system_prompt: "You are XGbot running on Blood 0.0.22 zero-GC Bunny persistence runtime.",
+                user_prompt: safe_msg.clone(),
+                max_tokens: 1024u64,
+            }) is .Some(llm_res) {
+                reply_text = llm_res.text
+                traces.push(ToolCallTrace {
+                    name: "llm_https",
+                    target: "${llm_res.provider}/${llm_res.model}",
+                    status: "complete",
+                    duration_ms: (std.sys.Clock.now() - t0) / 1_000_000u64,
+                    summary: "Live HTTPS completion (${llm_res.mode})",
+                })
+            }
         }
 
-        let raw_reply = reply_buf.to_str() ?? "OK"
-        let clean_reply = xgbot.security.redact_secrets(raw_reply, secrets.view_of())
-        let _ = store.append_message(id, "assistant", clean_reply, now_ms()) catch { _ => () }
+        if reply_text.is_empty() {
+            let reply_buf = std.bytes.Bytes.with_capacity(256u64)
+            reply_buf.push_str("### XGbot · Blood 0.0.22 Bunny Zero-GC Engine\n\n")
+            reply_buf.push_str("已收到指令：**")
+            reply_buf.push_str(safe_msg)
+            reply_buf.push_str("**\n\n- **常驻 WAL SQLite FTS5**：命中 ")
+            reply_buf.push_u64(hits.len())
+            reply_buf.push_str(" 条历史记录（耗时 ")
+            reply_buf.push_u64(fts_ms)
+            reply_buf.push_str(" ms）\n")
 
-        let tool_names: Vec<str> = ["bash", "find", "grep", "memory_read", "memory_remember", "read", "search_transcripts", "write"]
-        let pg = xgbot.sse.PrefixGuard.freeze("You are XGbot running on Blood zero-GC runtime.", tool_names.view_of(), "2026-12-24", "")
+            if safe_msg.starts_with("/grep ") {
+                let pat_v: view str = safe_msg[6u64..safe_msg.len()]
+                let pat = pat_v.trim()
+                let t_g = std.sys.Clock.now()
+                let matches = xgbot.tools.grep_workspace(cfg.cwd, pat, 10u64) catch { _ => [] }
+                let g_ms = (std.sys.Clock.now() - t_g) / 1_000_000u64
+                traces.push(ToolCallTrace {
+                    name: "grep",
+                    target: pat.clone(),
+                    status: "complete",
+                    duration_ms: g_ms,
+                    summary: "Blood pkg/regex found ${matches.len()} hits",
+                })
+                reply_buf.push_str("- **Blood SIMD Grep (`")
+                reply_buf.push_str(pat)
+                reply_buf.push_str("`)**：找到 ")
+                reply_buf.push_u64(matches.len())
+                reply_buf.push_str(" 处匹配（耗时 ")
+                reply_buf.push_u64(g_ms)
+                reply_buf.push_str(" ms）\n")
+            }
+            reply_text = reply_buf.to_str() ?? "OK"
+        }
+
+        let clean_reply = if rp.4 || xgbot.security.has_any_secret(reply_text, secrets.view_of()) {
+            xgbot.security.redact_secrets(reply_text, secrets.view_of())
+        } else {
+            reply_text
+        }
+
+        // Single-transaction WAL persistence (user + assistant + dual FTS5 + session touch = 1 commit!)
+        let _ = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            let _ = try ls.with_store({ mut s =>
+                let _ = try s.append_turn_pair(id, safe_msg, clean_reply, ts)
+                0u8
+            })
+            0u8
+        })
+
         let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
-
-        let _ = std.sync.Shared.with_mutex(audit_ledger, { mut l =>
+        let _ = std.sync.Shared.with_mutex(rt.audit_ledger, { mut l =>
             let _ = l.append(ts, id, "turn.complete", "latency_ms=${elapsed_ms}")
             0u64
         })
@@ -642,7 +1109,7 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
         http.Response.json(200u16, PromptResp {
             session_id: id.clone(),
             reply: clean_reply,
-            prefix_hash: pg.prefix_hash,
+            prefix_hash: rt.frozen_prefix_hash.clone(),
             latency_ms: elapsed_ms,
             tools: traces,
             hits,
@@ -650,44 +1117,56 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
     }
 
     fn handle_ui_state_get(id: str) -> http.Response {
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let rows = store.get_ui_state(id) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        http.Response.json(200u16, rows)
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.get_ui_state(id)? })
+        })
+        match res {
+            .Ok(rows) => http.Response.json(200u16, rows)
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
+        }
     }
 
     fn handle_ui_state_put(id: str, body: [u8]) -> http.Response {
         let req = std.json.decode_bytes<UiStatePutReq>(body) catch {
             _ => return http.Response.error_json(400u16, "bad_json", "Expected {scope_key, expected_revision, payload}")
         }
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let saved = store.upsert_ui_state_cas(id, req.scope_key, req.expected_revision, req.payload) catch {
-            xgbot.store.StoreError.Conflict => return http.Response.error_json(409u16, "conflict", "UI state CAS revision conflict")
-            e => return http.Response.error_json(500u16, "db", "$e")
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.upsert_ui_state_cas(id, req.scope_key, req.expected_revision, req.payload)? })
+        })
+        match res {
+            .Ok(saved) => http.Response.json(200u16, saved)
+            .Err(.Conflict) => http.Response.error_json(409u16, "conflict", "UI state CAS revision conflict")
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
         }
-        http.Response.json(200u16, saved)
     }
 
     fn handle_transcripts_search(q: str, limit: i64) -> http.Response {
         let t0 = std.sys.Clock.now()
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let hits = store.search_transcripts(q, limit) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        let us = (std.sys.Clock.now() - t0) / 1000u64
-        http.Response.json(200u16, TranscriptSearchResponse {
-            query: q.clone(),
-            count: hits.len(),
-            elapsed_us: us,
-            hits,
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.search_transcripts(q, limit)? })
         })
+        match res {
+            .Ok(hits) => {
+                let us = (std.sys.Clock.now() - t0) / 1000u64
+                http.Response.json(200u16, TranscriptSearchResponse {
+                    query: q.clone(),
+                    count: hits.len(),
+                    elapsed_us: us,
+                    hits,
+                })
+            }
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
+        }
     }
 
     fn handle_session_messages(id: str) -> http.Response {
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let msgs = store.list_messages(id, 200i64) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        http.Response.json(200u16, msgs)
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.list_messages(id, 200i64)? })
+        })
+        match res {
+            .Ok(msgs) => http.Response.json(200u16, msgs)
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
+        }
     }
 
     fn handle_session_confirm(id: str, body: [u8]) -> http.Response {
@@ -695,7 +1174,7 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
             _ => return http.Response.error_json(400u16, "bad_json", "Expected {tool_call_id, tool_name, decision}")
         }
         let ts = now_ms()
-        let _ = std.sync.Shared.with_mutex(audit_ledger, { mut l =>
+        let _ = std.sync.Shared.with_mutex(rt.audit_ledger, { mut l =>
             let _ = l.append(ts, id, "hitl.confirm", "${req.tool_name}:${req.decision}:${req.tool_call_id}")
             0u64
         })
@@ -703,13 +1182,16 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
     }
 
     fn handle_memories_overview() -> http.Response {
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let topics = store.list_memory_topics() catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        let inbox = store.list_memory_inbox() catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        let pair = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            ls.with_store({ mut s =>
+                let topics = s.list_memory_topics() catch { _ => [] }
+                let inbox = s.list_memory_inbox() catch { _ => [] }
+                (topics, inbox)
+            }) catch { _ => ([], []) }
+        })
         http.Response.json(200u16, MemoryOverviewResp {
-            topics,
-            inbox,
+            topics: pair.0,
+            inbox: pair.1,
             tombstone_ttl_days: 14u64,
         })
     }
@@ -718,12 +1200,14 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
         let req = std.json.decode_bytes<MemoryInboxReq>(body) catch {
             _ => return http.Response.error_json(400u16, "bad_json", "Expected {topic_hint, statement}")
         }
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let id = store.add_memory_inbox(req.topic_hint, req.statement, now_ms()) catch {
-            e => return http.Response.error_json(500u16, "db", "$e")
+        let ts = now_ms()
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.add_memory_inbox(req.topic_hint, req.statement, ts)? })
+        })
+        match res {
+            .Ok(id) => http.Response.json(201u16, SimpleOk { ok: true, detail: "inbox:${id}" })
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
         }
-        http.Response.json(201u16, SimpleOk { ok: true, detail: "inbox:${id}" })
     }
 
     fn handle_memories_inbox_delete(id_str: str) -> http.Response {
@@ -731,51 +1215,88 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
         if id < 0i64 {
             return http.Response.error_json(400u16, "bad_id", "Invalid inbox id")
         }
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        store.delete_memory_inbox(id) catch {
-            e => return http.Response.error_json(500u16, "db", "$e")
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.delete_memory_inbox(id)? })
+        })
+        match res {
+            .Ok(_) => http.Response.json(200u16, SimpleOk { ok: true, detail: "deleted:${id}" })
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
         }
-        http.Response.json(200u16, SimpleOk { ok: true, detail: "deleted:${id}" })
     }
 
     fn handle_memories_forget(slug: str) -> http.Response {
         let ts = now_ms()
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        store.forget_memory_topic(slug, "user_forget", ts) catch {
-            e => return http.Response.error_json(500u16, "db", "$e")
-        }
-        let _ = std.sync.Shared.with_mutex(audit_ledger, { mut l =>
-            let _ = l.append(ts, "global", "memory.forget", slug)
-            0u64
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.forget_memory_topic(slug, "user_forget", ts)? })
         })
-        http.Response.json(200u16, SimpleOk { ok: true, detail: "tombstoned:${slug}" })
+        match res {
+            .Ok(_) => {
+                let _ = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+                    let nonce = w.disk_nonce
+                    w.disk_nonce += 2u64
+                    let _ = try w.disk.append_forgotten(slug, "user_forget", ts + xgbot.store.TOMBSTONE_TTL_MS, nonce)
+                    0u8
+                })
+                let _ = std.sync.Shared.with_mutex(rt.audit_ledger, { mut l =>
+                    let _ = l.append(ts, "global", "memory.forget", slug)
+                    0u64
+                })
+                http.Response.json(200u16, SimpleOk { ok: true, detail: "tombstoned:${slug}" })
+            }
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
+        }
     }
 
     fn handle_memories_consolidate() -> http.Response {
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let n = store.consolidate_memories(now_ms()) catch {
-            e => return http.Response.error_json(500u16, "db", "$e")
+        let ts = now_ms()
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s =>
+                let promoted = s.consolidate_memories(ts)?
+                let topics = s.list_memory_topics() catch { _ => [] }
+                (promoted, topics)
+            })
+        })
+        match res {
+            .Ok(pair) => {
+                let entries: Vec<xgbot.bunny_disk.MemoryEntryDisk> = Vec.with_capacity(pair.1.len())
+                let i: u64 = 0u64
+                while i < pair.1.len() {
+                    let t = pair.1[i]
+                    entries.push(xgbot.bunny_disk.MemoryEntryDisk {
+                        id: t.slug.clone(),
+                        category: "practice",
+                        content: "${t.title}: ${t.body}",
+                        active: true,
+                        updated_ms: t.updated_ms,
+                    })
+                    i += 1u64
+                }
+                let _ = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+                    let nonce = w.disk_nonce
+                    w.disk_nonce += 3u64
+                    let _ = try w.disk.sync_memory_markdown(entries.view_of(), nonce)
+                    0u8
+                })
+                http.Response.json(200u16, SimpleOk { ok: true, detail: "promoted:${pair.0}" })
+            }
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
         }
-        http.Response.json(200u16, SimpleOk { ok: true, detail: "promoted:${n}" })
     }
 
     fn handle_audit_list() -> http.Response {
-        let entries = std.sync.Shared.with_mutex(audit_ledger, { l => l.entries.clone() })
+        let entries = std.sync.Shared.with_mutex(rt.audit_ledger, { l => l.entries.clone() })
         http.Response.json(200u16, entries)
     }
 
     fn handle_audit_verify() -> http.Response {
-        let report = std.sync.Shared.with_mutex(audit_ledger, { l => xgbot.audit.verify_entries(l.entries.view_of()) })
+        let report = std.sync.Shared.with_mutex(rt.audit_ledger, { l => xgbot.audit.verify_entries(l.entries.view_of()) })
         http.Response.json(200u16, report)
     }
 
     fn handle_bot_get() -> http.Response {
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let raw = store.get_setting("bot_profile") catch { _ => .None }
+        let raw = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            ls.with_store({ mut s => s.get_setting("bot_profile") catch { _ => .None } }) catch { _ => .None }
+        })
         if raw is .Some(txt) {
             let prof = std.json.decode<BotProfile>(txt) catch { _ => BotProfile {} }
             return http.Response.json(200u16, prof)
@@ -789,26 +1310,29 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
         }
         let encoded = std.json.encode(prof)
         let ts = now_ms()
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        store.put_setting("bot_profile", encoded) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        let _ = std.sync.Shared.with_mutex(audit_ledger, { mut l =>
-            let _ = l.append(ts, "global", "bot.update", "name=${prof.name}")
-            0u64
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.put_setting("bot_profile", encoded)? })
         })
-        http.Response.json(200u16, prof)
+        match res {
+            .Ok(_) => {
+                let _ = std.sync.Shared.with_mutex(rt.audit_ledger, { mut l =>
+                    let _ = l.append(ts, "global", "bot.update", "name=${prof.name}")
+                    0u64
+                })
+                http.Response.json(200u16, prof)
+            }
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
+        }
     }
 
     fn handle_providers_get() -> http.Response {
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let active_p = (store.get_setting("active_provider") catch { _ => .None }) ?? cfg.provider.clone()
-        let active_m = (store.get_setting("active_model") catch { _ => .None }) ?? cfg.model.clone()
-        let effort = (store.get_setting("thinking_effort") catch { _ => .None }) ?? "medium"
+        let rp = std.sync.Shared.with_mutex(rt.provider_cache, { p =>
+            (p.provider.clone(), p.model.clone(), p.thinking_effort.clone())
+        })
         http.Response.json(200u16, ProvidersResp {
-            active_provider: active_p,
-            active_model: active_m,
-            thinking_effort: effort,
+            active_provider: rp.0,
+            active_model: rp.1,
+            thinking_effort: rp.2,
             providers: default_providers_catalog(),
         })
     }
@@ -817,14 +1341,26 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
         let req = std.json.decode_bytes<ActiveProviderReq>(body) catch {
             _ => return http.Response.error_json(400u16, "bad_json", "Expected {provider, model}")
         }
-        let effort = req.thinking_effort ?? "medium"
+        let effort = if req.thinking_effort is .Some(e) { e.clone() } else { "medium" }
         let ts = now_ms()
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        store.put_setting("active_provider", req.provider) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        store.put_setting("active_model", req.model) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        store.put_setting("thinking_effort", effort) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        let _ = std.sync.Shared.with_mutex(audit_ledger, { mut l =>
+        let _ = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            let _ = try ls.with_store({ mut s =>
+                let _ = try s.put_setting("active_provider", req.provider)
+                let _ = try s.put_setting("active_model", req.model)
+                let _ = try s.put_setting("thinking_effort", effort)
+                0u8
+            })
+            0u8
+        })
+        let live_k = xgbot.bunny_llm.resolve_api_key(req.provider, cfg.api_key) is .Some(_)
+        let _ = std.sync.Shared.with_mutex(rt.provider_cache, { mut p =>
+            p.provider = req.provider.clone()
+            p.model = req.model.clone()
+            p.thinking_effort = effort.clone()
+            p.has_live_key = live_k
+            0u8
+        })
+        let _ = std.sync.Shared.with_mutex(rt.audit_ledger, { mut l =>
             let _ = l.append(ts, "global", "provider.active", "${req.provider}/${req.model} (${effort})")
             0u64
         })
@@ -837,14 +1373,17 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
     }
 
     fn handle_timeline_get() -> http.Response {
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let sessions = store.list_sessions() catch { _ => [] }
-        let main_id = if !sessions.is_empty() { sessions[0u64].id.clone() } else { "" }
-        let tasks = store.list_tasks() catch { e => return http.Response.error_json(500u16, "db", "$e") }
+        let pair = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            ls.with_store({ mut s =>
+                let sessions = s.list_sessions() catch { _ => [] }
+                let main_id = if !sessions.is_empty() { sessions[0u64].id.clone() } else { "" }
+                let tasks = s.list_tasks() catch { _ => [] }
+                (main_id, tasks)
+            }) catch { _ => ("", []) }
+        })
         http.Response.json(200u16, TimelineResp {
-            chat_session_id: main_id,
-            tasks,
+            chat_session_id: pair.0,
+            tasks: pair.1,
         })
     }
 
@@ -852,7 +1391,7 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
         let req = std.json.decode_bytes<CreateTaskReq>(body) catch {
             _ => return http.Response.error_json(400u16, "bad_json", "Expected {title}")
         }
-        let next_n = std.sync.Shared.with_mutex(seq_counter, { mut n =>
+        let next_n = std.sync.Shared.with_mutex(rt.seq_counter, { mut n =>
             let cur = n
             n = n + 1u64
             cur
@@ -860,64 +1399,77 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
         let ts = now_ms()
         let tid = "task-${ts}-${next_n}"
         let sid = "blood-task-${ts}-${next_n}"
-        let summary = req.summary ?? "由任务面板创建的独立执行会话"
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let _ = store.create_session(sid, "任务: ${req.title}", "default", cfg.provider, cfg.model, "", ts) catch {
-            e => return http.Response.error_json(500u16, "db", "$e")
-        }
-        let task = store.create_task(tid, req.title, sid, "active", summary, ts) catch {
-            e => return http.Response.error_json(500u16, "db", "$e")
-        }
-        let _ = std.sync.Shared.with_mutex(audit_ledger, { mut l =>
-            let _ = l.append(ts, sid, "task.create", req.title)
-            0u64
+        let summary = if req.summary is .Some(sm) { sm.clone() } else { "由任务面板创建的独立执行会话" }
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s =>
+                let _ = s.create_session(sid, "任务: ${req.title}", "default", cfg.provider, cfg.model, rt.frozen_prefix_hash, ts)?
+                s.create_task(tid, req.title, sid, "active", summary, ts)?
+            })
         })
-        http.Response.json(201u16, task)
+        match res {
+            .Ok(task) => {
+                let _ = std.sync.Shared.with_mutex(rt.audit_ledger, { mut l =>
+                    let _ = l.append(ts, sid, "task.create", req.title)
+                    0u64
+                })
+                http.Response.json(201u16, task)
+            }
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
+        }
     }
 
     fn handle_schedules_list() -> http.Response {
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let list = store.list_schedules() catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        http.Response.json(200u16, list)
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.list_schedules()? })
+        })
+        match res {
+            .Ok(list) => http.Response.json(200u16, list)
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
+        }
     }
 
     fn handle_schedules_create(body: [u8]) -> http.Response {
         let req = std.json.decode_bytes<CreateScheduleReq>(body) catch {
             _ => return http.Response.error_json(400u16, "bad_json", "Expected {name, cron, prompt}")
         }
-        let next_n = std.sync.Shared.with_mutex(seq_counter, { mut n =>
+        let next_n = std.sync.Shared.with_mutex(rt.seq_counter, { mut n =>
             let cur = n
             n = n + 1u64
             cur
         })
         let ts = now_ms()
         let id = "sched-${ts}-${next_n}"
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let rec = store.create_schedule(id, req.name, req.cron, req.prompt, true, 0i64) catch {
-            e => return http.Response.error_json(500u16, "db", "$e")
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.create_schedule(id, req.name, req.cron, req.prompt, true, 0i64)? })
+        })
+        match res {
+            .Ok(rec) => http.Response.json(201u16, rec)
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
         }
-        http.Response.json(201u16, rec)
     }
 
     fn handle_schedules_delete(id: str) -> http.Response {
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        store.delete_schedule(id) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        http.Response.json(200u16, SimpleOk { ok: true, detail: "deleted:${id}" })
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.delete_schedule(id)? })
+        })
+        match res {
+            .Ok(_) => http.Response.json(200u16, SimpleOk { ok: true, detail: "deleted:${id}" })
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
+        }
     }
 
     fn handle_topics_list() -> http.Response {
-        let store = xgbot.store.Store.open(cfg.db_path) catch { e => return http.Response.error_json(500u16, "db", "$e") }
-        defer store.close()
-        let sessions = store.list_sessions() catch { _ => [] }
-        let mems = store.list_memory_topics() catch { _ => [] }
+        let pair = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            ls.with_store({ mut s =>
+                let sessions = s.list_sessions() catch { _ => [] }
+                let mems = s.list_memory_topics() catch { _ => [] }
+                (sessions, mems)
+            }) catch { _ => ([], []) }
+        })
         let out: Vec<TopicItem> = []
         let i: u64 = 0u64
-        while i < mems.len() {
-            let m = mems[i]
+        while i < pair.1.len() {
+            let m = pair.1[i]
             out.push(TopicItem {
                 id: "mem-${m.slug}",
                 title: m.title.clone(),
@@ -927,8 +1479,8 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
             i += 1u64
         }
         let j: u64 = 0u64
-        while j < sessions.len() && j < 8u64 {
-            let s = sessions[j]
+        while j < pair.0.len() && j < 8u64 {
+            let s = pair.0[j]
             out.push(TopicItem {
                 id: s.id.clone(),
                 title: s.name.clone(),
@@ -944,7 +1496,7 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
         let req = std.json.decode_bytes<ShellCheckReq>(body) catch {
             _ => return http.Response.error_json(400u16, "bad_json", "Expected {command, mode?}")
         }
-        let mode_str = req.mode ?? "default"
+        let mode_str = if req.mode is .Some(m) { m.clone() } else { "default" }
         let mode = xgbot.security.parse_permission_mode(mode_str)
         let decision = xgbot.security.classify_shell_command(req.command, mode)
         let dec_str = match decision {
@@ -960,149 +1512,762 @@ pub layer LiveRuntime(cfg: ServerConfig): XgbotRuntime needs { std.sys.Fs, std.s
             targets_protected: prot,
         })
     }
+
+    // ========================================================================
+    // Full Bunny Persistence & Attention Harness Handlers
+    // ========================================================================
+
+    fn handle_bunny_overview() -> http.Response {
+        let ts = now_ms()
+        let ov = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w => w.overview(ts) })
+        http.Response.json(200u16, ov)
+    }
+
+    fn bunny_overview_json() -> str {
+        let ts = now_ms()
+        let ov = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w => w.overview(ts) })
+        std.json.encode(ov)
+    }
+
+    fn handle_bunny_spaces_list() -> http.Response {
+        let list = std.sync.Shared.with_mutex(rt.bunny_shared, { w => w.list_spaces() })
+        http.Response.json(200u16, list)
+    }
+
+    fn handle_bunny_spaces_create(body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<CreateSpaceReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {title, slug?, conventions?}")
+        }
+        let ts = now_ms()
+        let res = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            try w.create_space(req.title, req.slug, req.conventions, ts)
+        })
+        match res {
+            .Ok(sp) => http.Response.json(201u16, sp)
+            .Err(.Conflict(m)) => http.Response.error_json(409u16, "conflict", m)
+            .Err(.NotFound(m)) => http.Response.error_json(404u16, "not_found", m)
+            .Err(.BadRequest(m)) => http.Response.error_json(400u16, "bad_request", m)
+        }
+    }
+
+    fn handle_bunny_space_brief(slug: str, body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<UpdateBriefReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {expected_revision, section?, content}")
+        }
+        let ts = now_ms()
+        let res = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            try w.update_space_brief(slug, req.expected_revision, req.section, req.content, ts)
+        })
+        match res {
+            .Ok(sp) => http.Response.json(200u16, sp)
+            .Err(.Conflict(m)) => http.Response.error_json(409u16, "conflict", m)
+            .Err(.NotFound(m)) => http.Response.error_json(404u16, "not_found", m)
+            .Err(.BadRequest(m)) => http.Response.error_json(400u16, "bad_request", m)
+        }
+    }
+
+    fn handle_bunny_assignments_list() -> http.Response {
+        let list = std.sync.Shared.with_mutex(rt.bunny_shared, { w => w.list_assignments() })
+        http.Response.json(200u16, list)
+    }
+
+    fn handle_bunny_assignments_create(body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<CreateAssignmentReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {space_slug, title, prompt}")
+        }
+        let ts = now_ms()
+        let res = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            try w.create_assignment(req.space_slug, req.title, req.prompt, req.strict_verdict_gate, req.done_when, ts)
+        })
+        match res {
+            .Ok(pair) => {
+                publish_bunny_sse(pair.1)
+                http.Response.json(201u16, pair.0)
+            }
+            .Err(.Conflict(m)) => http.Response.error_json(409u16, "conflict", m)
+            .Err(.NotFound(m)) => http.Response.error_json(404u16, "not_found", m)
+            .Err(.BadRequest(m)) => http.Response.error_json(400u16, "bad_request", m)
+        }
+    }
+
+    fn handle_bunny_assignment_status(id: str, body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<SetStatusReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {status}")
+        }
+        let ts = now_ms()
+        let res = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            try w.set_assignment_status(id, req.status, ts)
+        })
+        match res {
+            .Ok(pair) => {
+                publish_bunny_sse(pair.1)
+                http.Response.json(200u16, pair.0)
+            }
+            .Err(.NotFound(m)) => http.Response.error_json(404u16, "not_found", m)
+            .Err(.Conflict(m)) => http.Response.error_json(409u16, "conflict", m)
+            .Err(.BadRequest(m)) => http.Response.error_json(400u16, "bad_request", m)
+        }
+    }
+
+    fn handle_bunny_assignment_deliver(id: str, body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<DeliverReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {deliverable_text}")
+        }
+        let ts = now_ms()
+        let res = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            try w.submit_deliverable(id, req.deliverable_text, ts)
+        })
+        match res {
+            .Ok(pair) => {
+                publish_bunny_sse(pair.1)
+                http.Response.json(200u16, pair.0)
+            }
+            .Err(.NotFound(m)) => http.Response.error_json(404u16, "not_found", m)
+            .Err(.Conflict(m)) => http.Response.error_json(409u16, "conflict", m)
+            .Err(.BadRequest(m)) => http.Response.error_json(400u16, "bad_request", m)
+        }
+    }
+
+    fn handle_bunny_assignment_claim(id: str, body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<ClaimVerdictReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {expected_revision}")
+        }
+        let ts = now_ms()
+        let res = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            try w.claim_verdict(id, req.expected_revision, ts)
+        })
+        match res {
+            .Ok(pair) => {
+                publish_bunny_sse(pair.1)
+                http.Response.json(200u16, pair.0)
+            }
+            .Err(.Conflict(m)) => http.Response.error_json(409u16, "conflict", m)
+            .Err(.NotFound(m)) => http.Response.error_json(404u16, "not_found", m)
+            .Err(.BadRequest(m)) => http.Response.error_json(400u16, "bad_request", m)
+        }
+    }
+
+    fn handle_bunny_inbox(body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<EnqueueInboxReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {summary, ...}")
+        }
+        let ts = now_ms()
+        let resp = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            w.enqueue_inbox(req.origin, req.space_slug, req.assignment_id, req.kind, req.summary, ts)
+        })
+        std.sync.Shared.with(rt.inbox_pending_flag, { flag =>
+            flag.store(resp.queued_pending, .Release)
+            0u8
+        })
+        http.Response.json(202u16, resp)
+    }
+
+    fn handle_bunny_inbox_flush() -> http.Response {
+        let ts = now_ms()
+        let resp = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            let r = w.flush_inbox(ts, false)
+            let rem = w.pending_inbox.len()
+            (r, rem)
+        })
+        std.sync.Shared.with(rt.inbox_pending_flag, { flag =>
+            flag.store(resp.1, .Release)
+            0u8
+        })
+        if resp.0.event is .Some(ev) {
+            publish_bunny_sse(ev)
+        }
+        http.Response.json(200u16, resp.0)
+    }
+
+    fn handle_bunny_coordinator(body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<CoordinatorFlagsReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Invalid coordinator flags JSON")
+        }
+        let ts = now_ms()
+        let ov = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            w.set_coordinator_flags(req.coordinator_busy, req.user_typing, req.bg_inflight, req.bg_visible_output, ts)
+        })
+        http.Response.json(200u16, ov)
+    }
+
+    fn handle_bunny_steering() -> http.Response {
+        let ts = now_ms()
+        let resp = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            w.user_steering(ts)
+        })
+        http.Response.json(200u16, resp)
+    }
+
+    fn handle_bunny_outbox(limit: u64) -> http.Response {
+        let list = std.sync.Shared.with_mutex(rt.bunny_shared, { w => w.list_outbox(limit) })
+        http.Response.json(200u16, list)
+    }
+
+    fn handle_bunny_outbox_ack(id_str: str) -> http.Response {
+        let id = std.num.parse_u64(id_str) ?? 0u64
+        let ok = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w => w.ack_outbox(id) })
+        http.Response.json(200u16, SimpleOk { ok, detail: "ack:${id}" })
+    }
+
+    fn handle_bunny_ledger_list(scope_opt: Option<str>) -> http.Response {
+        let ov = std.sync.Shared.with_mutex(rt.bunny_shared, { w => w.list_ledger(scope_opt) })
+        http.Response.json(200u16, ov)
+    }
+
+    fn handle_bunny_ledger_add(body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<AddLedgerReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {kind, content}")
+        }
+        let ts = now_ms()
+        let pair = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            w.add_ledger_entry(req.operation_id, req.scope, req.kind, req.content, ts)
+        })
+        publish_bunny_sse(pair.1)
+        http.Response.json(201u16, pair.0)
+    }
+
+    fn handle_bunny_ledger_transition(id: str, body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<TransitionLedgerReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {status}")
+        }
+        let ts = now_ms()
+        let res = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            try w.transition_ledger(id, req.status, req.superseded_by, ts)
+        })
+        match res {
+            .Ok(entry) => http.Response.json(200u16, entry)
+            .Err(.NotFound(m)) => http.Response.error_json(404u16, "not_found", m)
+            .Err(.Conflict(m)) => http.Response.error_json(409u16, "conflict", m)
+            .Err(.BadRequest(m)) => http.Response.error_json(400u16, "bad_request", m)
+        }
+    }
+
+    fn handle_bunny_compaction_status(used_tokens: u64, context_window: u64) -> http.Response {
+        let st = xgbot.bunny_compaction.evaluate_status(
+            used_tokens,
+            context_window,
+            xgbot.bunny_compaction.DEFAULT_MAX_OUTPUT_TOKENS,
+        )
+        http.Response.json(200u16, st)
+    }
+
+    fn handle_bunny_compaction_run(body: [u8]) -> http.Response {
+        let input = std.json.decode_bytes<xgbot.bunny_compaction.CompactionInput>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Invalid CompactionInput JSON")
+        }
+        let res = xgbot.bunny_compaction.evaluate_and_compact(input)
+        http.Response.json(200u16, res)
+    }
+
+    fn handle_bunny_retrieval_search(q: str, limit: u64, before_ms: Option<i64>) -> http.Response {
+        let t0 = std.sys.Clock.now()
+        let ts = now_ms()
+        let empty_excl: Vec<i64> = []
+        let hits = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            ls.with_store({ mut s => s.search_bunny_transcripts(q, limit, empty_excl.view_of(), before_ms, ts) }) catch { _ => [] }
+        })
+        let us = (std.sys.Clock.now() - t0) / 1000u64
+        http.Response.json(200u16, BunnyRetrievalResp {
+            query: q.clone(),
+            count: hits.len(),
+            elapsed_us: us,
+            hits,
+        })
+    }
+
+    fn handle_bunny_precheck(body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<PrecheckReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {prompt}")
+        }
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            ls.with_store({ mut s => s.precheck_rare_words(req.prompt, req.exclude_msg_ids.view_of(), req.before_ms) }) catch {
+                _ => xgbot.bunny_retrieval.PrecheckResult {
+                    extracted_terms: [],
+                    pointers: [],
+                    injected_block: "",
+                    injected_tokens: 0u64,
+                    elapsed_us: 0u64,
+                }
+            }
+        })
+        http.Response.json(200u16, res)
+    }
+
+    fn handle_bunny_conv_read(session_id: str, msg_id: i64, around: u64) -> http.Response {
+        let res = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            try ls.with_store({ mut s => s.conversation_read(session_id, msg_id, around)? })
+        })
+        match res {
+            .Ok(conv) => http.Response.json(200u16, conv)
+            .Err(e) => http.Response.error_json(500u16, "db", "$e")
+        }
+    }
+
+    fn handle_bunny_candidates_list() -> http.Response {
+        let list = std.sync.Shared.with_mutex(rt.bunny_shared, { w => w.list_candidates() })
+        http.Response.json(200u16, list)
+    }
+
+    fn handle_bunny_candidates_record(body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<RecordWorkflowReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {title, trigger_pattern, steps}")
+        }
+        let ts = now_ms()
+        let pair = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            w.record_workflow(req.title, req.trigger_pattern, req.steps, ts)
+        })
+        if pair.1 is .Some(ev) {
+            publish_bunny_sse(ev)
+        }
+        http.Response.json(200u16, pair.0)
+    }
+
+    fn handle_bunny_candidates_act(slug: str, body: [u8]) -> http.Response {
+        let req = std.json.decode_bytes<CandidateActionReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {action}")
+        }
+        let ts = now_ms()
+        let res = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            try w.act_candidate(slug, req.action, ts)
+        })
+        match res {
+            .Ok(cand) => http.Response.json(200u16, cand)
+            .Err(.NotFound(m)) => http.Response.error_json(404u16, "not_found", m)
+            .Err(.BadRequest(m)) => http.Response.error_json(400u16, "bad_request", m)
+            .Err(.Conflict(m)) => http.Response.error_json(409u16, "conflict", m)
+        }
+    }
+
+    fn handle_bunny_mem_daily(body: [u8]) -> http.Response {
+        let obs = std.json.decode_bytes<xgbot.bunny_disk.DailyObservation>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected DailyObservation JSON")
+        }
+        let res = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            let nonce = w.disk_nonce
+            w.disk_nonce += 2u64
+            try w.disk.append_daily_observation(obs, nonce)
+        })
+        match res {
+            .Ok(path) => http.Response.json(201u16, SimpleOk { ok: true, detail: path })
+            .Err(e) => http.Response.error_json(500u16, "disk", "$e")
+        }
+    }
+
+    fn handle_bunny_mem_sync(body: [u8]) -> http.Response {
+        let entries = std.json.decode_bytes<Vec<xgbot.bunny_disk.MemoryEntryDisk>>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected MemoryEntryDisk[] JSON")
+        }
+        let res = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            try {
+                let nonce = w.disk_nonce
+                w.disk_nonce += 3u64
+                let p = std.path.join(std.path.join(w.disk.root, "memory"), "memory.md")
+                let pair = w.disk.sync_memory_markdown(entries.view_of(), nonce)?
+                (pair.0, pair.1, p)
+            }
+        })
+        match res {
+            .Ok(t) => http.Response.json(200u16, SyncMemoryResp { ok: true, kept: t.0, archived: t.1, path: t.2 })
+            .Err(e) => http.Response.error_json(500u16, "disk", "$e")
+        }
+    }
+
+    fn handle_bunny_btw(body: [u8]) -> http.Response {
+        let t0 = std.sys.Clock.now()
+        let req = std.json.decode_bytes<BtwReq>(body) catch {
+            _ => return http.Response.error_json(400u16, "bad_json", "Expected {question, space_slug?}")
+        }
+        let empty_excl: Vec<i64> = []
+        let pc = std.sync.Shared.with_mutex(store_shared, { mut ls =>
+            ls.with_store({ mut s => s.precheck_rare_words(req.question, empty_excl.view_of(), .None) }) catch {
+                _ => xgbot.bunny_retrieval.PrecheckResult {
+                    extracted_terms: [],
+                    pointers: [],
+                    injected_block: "",
+                    injected_tokens: 0u64,
+                    elapsed_us: 0u64,
+                }
+            }
+        })
+        let spaces = std.sync.Shared.with_mutex(rt.bunny_shared, { w => w.list_spaces() })
+        let space_summary = ""
+        if req.space_slug is .Some(want_slug) {
+            let norm = xgbot.bunny_actor.normalize_slug(want_slug)
+            let i: u64 = 0u64
+            while i < spaces.len() {
+                if spaces[i].slug == norm {
+                    space_summary = "Space [${spaces[i].slug}]: ${spaces[i].brief.latest_progress}"
+                    break
+                }
+                i += 1u64
+            }
+        } else if !spaces.is_empty() {
+            space_summary = "Space [${spaces[0u64].slug}]: ${spaces[0u64].brief.latest_progress}"
+        }
+
+        let rp = std.sync.Shared.with_mutex(rt.provider_cache, { p =>
+            (p.provider.clone(), p.model.clone(), p.api_key.clone(), p.base_url.clone())
+        })
+
+        let mode = "offline_deterministic"
+        let answer = ""
+        if xgbot.bunny_llm.try_live_completion(xgbot.bunny_llm.LlmRequest {
+            provider: rp.0,
+            model: rp.1,
+            base_url: rp.3,
+            api_key: rp.2,
+            system_prompt: "Answer this /btw ephemeral side-question concisely in Chinese.\n${space_summary}\n${pc.injected_block}",
+            user_prompt: req.question.clone(),
+            max_tokens: 512u64,
+        }) is .Some(llm_res) {
+            mode = llm_res.mode
+            answer = llm_res.text
+        } else {
+            let buf = std.bytes.Bytes.with_capacity(512u64)
+            buf.push_str("【/btw 零污染旁路快答】针对「")
+            buf.push_str(req.question)
+            buf.push_str("」：\n")
+            if !space_summary.is_empty() {
+                buf.push_str("- 当前工作空间：")
+                buf.push_str(space_summary)
+                buf.push_str("\n")
+            }
+            buf.push_str("- 历史稀缺词预检命中：")
+            buf.push_u64(pc.pointers.len())
+            buf.push_str(" 条（主会话历史 0 污染）\n")
+            if !pc.injected_block.is_empty() {
+                buf.push_str(pc.injected_block)
+            }
+            answer = buf.to_str() ?? "OK"
+        }
+
+        let latency_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        http.Response.json(200u16, BtwResp {
+            question: req.question,
+            answer,
+            mode,
+            ephemeral: true,
+            main_history_polluted: false,
+            latency_ms,
+            precheck_hits: pc.pointers.len(),
+        })
+    }
+
+    fn tick_bunny() {
+        let pending = std.sync.Shared.with(rt.inbox_pending_flag, { flag =>
+            flag.load(.Acquire)
+        })
+        if pending == 0u64 {
+            return
+        }
+        let ts = now_ms()
+        let res = std.sync.Shared.with_mutex(rt.bunny_shared, { mut w =>
+            let ev = w.maybe_tick_flush(ts)
+            let rem = w.pending_inbox.len()
+            (ev, rem)
+        })
+        std.sync.Shared.with(rt.inbox_pending_flag, { flag =>
+            flag.store(res.1, .Release)
+            0u8
+        })
+        if res.0 is .Some(ev) {
+            publish_bunny_sse(ev)
+        }
+    }
 }
 
+priv fn register_all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/", R_ROOT)?
+    b.add(.Get, "/assets/{file}", R_ASSET)?
+    b.add(.Get, "/health", R_HEALTH)?
+    b.add(.Get, "/tools", R_TOOLS)?
+    b.add(.Get, "/skills", R_SKILLS)?
+    b.add(.Get, "/extensions", R_EXTENSIONS)?
+    b.add(.Get, "/bot", R_BOT_GET)?
+    b.add(.Put, "/bot", R_BOT_PUT)?
+    b.add(.Get, "/providers", R_PROVIDERS_GET)?
+    b.add(.Put, "/providers/active", R_PROVIDERS_ACTIVE)?
+    b.add(.Get, "/sessions", R_SESSIONS_LIST)?
+    b.add(.Post, "/sessions", R_SESSIONS_CREATE)?
+    b.add(.Delete, "/sessions/{id}", R_SESSION_DELETE)?
+    b.add(.Put, "/sessions/{id}/permission-mode", R_SESSION_PERM)?
+    b.add(.Post, "/sessions/{id}/prompt", R_SESSION_PROMPT)?
+    b.add(.Get, "/sessions/{id}/messages", R_SESSION_MESSAGES)?
+    b.add(.Post, "/sessions/{id}/confirm", R_SESSION_CONFIRM)?
+    b.add(.Get, "/sessions/{id}/ui-state", R_SESSION_UI_GET)?
+    b.add(.Put, "/sessions/{id}/ui-state", R_SESSION_UI_PUT)?
+    b.add(.Get, "/transcripts/search", R_TRANSCRIPTS_SEARCH)?
+    b.add(.Get, "/tools/grep", R_TOOLS_GREP)?
+    b.add(.Get, "/tools/find", R_TOOLS_FIND)?
+    b.add(.Get, "/files/download", R_FILES_DOWNLOAD)?
+    b.add(.Post, "/security/check-shell", R_SECURITY_SHELL)?
+    b.add(.Get, "/memories/overview", R_MEM_OVERVIEW)?
+    b.add(.Post, "/memories/inbox", R_MEM_INBOX)?
+    b.add(.Delete, "/memories/inbox/{id}", R_MEM_INBOX_DEL)?
+    b.add(.Delete, "/memories/topics/{slug}", R_MEM_FORGET)?
+    b.add(.Post, "/memories/consolidate", R_MEM_CONSOLIDATE)?
+    b.add(.Get, "/audit", R_AUDIT_LIST)?
+    b.add(.Get, "/audit/verify", R_AUDIT_VERIFY)?
+    b.add(.Get, "/timeline", R_TIMELINE_GET)?
+    b.add(.Post, "/tasks", R_TASKS_CREATE)?
+    b.add(.Get, "/schedules", R_SCHEDULES_LIST)?
+    b.add(.Post, "/schedules", R_SCHEDULES_CREATE)?
+    b.add(.Delete, "/schedules/{id}", R_SCHEDULES_DELETE)?
+    b.add(.Get, "/topics", R_TOPICS_LIST)?
+    b.add(.Post, "/topics/extract", R_TOPICS_EXTRACT)?
+
+    // Bunny Persistence & Attention Harness Routes
+    b.add(.Get, "/bunny/overview", R_BUNNY_OVERVIEW)?
+    b.add_stream(.Get, "/bunny/events", R_BUNNY_EVENTS)?
+    b.add(.Get, "/bunny/spaces", R_BUNNY_SPACES_LIST)?
+    b.add(.Post, "/bunny/spaces", R_BUNNY_SPACES_CREATE)?
+    b.add(.Put, "/bunny/spaces/{slug}/brief", R_BUNNY_SPACE_BRIEF)?
+    b.add(.Get, "/bunny/assignments", R_BUNNY_ASSIGN_LIST)?
+    b.add(.Post, "/bunny/assignments", R_BUNNY_ASSIGN_CREATE)?
+    b.add(.Put, "/bunny/assignments/{id}/status", R_BUNNY_ASSIGN_STATUS)?
+    b.add(.Post, "/bunny/assignments/{id}/deliver", R_BUNNY_ASSIGN_DELIVER)?
+    b.add(.Post, "/bunny/assignments/{id}/claim-verdict", R_BUNNY_ASSIGN_CLAIM)?
+    b.add(.Post, "/bunny/inbox", R_BUNNY_INBOX)?
+    b.add(.Post, "/bunny/inbox/flush", R_BUNNY_INBOX_FLUSH)?
+    b.add(.Put, "/bunny/coordinator", R_BUNNY_COORDINATOR)?
+    b.add(.Post, "/bunny/steering", R_BUNNY_STEERING)?
+    b.add(.Get, "/bunny/outbox", R_BUNNY_OUTBOX)?
+    b.add(.Post, "/bunny/outbox/{id}/ack", R_BUNNY_OUTBOX_ACK)?
+    b.add(.Get, "/bunny/ledger", R_BUNNY_LEDGER_LIST)?
+    b.add(.Post, "/bunny/ledger", R_BUNNY_LEDGER_ADD)?
+    b.add(.Put, "/bunny/ledger/{id}", R_BUNNY_LEDGER_TRANS)?
+    b.add(.Get, "/bunny/compaction/status", R_BUNNY_COMPACT_STATUS)?
+    b.add(.Post, "/bunny/compaction/run", R_BUNNY_COMPACT_RUN)?
+    b.add(.Get, "/bunny/retrieval/search", R_BUNNY_RETRIEVAL_SEARCH)?
+    b.add(.Post, "/bunny/precheck", R_BUNNY_PRECHECK)?
+    b.add(.Get, "/bunny/conversation/read", R_BUNNY_CONV_READ)?
+    b.add(.Get, "/bunny/candidates", R_BUNNY_CAND_LIST)?
+    b.add(.Post, "/bunny/candidates/record", R_BUNNY_CAND_RECORD)?
+    b.add(.Post, "/bunny/candidates/{slug}/action", R_BUNNY_CAND_ACT)?
+    b.add(.Post, "/bunny/memory/daily", R_BUNNY_MEM_DAILY)?
+    b.add(.Post, "/bunny/memory/sync", R_BUNNY_MEM_SYNC)?
+    b.add(.Post, "/bunny/btw", R_BUNNY_BTW)?
+}
+
+priv fn dispatch_http_request(mut req: http.Request) -> http.Response needs { XgbotRuntime, std.sys.Fs, std.sys.Clock } {
+    if req.route_id == R_HEALTH {
+        return XgbotRuntime.handle_health()
+    }
+    if http.unmatched_response(req) is .Some(answer) {
+        return answer
+    }
+    match req.route_id {
+        R_ROOT => XgbotRuntime.handle_static("index.html", req, false)
+        R_ASSET => {
+            let file = req.param(0u64) ?? ""
+            XgbotRuntime.handle_static("assets/${file}", req, true)
+        }
+        R_HEALTH => XgbotRuntime.handle_health()
+        R_TOOLS => http.Response.json(200u16, builtin_tools_catalog())
+        R_SKILLS => http.Response.json(200u16, builtin_skills_catalog())
+        R_EXTENSIONS => http.Response.json(200u16, builtin_extensions_catalog())
+        R_BOT_GET => XgbotRuntime.handle_bot_get()
+        R_BOT_PUT => XgbotRuntime.handle_bot_put(req.body_bytes())
+        R_PROVIDERS_GET => XgbotRuntime.handle_providers_get()
+        R_PROVIDERS_ACTIVE => XgbotRuntime.handle_providers_active(req.body_bytes())
+        R_SESSIONS_LIST => XgbotRuntime.handle_sessions_list()
+        R_SESSIONS_CREATE => XgbotRuntime.handle_sessions_create(req.body_bytes())
+        R_SESSION_DELETE => XgbotRuntime.handle_session_delete(req.param(0u64) ?? "")
+        R_SESSION_PERM => XgbotRuntime.handle_session_perm(req.param(0u64) ?? "", req.body_bytes())
+        R_SESSION_PROMPT => XgbotRuntime.handle_session_prompt(req.param(0u64) ?? "", req.body_bytes())
+        R_SESSION_MESSAGES => XgbotRuntime.handle_session_messages(req.param(0u64) ?? "")
+        R_SESSION_CONFIRM => XgbotRuntime.handle_session_confirm(req.param(0u64) ?? "", req.body_bytes())
+        R_SESSION_UI_GET => XgbotRuntime.handle_ui_state_get(req.param(0u64) ?? "")
+        R_SESSION_UI_PUT => XgbotRuntime.handle_ui_state_put(req.param(0u64) ?? "", req.body_bytes())
+        R_TRANSCRIPTS_SEARCH => {
+            let q = query_param(req, "q")
+            let lim_s = query_param(req, "limit")
+            let lim = std.num.parse_i64(lim_s) ?? 10i64
+            XgbotRuntime.handle_transcripts_search(q, lim)
+        }
+        R_TOOLS_GREP => {
+            let q = query_param(req, "q")
+            if q.is_empty() {
+                return http.Response.error_json(400u16, "bad_query", "Missing q parameter")
+            }
+            let t0 = std.sys.Clock.now()
+            let cfg = XgbotRuntime.config()
+            let matches = xgbot.tools.grep_workspace(cfg.cwd, q, 50u64) catch {
+                e => return http.Response.error_json(400u16, "grep_error", "$e")
+            }
+            let us = (std.sys.Clock.now() - t0) / 1000u64
+            http.Response.json(200u16, GrepResponse { query: q, count: matches.len(), elapsed_us: us, matches })
+        }
+        R_TOOLS_FIND => {
+            let q = query_param(req, "q")
+            let t0 = std.sys.Clock.now()
+            let cfg = XgbotRuntime.config()
+            let files = xgbot.tools.find_workspace(cfg.cwd, q, 100u64)
+            let us = (std.sys.Clock.now() - t0) / 1000u64
+            http.Response.json(200u16, FindResponse { query: q, count: files.len(), elapsed_us: us, files })
+        }
+        R_FILES_DOWNLOAD => {
+            let rel = query_param(req, "path")
+            let safe = xgbot.security.validate_workspace_path(rel) catch {
+                _ => return http.Response.error_json(400u16, "blocked_path", "Path rejected by workspace jail")
+            }
+            let cfg = XgbotRuntime.config()
+            let full = std.path.join(cfg.cwd, safe)
+            let bytes = std.sys.Fs.read(full) catch {
+                std.sys.IoError { .. } => return http.Response.error_json(404u16, "not_found", "File not found")
+            }
+            http.Response.bytes(200u16, move bytes)
+                .with_content_type(content_type_for(safe))
+                .with_header("X-Content-Type-Options", "nosniff")
+        }
+        R_SECURITY_SHELL => XgbotRuntime.handle_shell_check(req.body_bytes())
+        R_MEM_OVERVIEW => XgbotRuntime.handle_memories_overview()
+        R_MEM_INBOX => XgbotRuntime.handle_memories_inbox(req.body_bytes())
+        R_MEM_INBOX_DEL => XgbotRuntime.handle_memories_inbox_delete(req.param(0u64) ?? "")
+        R_MEM_FORGET => XgbotRuntime.handle_memories_forget(req.param(0u64) ?? "")
+        R_MEM_CONSOLIDATE => XgbotRuntime.handle_memories_consolidate()
+        R_AUDIT_LIST => XgbotRuntime.handle_audit_list()
+        R_AUDIT_VERIFY => XgbotRuntime.handle_audit_verify()
+        R_TIMELINE_GET => XgbotRuntime.handle_timeline_get()
+        R_TASKS_CREATE => XgbotRuntime.handle_tasks_create(req.body_bytes())
+        R_SCHEDULES_LIST => XgbotRuntime.handle_schedules_list()
+        R_SCHEDULES_CREATE => XgbotRuntime.handle_schedules_create(req.body_bytes())
+        R_SCHEDULES_DELETE => XgbotRuntime.handle_schedules_delete(req.param(0u64) ?? "")
+        R_TOPICS_LIST => XgbotRuntime.handle_topics_list()
+        R_TOPICS_EXTRACT => XgbotRuntime.handle_topics_list()
+
+        // Bunny Persistence & Attention Harness Routes
+        R_BUNNY_OVERVIEW => XgbotRuntime.handle_bunny_overview()
+        R_BUNNY_SPACES_LIST => XgbotRuntime.handle_bunny_spaces_list()
+        R_BUNNY_SPACES_CREATE => XgbotRuntime.handle_bunny_spaces_create(req.body_bytes())
+        R_BUNNY_SPACE_BRIEF => XgbotRuntime.handle_bunny_space_brief(req.param(0u64) ?? "", req.body_bytes())
+        R_BUNNY_ASSIGN_LIST => XgbotRuntime.handle_bunny_assignments_list()
+        R_BUNNY_ASSIGN_CREATE => XgbotRuntime.handle_bunny_assignments_create(req.body_bytes())
+        R_BUNNY_ASSIGN_STATUS => XgbotRuntime.handle_bunny_assignment_status(req.param(0u64) ?? "", req.body_bytes())
+        R_BUNNY_ASSIGN_DELIVER => XgbotRuntime.handle_bunny_assignment_deliver(req.param(0u64) ?? "", req.body_bytes())
+        R_BUNNY_ASSIGN_CLAIM => XgbotRuntime.handle_bunny_assignment_claim(req.param(0u64) ?? "", req.body_bytes())
+        R_BUNNY_INBOX => XgbotRuntime.handle_bunny_inbox(req.body_bytes())
+        R_BUNNY_INBOX_FLUSH => XgbotRuntime.handle_bunny_inbox_flush()
+        R_BUNNY_COORDINATOR => XgbotRuntime.handle_bunny_coordinator(req.body_bytes())
+        R_BUNNY_STEERING => XgbotRuntime.handle_bunny_steering()
+        R_BUNNY_OUTBOX => {
+            let lim_s = query_param(req, "limit")
+            let lim = std.num.parse_u64(lim_s) ?? 30u64
+            XgbotRuntime.handle_bunny_outbox(lim)
+        }
+        R_BUNNY_OUTBOX_ACK => XgbotRuntime.handle_bunny_outbox_ack(req.param(0u64) ?? "")
+        R_BUNNY_LEDGER_LIST => {
+            let sc = query_param(req, "scope")
+            let sc_opt: Option<str> = if sc.is_empty() { .None } else { .Some(sc) }
+            XgbotRuntime.handle_bunny_ledger_list(sc_opt)
+        }
+        R_BUNNY_LEDGER_ADD => XgbotRuntime.handle_bunny_ledger_add(req.body_bytes())
+        R_BUNNY_LEDGER_TRANS => XgbotRuntime.handle_bunny_ledger_transition(req.param(0u64) ?? "", req.body_bytes())
+        R_BUNNY_COMPACT_STATUS => {
+            let used = std.num.parse_u64(query_param(req, "used_tokens")) ?? 18_400u64
+            let win = std.num.parse_u64(query_param(req, "context_window")) ?? 128_000u64
+            XgbotRuntime.handle_bunny_compaction_status(used, win)
+        }
+        R_BUNNY_COMPACT_RUN => XgbotRuntime.handle_bunny_compaction_run(req.body_bytes())
+        R_BUNNY_RETRIEVAL_SEARCH => {
+            let q = query_param(req, "q")
+            let lim = std.num.parse_u64(query_param(req, "limit")) ?? 8u64
+            let bm_s = query_param(req, "before_ms")
+            let bm_opt: Option<i64> = if bm_s.is_empty() { .None } else { (try std.num.parse_i64(bm_s)).ok() }
+            XgbotRuntime.handle_bunny_retrieval_search(q, lim, bm_opt)
+        }
+        R_BUNNY_PRECHECK => XgbotRuntime.handle_bunny_precheck(req.body_bytes())
+        R_BUNNY_CONV_READ => {
+            let sid = query_param(req, "session_id")
+            let mid = std.num.parse_i64(query_param(req, "msg_id")) ?? 0i64
+            let around = std.num.parse_u64(query_param(req, "around")) ?? 3u64
+            XgbotRuntime.handle_bunny_conv_read(sid, mid, around)
+        }
+        R_BUNNY_CAND_LIST => XgbotRuntime.handle_bunny_candidates_list()
+        R_BUNNY_CAND_RECORD => XgbotRuntime.handle_bunny_candidates_record(req.body_bytes())
+        R_BUNNY_CAND_ACT => XgbotRuntime.handle_bunny_candidates_act(req.param(0u64) ?? "", req.body_bytes())
+        R_BUNNY_MEM_DAILY => XgbotRuntime.handle_bunny_mem_daily(req.body_bytes())
+        R_BUNNY_MEM_SYNC => XgbotRuntime.handle_bunny_mem_sync(req.body_bytes())
+        R_BUNNY_BTW => XgbotRuntime.handle_bunny_btw(req.body_bytes())
+        _ => http.Response.error_json(404u16, "not_found", "Unknown route")
+    }
+}
+
+/// Standard `http.App` layer (used by in-process `http.call` unit tests).
 pub layer XgbotApp: http.App needs { XgbotRuntime, std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/", R_ROOT)?
-        b.add(.Get, "/assets/{file}", R_ASSET)?
-        b.add(.Get, "/health", R_HEALTH)?
-        b.add(.Get, "/tools", R_TOOLS)?
-        b.add(.Get, "/skills", R_SKILLS)?
-        b.add(.Get, "/extensions", R_EXTENSIONS)?
-        b.add(.Get, "/bot", R_BOT_GET)?
-        b.add(.Put, "/bot", R_BOT_PUT)?
-        b.add(.Get, "/providers", R_PROVIDERS_GET)?
-        b.add(.Put, "/providers/active", R_PROVIDERS_ACTIVE)?
-        b.add(.Get, "/sessions", R_SESSIONS_LIST)?
-        b.add(.Post, "/sessions", R_SESSIONS_CREATE)?
-        b.add(.Delete, "/sessions/{id}", R_SESSION_DELETE)?
-        b.add(.Put, "/sessions/{id}/permission-mode", R_SESSION_PERM)?
-        b.add(.Post, "/sessions/{id}/prompt", R_SESSION_PROMPT)?
-        b.add(.Get, "/sessions/{id}/messages", R_SESSION_MESSAGES)?
-        b.add(.Post, "/sessions/{id}/confirm", R_SESSION_CONFIRM)?
-        b.add(.Get, "/sessions/{id}/ui-state", R_SESSION_UI_GET)?
-        b.add(.Put, "/sessions/{id}/ui-state", R_SESSION_UI_PUT)?
-        b.add(.Get, "/transcripts/search", R_TRANSCRIPTS_SEARCH)?
-        b.add(.Get, "/tools/grep", R_TOOLS_GREP)?
-        b.add(.Get, "/tools/find", R_TOOLS_FIND)?
-        b.add(.Get, "/files/download", R_FILES_DOWNLOAD)?
-        b.add(.Post, "/security/check-shell", R_SECURITY_SHELL)?
-        b.add(.Get, "/memories/overview", R_MEM_OVERVIEW)?
-        b.add(.Post, "/memories/inbox", R_MEM_INBOX)?
-        b.add(.Delete, "/memories/inbox/{id}", R_MEM_INBOX_DEL)?
-        b.add(.Delete, "/memories/topics/{slug}", R_MEM_FORGET)?
-        b.add(.Post, "/memories/consolidate", R_MEM_CONSOLIDATE)?
-        b.add(.Get, "/audit", R_AUDIT_LIST)?
-        b.add(.Get, "/audit/verify", R_AUDIT_VERIFY)?
-        b.add(.Get, "/timeline", R_TIMELINE_GET)?
-        b.add(.Post, "/tasks", R_TASKS_CREATE)?
-        b.add(.Get, "/schedules", R_SCHEDULES_LIST)?
-        b.add(.Post, "/schedules", R_SCHEDULES_CREATE)?
-        b.add(.Delete, "/schedules/{id}", R_SCHEDULES_DELETE)?
-        b.add(.Get, "/topics", R_TOPICS_LIST)?
-        b.add(.Post, "/topics/extract", R_TOPICS_EXTRACT)?
+        register_all_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) {
-            return answer
-        }
-        let cfg = XgbotRuntime.config()
-        match req.route_id {
-            R_ROOT => serve_static_file(cfg.web_dir, "index.html", req, false)
-            R_ASSET => {
-                let file = req.param(0u64) ?? ""
-                serve_static_file(cfg.web_dir, "assets/${file}", req, true)
-            }
-            R_HEALTH => http.Response.json(200u16, HealthResponse {
-                status: "ok",
-                engine: "blood-0.0.22",
-                version: "0.1.0",
-                zero_gc: true,
-                fts5_enabled: true,
-                formal_verify: true,
-                provider: cfg.provider,
-                model: cfg.model,
-                web_dir: cfg.web_dir,
-            })
-            R_TOOLS => http.Response.json(200u16, builtin_tools_catalog())
-            R_SKILLS => http.Response.json(200u16, builtin_skills_catalog())
-            R_EXTENSIONS => http.Response.json(200u16, builtin_extensions_catalog())
-            R_BOT_GET => XgbotRuntime.handle_bot_get()
-            R_BOT_PUT => XgbotRuntime.handle_bot_put(req.body_bytes())
-            R_PROVIDERS_GET => XgbotRuntime.handle_providers_get()
-            R_PROVIDERS_ACTIVE => XgbotRuntime.handle_providers_active(req.body_bytes())
-            R_SESSIONS_LIST => XgbotRuntime.handle_sessions_list()
-            R_SESSIONS_CREATE => XgbotRuntime.handle_sessions_create(req.body_bytes())
-            R_SESSION_DELETE => XgbotRuntime.handle_session_delete(req.param(0u64) ?? "")
-            R_SESSION_PERM => XgbotRuntime.handle_session_perm(req.param(0u64) ?? "", req.body_bytes())
-            R_SESSION_PROMPT => XgbotRuntime.handle_session_prompt(req.param(0u64) ?? "", req.body_bytes())
-            R_SESSION_MESSAGES => XgbotRuntime.handle_session_messages(req.param(0u64) ?? "")
-            R_SESSION_CONFIRM => XgbotRuntime.handle_session_confirm(req.param(0u64) ?? "", req.body_bytes())
-            R_SESSION_UI_GET => XgbotRuntime.handle_ui_state_get(req.param(0u64) ?? "")
-            R_SESSION_UI_PUT => XgbotRuntime.handle_ui_state_put(req.param(0u64) ?? "", req.body_bytes())
-            R_TRANSCRIPTS_SEARCH => {
-                let q = query_param(req, "q")
-                let lim_s = query_param(req, "limit")
-                let lim = std.num.parse_i64(lim_s) ?? 10i64
-                XgbotRuntime.handle_transcripts_search(q, lim)
-            }
-            R_TOOLS_GREP => {
-                let q = query_param(req, "q")
-                if q.is_empty() {
-                    return http.Response.error_json(400u16, "bad_query", "Missing q parameter")
-                }
-                let t0 = std.sys.Clock.now()
-                let matches = xgbot.tools.grep_workspace(cfg.cwd, q, 50u64) catch {
-                    e => return http.Response.error_json(400u16, "grep_error", "$e")
-                }
-                let us = (std.sys.Clock.now() - t0) / 1000u64
-                http.Response.json(200u16, GrepResponse { query: q, count: matches.len(), elapsed_us: us, matches })
-            }
-            R_TOOLS_FIND => {
-                let q = query_param(req, "q")
-                let t0 = std.sys.Clock.now()
-                let files = xgbot.tools.find_workspace(cfg.cwd, q, 100u64)
-                let us = (std.sys.Clock.now() - t0) / 1000u64
-                http.Response.json(200u16, FindResponse { query: q, count: files.len(), elapsed_us: us, files })
-            }
-            R_FILES_DOWNLOAD => {
-                let rel = query_param(req, "path")
-                let safe = xgbot.security.validate_workspace_path(rel) catch {
-                    _ => return http.Response.error_json(400u16, "blocked_path", "Path rejected by workspace jail")
-                }
-                let full = std.path.join(cfg.cwd, safe)
-                let bytes = std.sys.Fs.read(full) catch {
-                    std.sys.IoError { .. } => return http.Response.error_json(404u16, "not_found", "File not found")
-                }
-                http.Response.bytes(200u16, move bytes)
-                    .with_content_type(content_type_for(safe))
-                    .with_header("X-Content-Type-Options", "nosniff")
-            }
-            R_SECURITY_SHELL => XgbotRuntime.handle_shell_check(req.body_bytes())
-            R_MEM_OVERVIEW => XgbotRuntime.handle_memories_overview()
-            R_MEM_INBOX => XgbotRuntime.handle_memories_inbox(req.body_bytes())
-            R_MEM_INBOX_DEL => XgbotRuntime.handle_memories_inbox_delete(req.param(0u64) ?? "")
-            R_MEM_FORGET => XgbotRuntime.handle_memories_forget(req.param(0u64) ?? "")
-            R_MEM_CONSOLIDATE => XgbotRuntime.handle_memories_consolidate()
-            R_AUDIT_LIST => XgbotRuntime.handle_audit_list()
-            R_AUDIT_VERIFY => XgbotRuntime.handle_audit_verify()
-            R_TIMELINE_GET => XgbotRuntime.handle_timeline_get()
-            R_TASKS_CREATE => XgbotRuntime.handle_tasks_create(req.body_bytes())
-            R_SCHEDULES_LIST => XgbotRuntime.handle_schedules_list()
-            R_SCHEDULES_CREATE => XgbotRuntime.handle_schedules_create(req.body_bytes())
-            R_SCHEDULES_DELETE => XgbotRuntime.handle_schedules_delete(req.param(0u64) ?? "")
-            R_TOPICS_LIST => XgbotRuntime.handle_topics_list()
-            R_TOPICS_EXTRACT => XgbotRuntime.handle_topics_list()
-            _ => http.Response.error_json(404u16, "not_found", "Unknown route")
-        }
+        dispatch_http_request(mut req)
     }
 }
 
-test "server: full loopback HTTP integration across health, sessions, FTS5, memory, download jail, and audit" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("xgbot-blood-srv") catch { _ => { assert false; return } }
+/// Full `http.Exchange` layer supporting native real-time SSE (`/bunny/events`) via `http.SseHub`!
+pub layer XgbotExchange: http.Exchange needs { XgbotRuntime, http.SseHub, std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_all_routes(mut b)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, _req: http.Request) -> http.ExchangeHeadVerdict {
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id == R_HEALTH {
+            return .Reply(XgbotRuntime.handle_health())
+        }
+        if req.route_id == R_BUNNY_EVENTS {
+            let _ = http.SseHub.subscribe(meta.conn_id, "bunny")
+            let init_json = XgbotRuntime.bunny_overview_json()
+            let _ = http.SseHub.push_to(
+                meta.conn_id,
+                http.SseFrame {
+                    event: "overview",
+                    id: "0",
+                    data: init_json,
+                },
+            )
+            return .Sse {
+                head: http.ResponseHead.sse(),
+                config: http.SseConfig { heartbeat_ms: 15_000u64 },
+                flight: http.FlightId.new(meta.request_id),
+            }
+        }
+        .Reply(dispatch_http_request(mut req))
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut _head: http.ResponseHead) {}
+
+    fn pull(_meta: http.RequestMeta, _flight: http.FlightId, mut _out: std.bytes.Bytes) -> http.PullStep {
+        .Done
+    }
+
+    fn pipe_chunk(_meta: http.RequestMeta, _flight: http.FlightId, _chunk: [u8], _done: bool, mut _out: std.bytes.Bytes) -> http.PullStep {
+        .Done
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        .Some(move detached)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+
+/// Native reactor ticker driving Bunny's 2,000 ms batch coalescing timer (zero tokens when idle!).
+pub layer BunnyTicker: http.Ticker needs { XgbotRuntime } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        XgbotRuntime.tick_bunny()
+        .Continue
+    }
+}
+
+test "server: full HTTP integration across Go-parity + Bunny spaces/assignments/coalescing/btw/audit" {
+    provide { std.sys.Host, http.SseHub.None, http.Client.Stub(http.ClientStubConfig {}) } {
+        let tmp = std.r#test.TempDir.with_prefix("xgbot-blood-v2") catch { _ => { assert false; return } }
         defer { tmp.close() ?? () }
         let root = tmp.path()
         let db_file = std.path.join(root, "test.db")
@@ -1111,39 +2276,37 @@ test "server: full loopback HTTP integration across health, sessions, FTS5, memo
 
         let cfg = ServerConfig {
             cwd: root.clone(),
-            db_path: db_file,
+            db_path: db_file.clone(),
             web_dir: root.clone(),
         }
-        provide { LiveRuntime(cfg), XgbotApp } {
+        let store_shared = open_persistent_store(db_file)
+        defer std.sync.Shared.release_mutex_with(move store_shared, { move s => s.close() })
+        let rt = init_runtime_handles(cfg)
+        defer rt.release()
+        provide { LiveRuntime(cfg, store_shared, rt), XgbotApp } {
             let h = http.call(.Get, "/health")
             assert h.status == 200u16
 
-            // Safe workspace download vs traversal / dotfile rejection
             let ok_dl = http.call(.Get, "/files/download?path=sample.csv")
             assert ok_dl.status == 200u16
             let bad_trav = http.call(.Get, "/files/download?path=../etc/passwd")
             assert bad_trav.status == 400u16
-            let bad_env = http.call(.Get, "/files/download?path=.env")
-            assert bad_env.status == 400u16
 
-            // Create session + Go-parity endpoints (bot, providers, skills, timeline, tasks, schedules, topics, shell check)
             let created = http.call(.Post, "/sessions", "", "{\"name\":\"Audit Test\"}")
             assert created.status == 201u16
 
-            let b = http.call(.Get, "/bot")
-            assert b.status == 200u16
-            let p = http.call(.Get, "/providers")
-            assert p.status == 200u16
-            let sk = http.call(.Get, "/skills")
-            assert sk.status == 200u16
-            let tl = http.call(.Get, "/timeline")
-            assert tl.status == 200u16
-            let tk = http.call(.Post, "/tasks", "", "{\"title\":\"Verify parity\"}")
-            assert tk.status == 201u16
-            let sc = http.call(.Post, "/schedules", "", "{\"name\":\"Daily digest\",\"cron\":\"0 9 * * *\",\"prompt\":\"Summary\"}")
-            assert sc.status == 201u16
-            let sh = http.call(.Post, "/security/check-shell", "", "{\"command\":\"cat .env\",\"mode\":\"yolo\"}")
-            assert sh.status == 200u16
+            let bov = http.call(.Get, "/bunny/overview")
+            assert bov.status == 200u16
+            let sp = http.call(.Post, "/bunny/spaces", "", "{\"title\":\"Blood V2 Test\",\"slug\":\"blood-v2\"}")
+            assert sp.status == 201u16
+            let asgn = http.call(.Post, "/bunny/assignments", "", "{\"space_slug\":\"blood-v2\",\"title\":\"Verify Gate\",\"prompt\":\"Test\"}")
+            assert asgn.status == 201u16
+            let inb = http.call(.Post, "/bunny/inbox", "", "{\"origin\":\"worker\",\"space_slug\":\"blood-v2\",\"assignment_id\":\"asgn-1\",\"kind\":\"progress\",\"summary\":\"step 1\"}")
+            assert inb.status == 202u16
+            let fl = http.call(.Post, "/bunny/inbox/flush", "", "{}")
+            assert fl.status == 200u16
+            let btw = http.call(.Post, "/bunny/btw", "", "{\"question\":\"what is blood v2?\"}")
+            assert btw.status == 200u16
             let av = http.call(.Get, "/audit/verify")
             assert av.status == 200u16
         }

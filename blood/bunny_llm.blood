@@ -1,0 +1,196 @@
+namespace xgbot.bunny_llm
+
+// Lazy Native HTTPS/TLS LLM Client for XGbot-Blood v2:
+// - Powered by Blood's built-in `http.Client` (`http.Client.Live`) + `std.sys.Env`
+// - Resolves API keys from request config or standard environment variables:
+//     OPENAI_API_KEY / DEEPSEEK_API_KEY / MINIMAX_API_KEY / ANTHROPIC_API_KEY
+// - Supports OpenAI-compatible `/chat/completions` (OpenAI, DeepSeek, MiniMax) and Anthropic `/messages`
+// - Zero overhead when offline (`local-blood` or no API key configured) — returns `.None` instantly
+//   for deterministic local execution.
+
+@derive(std.Json)
+pub struct LlmRequest {
+    pub provider: str
+    pub model: str
+    pub base_url: str = ""
+    pub api_key: str = ""
+    pub system_prompt: str
+    pub user_prompt: str
+    pub max_tokens: u64 = 512u64
+}
+
+@derive(std.Json, std.Show)
+pub struct LlmResponse {
+    pub text: str
+    pub mode: str
+    pub provider: str
+    pub model: str
+}
+
+@derive(std.Json)
+priv struct OpenAiMsg {
+    role: str
+    content: str
+}
+
+@derive(std.Json)
+priv struct OpenAiReq {
+    model: str
+    messages: Vec<OpenAiMsg>
+    max_tokens: u64
+    stream: bool
+}
+
+@derive(std.Json)
+priv struct OpenAiChoiceMsg {
+    content: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct OpenAiChoice {
+    message: Option<OpenAiChoiceMsg> = .None
+}
+
+@derive(std.Json)
+priv struct OpenAiResp {
+    choices: Vec<OpenAiChoice> = []
+}
+
+@derive(std.Json)
+priv struct AnthropicReq {
+    model: str
+    max_tokens: u64
+    system: str
+    messages: Vec<OpenAiMsg>
+}
+
+@derive(std.Json)
+priv struct AnthropicContentBlock {
+    text: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct AnthropicResp {
+    content: Vec<AnthropicContentBlock> = []
+}
+
+pub fn resolve_api_key(provider: str, explicit_key: str) -> Option<str> needs { std.sys.Env } {
+    if !explicit_key.trim().is_empty() {
+        return .Some(explicit_key.trim())
+    }
+    if provider == "openai" {
+        return std.sys.Env.var_non_empty("OPENAI_API_KEY")
+    }
+    if provider == "deepseek" {
+        return std.sys.Env.var_non_empty("DEEPSEEK_API_KEY")
+    }
+    if provider == "minimax" {
+        return std.sys.Env.var_non_empty("MINIMAX_API_KEY")
+    }
+    if provider == "anthropic" {
+        return std.sys.Env.var_non_empty("ANTHROPIC_API_KEY")
+    }
+    .None
+}
+
+pub fn default_base_url(provider: str) -> str {
+    if provider == "openai" { return "https://api.openai.com/v1" }
+    if provider == "deepseek" { return "https://api.deepseek.com/v1" }
+    if provider == "minimax" { return "https://api.minimax.chat/v1" }
+    if provider == "anthropic" { return "https://api.anthropic.com/v1" }
+    ""
+}
+
+/// Attempts a live HTTPS completion when an API key is available; returns `.None` if offline or key absent.
+pub fn try_live_completion(req: LlmRequest) -> Option<LlmResponse> needs { std.sys.Env, http.Client } {
+    if req.provider == "local-blood" || req.provider == "local-rust" {
+        return .None
+    }
+    let key = if resolve_api_key(req.provider, req.api_key) is .Some(k) {
+        k
+    } else {
+        return .None
+    }
+    let base = if !req.base_url.trim().is_empty() {
+        req.base_url.trim()
+    } else {
+        default_base_url(req.provider)
+    }
+    if base.is_empty() {
+        return .None
+    }
+
+    if req.provider == "anthropic" {
+        let url = "${base}/messages"
+        let body = AnthropicReq {
+            model: req.model.clone(),
+            max_tokens: req.max_tokens,
+            system: req.system_prompt.clone(),
+            messages: [OpenAiMsg { role: "user", content: req.user_prompt.clone() }],
+        }
+        let creq = http.ClientRequest.post(url)
+            .with_header("x-api-key", key) catch { _ => return .None }
+        let creq2 = creq.with_header("anthropic-version", "2023-06-01") catch { _ => return .None }
+        let creq3 = creq2.with_json(body)
+        let resp = http.Client.execute(creq3) catch { _ => return .None }
+        if resp.status < 200u16 || resp.status >= 300u16 {
+            return .None
+        }
+        let decoded = std.json.decode_bytes<AnthropicResp>(resp.body.view_of()) catch { _ => return .None }
+        if !decoded.content.is_empty() {
+            if decoded.content[0u64].text is .Some(txt) {
+                return .Some(LlmResponse {
+                    text: txt.clone(),
+                    mode: "live_https_anthropic",
+                    provider: req.provider.clone(),
+                    model: req.model.clone(),
+                })
+            }
+        }
+        return .None
+    }
+
+    let url = "${base}/chat/completions"
+    let body = OpenAiReq {
+        model: req.model.clone(),
+        messages: [
+            OpenAiMsg { role: "system", content: req.system_prompt.clone() },
+            OpenAiMsg { role: "user", content: req.user_prompt.clone() },
+        ],
+        max_tokens: req.max_tokens,
+        stream: false,
+    }
+    let creq = http.ClientRequest.post(url)
+        .with_bearer(key) catch { _ => return .None }
+    let creq2 = creq.with_json(body)
+    let resp = http.Client.execute(creq2) catch { _ => return .None }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .None
+    }
+    let decoded = std.json.decode_bytes<OpenAiResp>(resp.body.view_of()) catch { _ => return .None }
+    if !decoded.choices.is_empty() {
+        if decoded.choices[0u64].message is .Some(m) {
+            if m.content is .Some(txt) {
+                return .Some(LlmResponse {
+                    text: txt.clone(),
+                    mode: "live_https_openai_compat",
+                    provider: req.provider.clone(),
+                    model: req.model.clone(),
+                })
+            }
+        }
+    }
+    .None
+}
+
+test "bunny_llm: offline fallback returns None cleanly when no API key is present" {
+    provide { std.sys.Env.Empty, http.Client.Stub(http.ClientStubConfig {}) } {
+        let res = try_live_completion(LlmRequest {
+            provider: "deepseek",
+            model: "deepseek-flash",
+            system_prompt: "sys",
+            user_prompt: "hello",
+        })
+        assert res is .None
+    }
+}

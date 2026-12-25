@@ -62,15 +62,22 @@ import {
 
 import {
   api,
+  type AssignmentView,
   type AuditEntry,
   type AuditVerifyReport,
   type BotProfile,
+  type BunnyOverview,
+  type CandidateView,
+  type CompactionStatus,
   type HealthResponse,
+  type LedgerOverview,
   type MemoryOverviewResponse,
+  type OutboxEvent,
   type ProvidersResponse,
   type ScheduleRecord,
   type SessionInfo,
   type SkillSpec,
+  type SpaceView,
   type TaskRecord,
   type ToolCallTrace,
   type ToolSpec,
@@ -79,6 +86,7 @@ import {
 
 import {HistoryDrawer} from '../components/HistoryDrawer';
 import {BotProfileDrawer} from '../components/BotProfileDrawer';
+import {BunnyDrawer} from '../components/BunnyDrawer';
 import {InteractiveRolloutCard} from '../components/InteractiveRolloutCard';
 import {
   AppsDialog,
@@ -205,9 +213,18 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
   const [auditReport, setAuditReport] = useState<AuditVerifyReport | null>(null);
 
-  // Drawers & Modals (1:1 parity with Go UI)
+  // Drawers & Modals (1:1 parity with Go UI + Full Bunny Workbench)
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
+  const [isBunnyOpen, setIsBunnyOpen] = useState(false);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [bunnyOverview, setBunnyOverview] = useState<BunnyOverview | null>(null);
+  const [bunnySpaces, setBunnySpaces] = useState<SpaceView[]>([]);
+  const [bunnyAssignments, setBunnyAssignments] = useState<AssignmentView[]>([]);
+  const [bunnyOutbox, setBunnyOutbox] = useState<OutboxEvent[]>([]);
+  const [bunnyLedger, setBunnyLedger] = useState<LedgerOverview | null>(null);
+  const [bunnyCandidates, setBunnyCandidates] = useState<CandidateView[]>([]);
+  const [bunnyCompaction, setBunnyCompaction] = useState<CompactionStatus | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -242,6 +259,29 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
     }
   }, []);
 
+  const refreshBunny = useCallback(async () => {
+    try {
+      const [ov, sp, asgn, out, ldg, cands, comp] = await Promise.all([
+        api.bunnyOverview(),
+        api.bunnySpaces(),
+        api.bunnyAssignments(),
+        api.bunnyOutbox(30),
+        api.bunnyLedger(),
+        api.bunnyCandidates(),
+        api.bunnyCompactionStatus(18400, 128000),
+      ]);
+      setBunnyOverview(ov);
+      setBunnySpaces(sp);
+      setBunnyAssignments(asgn);
+      setBunnyOutbox(out);
+      setBunnyLedger(ldg);
+      setBunnyCandidates(cands);
+      setBunnyCompaction(comp);
+    } catch {
+      // Backwards compatible with Go/Blood servers that do not expose /bunny/*
+    }
+  }, []);
+
   const refreshWorkspace = useCallback(async () => {
     try {
       const [mem, entries, verify, tl, scheds, tps, provs, botProf] = await Promise.all([
@@ -265,10 +305,11 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
       setBot(botProf);
       setWebSearchEnabled(botProf.web_search);
       setIsOffline(false);
+      await refreshBunny();
     } catch {
       setIsOffline(true);
     }
-  }, []);
+  }, [refreshBunny]);
 
   const refreshSessions = useCallback(async () => {
     const list = await api.listSessions();
@@ -309,7 +350,7 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
           setIsOffline(true);
           showToast({
             type: 'error',
-            body: `连接 Blood 后端失败: ${err instanceof Error ? err.message : String(err)}`,
+            body: `连接 XGbot 后端失败: ${err instanceof Error ? err.message : String(err)}`,
             uniqueID: 'boot-err',
           });
         }
@@ -320,6 +361,35 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
       cancelled = true;
     };
   }, [loadSessionMessages, refreshWorkspace, showToast]);
+
+  // Live Tokio SSE subscription for L0/L1/L2 Bunny Attention Gate
+  useEffect(() => {
+    if (!health?.bunny_enabled || typeof EventSource === 'undefined') return;
+    const es = new EventSource('/bunny/events');
+    es.onopen = () => setSseConnected(true);
+    es.onerror = () => setSseConnected(false);
+    es.addEventListener('outbox.push', evt => {
+      void refreshBunny();
+      try {
+        const parsed = JSON.parse((evt as MessageEvent).data) as {
+          level?: string;
+          payload?: {title?: string};
+        };
+        if (parsed.level === 'l2_interrupt' && parsed.payload?.title) {
+          showToast({
+            body: `[Bunny L2] ${parsed.payload.title}`,
+            uniqueID: `bunny-l2-${Date.now()}`,
+          });
+        }
+      } catch {
+        // ignore malformed event
+      }
+    });
+    return () => {
+      es.close();
+      setSseConnected(false);
+    };
+  }, [health?.bunny_enabled, refreshBunny, showToast]);
 
   // Global keyboard shortcuts matching Go web/app.mjs (Ctrl+K, Ctrl+,, Ctrl+/)
   useEffect(() => {
@@ -600,6 +670,20 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
             endContent={
               <HStack gap={2} vAlign="center">
                 <Button
+                  label={`Bunny 协调台${
+                    bunnyOutbox.filter(e => !e.acknowledged && e.level === 'l2_interrupt').length > 0
+                      ? ` (${bunnyOutbox.filter(e => !e.acknowledged && e.level === 'l2_interrupt').length})`
+                      : ''
+                  }`}
+                  size="sm"
+                  variant="secondary"
+                  icon={<Icon icon={SparklesIcon} size="sm" />}
+                  onClick={() => {
+                    setIsBunnyOpen(true);
+                    void refreshBunny();
+                  }}
+                />
+                <Button
                   label={`${bot.name} ▾`}
                   size="sm"
                   variant="secondary"
@@ -749,7 +833,7 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
                       onChange={setComposerValue}
                       isDisabled={isSending}
                       onSubmit={val => void handleSend(val)}
-                      placeholder="消息（支持 /grep 关键词 调用 Blood SIMD 搜索，或 Ctrl+K 检索历史）"
+                      placeholder="消息（支持 /btw 隔离支线提问、/grep 关键词 SIMD 搜索，或 Ctrl+K 检索历史）"
                       input={<ChatComposerInput />}
                       drawer={
                         isToolsBarOpen ? (
@@ -760,6 +844,13 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
                               variant="ghost"
                               icon={<Icon icon={PaperClipIcon} size="sm" />}
                               onClick={() => fileInputRef.current?.click()}
+                            />
+                            <Button
+                              label="/btw 支线"
+                              size="sm"
+                              variant="ghost"
+                              icon={<Icon icon={SparklesIcon} size="sm" />}
+                              onClick={() => setComposerValue(prev => (prev.startsWith('/btw ') ? prev : `/btw ${prev}`))}
                             />
                             <Switch
                               label="联网搜索"
@@ -823,7 +914,7 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
                               icon={<Icon icon={QueueListIcon} size="sm" />}
                               onClick={() =>
                                 showToast({
-                                  body: `当前会话共 ${messages.length} 条消息 · FTS5 已索引`,
+                                  body: `当前会话共 ${messages.length} 条消息 · WAL 双列 FTS5 已索引`,
                                   uniqueID: 'outline',
                                 })
                               }
@@ -844,7 +935,17 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
                       }
                       headerContext={
                         <HStack gap={2} vAlign="center">
-                          <Badge label="Blood Zero-GC" variant="success" />
+                          <Token
+                            label={
+                              health?.bunny_enabled
+                                ? health?.engine?.startsWith('blood')
+                                  ? 'Blood · Vec Arena · Bunny'
+                                  : 'Tokio · Vec Arena · Bunny'
+                                : health?.engine?.startsWith('rust')
+                                  ? 'Rust Ultra Zero-GC'
+                                  : 'Blood Zero-GC'
+                            }
+                          />
                           <Text type="supporting" color="secondary">
                             {auditReport?.valid
                               ? `Audit OK (${auditReport.count})`
@@ -867,9 +968,25 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
                           {bot.greeting}
                         </Text>
                         <HStack gap={2} wrap="wrap">
-                          <Badge label="Blood 0.0.22 Zero-GC" variant="success" />
-                          <Badge label="bsqlite FTS5" variant="blue" />
-                          <Badge label="pkg/verify Formal Verified" variant="purple" />
+                          <Token
+                            label={
+                              health?.bunny_enabled
+                                ? health?.engine?.startsWith('blood')
+                                  ? 'Blood 0.0.22 · Vec Arena · Bunny'
+                                  : 'Rust Tokio · Vec Arena · Bunny'
+                                : health?.engine?.startsWith('rust')
+                                  ? 'Rust Ultra Zero-GC'
+                                  : 'Blood 0.0.22 Zero-GC'
+                            }
+                          />
+                          <Token label="SQLite WAL 双列 FTS5" />
+                          <Token
+                            label={
+                              health?.engine?.startsWith('blood')
+                                ? '4× pkg/verify Formal Verified'
+                                : '4× BFS Formal Verified'
+                            }
+                          />
                         </HStack>
                       </VStack>
 
@@ -1044,6 +1161,21 @@ export default function XgbotAstryxWorkbench({themeSlug, onToggleTheme}: Props) 
           setIsSearchOpen(true);
         }}
         onOpenSettings={openSettings}
+      />
+
+      {/* Full MiniMax Bunny Persistence & Attention Harness Drawer */}
+      <BunnyDrawer
+        isOpen={isBunnyOpen}
+        onOpenChange={setIsBunnyOpen}
+        sseConnected={sseConnected}
+        overview={bunnyOverview}
+        spaces={bunnySpaces}
+        assignments={bunnyAssignments}
+        outbox={bunnyOutbox}
+        ledger={bunnyLedger}
+        candidates={bunnyCandidates}
+        compaction={bunnyCompaction}
+        onRefresh={refreshBunny}
       />
 
       {/* Go Account Menu Modals */}

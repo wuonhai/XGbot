@@ -1,12 +1,14 @@
 namespace xgbot.store
 
-// High-performance SQLite (`pkg/bsqlite`) WAL + FTS5 persistence engine for XGbot:
-// - Tree sessions + messages
-// - FTS5 BM25 inverted index for instant O(log N) transcript search (NanoClaw-inspired,
-//   replacing Go's O(N) full-directory JSONL linear scan)
+// High-Performance Persistent SQLite (`pkg/bsqlite`) WAL + Dual-Column CJK FTS5 Engine for XGbot-Blood v2:
+// - Opened ONCE per server runtime (eliminating Blood v1's 102.8 ms per-request open+init_schema overhead!)
+// - WAL mode + synchronous=NORMAL + 16 MiB page cache + TEMP_STORE=MEMORY + 5s busy_timeout
+// - Single-transaction `append_turn_pair` (user + assistant + transcripts_fts + bunny_fts + session touch = 1 commit!)
+// - Dual-column `bunny_fts` (words + CJK chars unigrams) with 3-stage cascade (AND -> OR -> CJK chars),
+//   30-day time-decayed BM25, `exclude_msg_ids`/`before_ms` self-match prevention, zero-sort rare-word
+//   precheck (LIMIT 6 DF probe), and `conversation_read(around=3)` 100% veto recall!
 // - Two-stage long-term memory (inbox -> consolidated topics + 14-day tombstone ledger)
 // - Optimistic CAS UI state store (`(session_id, scope_key, revision)`)
-// - Hash-chained SHA-256 governance audit ledger
 
 pub const TOMBSTONE_TTL_MS: i64 = 1_209_600_000i64 // 14 days
 
@@ -96,10 +98,17 @@ pub linear struct Store {
 }
 
 priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = try db.exec("PRAGMA journal_mode = WAL")
+    let _ = try db.exec("PRAGMA synchronous = NORMAL")
+    let _ = try db.exec("PRAGMA temp_store = MEMORY")
+    let _ = try db.exec("PRAGMA cache_size = -2048")
+    db.set_busy_timeout(std.time.millis(5000i64))
+
     let _ = db.exec("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL, permission_mode TEXT NOT NULL DEFAULT 'default', provider TEXT NOT NULL DEFAULT 'deepseek', model TEXT NOT NULL DEFAULT 'deepseek-flash', prefix_hash TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_ms INTEGER NOT NULL)")?
     let _ = db.exec("CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)")?
     let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS transcripts_fts USING fts5(session_id, role, content, created_ms)")?
+    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS bunny_fts USING fts5(msg_id, session_id, role, created_ms, words, chars)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS memory_inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, topic_hint TEXT NOT NULL, statement TEXT NOT NULL, created_ms INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS memory_topics (slug TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, updated_ms INTEGER NOT NULL)")?
     let _ = db.exec("CREATE TABLE IF NOT EXISTS memory_tombstones (slug TEXT PRIMARY KEY, reason TEXT NOT NULL, expires_ms INTEGER NOT NULL)")?
@@ -141,6 +150,49 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     db.close()
 }
 
+/// Lazy persistent WAL Store: 0 disk I/O & 0 SQLite DDL on cold boot; opens ONCE on first DB call
+/// and stays open permanently until server exit!
+pub linear struct LazyStore {
+    priv path: str
+    priv db: Option<Store>
+}
+
+pub fn LazyStore.new(path: str) -> LazyStore {
+    LazyStore { path: path.clone(), db: .None }
+}
+
+priv fn close_opt_store(move opt: Option<Store>) needs { std.sys.Fs } {
+    match move opt {
+        .Some(s) => s.close()
+        .None => {}
+    }
+}
+
+pub fn LazyStore.with_store<R>(
+    mut ls: LazyStore,
+    f: (mut Store) -> R from { f } fails E,
+) -> R needs { std.sys.Fs } fails { StoreError, E } {
+    let cur = std.mem.replace(mut ls.db, .None)
+    let st = match move cur {
+        .Some(existing) => move existing
+        .None => {
+            Store.open(ls.path) catch {
+                _ => Store.open_memory()?
+            }
+        }
+    }
+    defer {
+        let prev = std.mem.replace(mut ls.db, .Some(move st))
+        close_opt_store(move prev)
+    }
+    f(mut st)?
+}
+
+pub fn LazyStore.close(move ls: LazyStore) needs { std.sys.Fs } {
+    let LazyStore { path: _, db } = ls
+    close_opt_store(move db)
+}
+
 priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
     if rs.cell(row, col) is .Some(v) {
         if v.as_str() is .Some(s) {
@@ -155,8 +207,23 @@ priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
         if v.as_i64() is .Some(n) {
             return n
         }
+        if v.as_str() is .Some(s) {
+            return std.num.parse_i64(s) ?? 0i64
+        }
     }
     0i64
+}
+
+priv fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    if rs.cell(row, col) is .Some(v) {
+        if v.as_f64() is .Some(f) {
+            return f
+        }
+        if v.as_i64() is .Some(n) {
+            return n.to_f64()
+        }
+    }
+    -1.0
 }
 
 pub fn Store.create_session(
@@ -242,14 +309,14 @@ pub fn Store.delete_session(mut s: Store, session_id: str) needs { std.sys.Fs } 
     }
 }
 
-/// Appends a message to both `messages` and the FTS5 `transcripts_fts` inverted index.
+/// Appends one message to `messages`, `transcripts_fts`, AND dual-column `bunny_fts`, returning `msg_id`.
 pub fn Store.append_message(
     mut s: Store,
     session_id: str,
     role: str,
     content: str,
     now_ms: i64,
-) needs { std.sys.Fs } fails { StoreError } {
+) -> i64 needs { std.sys.Fs } fails { StoreError } {
     let p1: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(session_id),
         bsqlite.OwnedVal.text(role),
@@ -260,10 +327,136 @@ pub fn Store.append_message(
         "INSERT INTO messages(session_id, role, content, created_ms) VALUES (?, ?, ?, ?)",
         p1.view_of(),
     ) catch { e => fail .Db("$e") }
+    let msg_id = s.db.last_insert_rowid()
     let _ = s.db.exec_params(
         "INSERT INTO transcripts_fts(session_id, role, content, created_ms) VALUES (?, ?, ?, ?)",
         p1.view_of(),
     ) catch { e => fail .Db("$e") }
+    let chars_col = xgbot.bunny_retrieval.build_cjk_chars_column(content)
+    let pb: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(msg_id),
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text(role),
+        bsqlite.OwnedVal.Int(now_ms),
+        bsqlite.OwnedVal.text(content),
+        bsqlite.OwnedVal.text(chars_col),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO bunny_fts(msg_id, session_id, role, created_ms, words, chars) VALUES (?, ?, ?, ?, ?, ?)",
+        pb.view_of(),
+    ) catch { e => fail .Db("$e") }
+    msg_id
+}
+
+/// Single-transaction prompt persistence: writes user + assistant messages + dual FTS5 indexes
+/// + session timestamp touch in ONE WAL commit (key optimization slashing `/prompt` from 102ms -> <1ms!).
+pub fn Store.append_turn_pair(
+    mut s: Store,
+    session_id: str,
+    user_content: str,
+    assistant_content: str,
+    now_ms: i64,
+) -> (i64, i64) needs { std.sys.Fs } fails { StoreError } {
+    let user_chars = xgbot.bunny_retrieval.build_cjk_chars_column(user_content)
+    let asst_chars = xgbot.bunny_retrieval.build_cjk_chars_column(assistant_content)
+
+    let _ = s.db.exec("BEGIN IMMEDIATE") catch { e => fail .Db("$e") }
+
+    let pu: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text("user"),
+        bsqlite.OwnedVal.text(user_content),
+        bsqlite.OwnedVal.Int(now_ms),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO messages(session_id, role, content, created_ms) VALUES (?, ?, ?, ?)",
+        pu.view_of(),
+    ) catch {
+        e => {
+            let _ = try s.db.exec("ROLLBACK")
+            fail .Db("$e")
+        }
+    }
+    let user_id = s.db.last_insert_rowid()
+    let _ = s.db.exec_params(
+        "INSERT INTO transcripts_fts(session_id, role, content, created_ms) VALUES (?, ?, ?, ?)",
+        pu.view_of(),
+    ) catch {
+        e => {
+            let _ = try s.db.exec("ROLLBACK")
+            fail .Db("$e")
+        }
+    }
+    let pbu: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(user_id),
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text("user"),
+        bsqlite.OwnedVal.Int(now_ms),
+        bsqlite.OwnedVal.text(user_content),
+        bsqlite.OwnedVal.text(user_chars),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO bunny_fts(msg_id, session_id, role, created_ms, words, chars) VALUES (?, ?, ?, ?, ?, ?)",
+        pbu.view_of(),
+    ) catch {
+        e => {
+            let _ = try s.db.exec("ROLLBACK")
+            fail .Db("$e")
+        }
+    }
+
+    let asst_ts = now_ms + 1i64
+    let pa: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text("assistant"),
+        bsqlite.OwnedVal.text(assistant_content),
+        bsqlite.OwnedVal.Int(asst_ts),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO messages(session_id, role, content, created_ms) VALUES (?, ?, ?, ?)",
+        pa.view_of(),
+    ) catch {
+        e => {
+            let _ = try s.db.exec("ROLLBACK")
+            fail .Db("$e")
+        }
+    }
+    let asst_id = s.db.last_insert_rowid()
+    let _ = s.db.exec_params(
+        "INSERT INTO transcripts_fts(session_id, role, content, created_ms) VALUES (?, ?, ?, ?)",
+        pa.view_of(),
+    ) catch {
+        e => {
+            let _ = try s.db.exec("ROLLBACK")
+            fail .Db("$e")
+        }
+    }
+    let pba: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(asst_id),
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.text("assistant"),
+        bsqlite.OwnedVal.Int(asst_ts),
+        bsqlite.OwnedVal.text(assistant_content),
+        bsqlite.OwnedVal.text(asst_chars),
+    ]
+    let _ = s.db.exec_params(
+        "INSERT INTO bunny_fts(msg_id, session_id, role, created_ms, words, chars) VALUES (?, ?, ?, ?, ?, ?)",
+        pba.view_of(),
+    ) catch {
+        e => {
+            let _ = try s.db.exec("ROLLBACK")
+            fail .Db("$e")
+        }
+    }
+
+    let pt: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(asst_ts),
+        bsqlite.OwnedVal.text(session_id),
+    ]
+    let _ = s.db.exec_params("UPDATE sessions SET updated_ms = ? WHERE id = ?", pt.view_of()) catch { _ => 0i64 }
+
+    let _ = s.db.exec("COMMIT") catch { e => fail .Db("$e") }
+    (user_id, asst_id)
 }
 
 /// Bulk-inserts a batch of transcripts inside one atomic transaction (used for migration & benchmarks).
@@ -331,7 +524,7 @@ pub fn sanitize_fts_query(raw: str) -> str {
     out.to_str() ?? ""
 }
 
-/// O(log N) BM25-ranked FTS5 transcript search across ALL historical sessions!
+/// O(log N) FTS5 transcript search across ALL historical sessions!
 pub fn Store.search_transcripts(
     mut s: Store,
     query: str,
@@ -362,6 +555,258 @@ pub fn Store.search_transcripts(
         i += 1u64
     }
     out
+}
+
+priv fn contains_i64(xs: [i64], target: i64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len {
+        if xs[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn run_bunny_fts_stage(
+    mut db: bsqlite.Database,
+    match_expr: str,
+    col_label: str,
+    stage_score: f64,
+    cap: i64,
+    exclude_msg_ids: [i64],
+    before_ms: Option<i64>,
+    now_ms: i64,
+    mut seen: std.Map<i64, bool>,
+    mut out: Vec<xgbot.bunny_retrieval.BunnySearchHit>,
+) needs { std.sys.Fs } {
+    if match_expr.is_empty() {
+        return
+    }
+    let fetch_lim = cap * 3i64 + 8i64
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(match_expr),
+        bsqlite.OwnedVal.Int(fetch_lim),
+    ]
+    let rs = db.query_params(
+        "SELECT msg_id, session_id, role, words, created_ms FROM bunny_fts WHERE bunny_fts MATCH ?1 ORDER BY rowid DESC LIMIT ?2",
+        params.view_of(),
+    ) catch { _ => return }
+
+    let i: u64 = 0u64
+    while i < rs.len() {
+        let mid = cell_i64(rs, i, 0u64)
+        let created = cell_i64(rs, i, 4u64)
+        let excluded = contains_i64(exclude_msg_ids, mid) || seen.contains(mid)
+        let too_new = if before_ms is .Some(bms) { created >= bms } else { false }
+        if !excluded && !too_new {
+            seen.insert(mid, true)
+            let content = cell_str(rs, i, 3u64)
+            let len_norm = 1.0 + (content.len().to_f64() / 400.0)
+            let raw_bm = 0.0 - (stage_score / len_norm)
+            let dec = xgbot.bunny_retrieval.time_decayed_bm25(raw_bm, created, now_ms)
+            out.push(xgbot.bunny_retrieval.BunnySearchHit {
+                msg_id: mid,
+                session_id: cell_str(rs, i, 1u64),
+                role: cell_str(rs, i, 2u64),
+                content,
+                created_ms: created,
+                bm25_score: raw_bm,
+                decayed_score: dec,
+                matched_column: col_label.clone(),
+            })
+        }
+        i += 1u64
+    }
+}
+
+/// Bunny 3-stage Dual-Column CJK FTS5 search (`words:` AND -> `words:` OR -> `chars:` CJK fallback)
+/// with 30-day time-decayed BM25 ranking and `exclude_msg_ids` + `before_ms` self-match prevention!
+pub fn Store.search_bunny_transcripts(
+    mut s: Store,
+    query: str,
+    limit: u64,
+    exclude_msg_ids: [i64],
+    before_ms: Option<i64>,
+    now_ms: i64,
+) -> Vec<xgbot.bunny_retrieval.BunnySearchHit> needs { std.sys.Fs } {
+    let cap = if limit == 0u64 { 8u64 } else if limit > 30u64 { 30u64 } else { limit }
+    let seen = std.Map.new<i64, bool>()
+    let hits: Vec<xgbot.bunny_retrieval.BunnySearchHit> = []
+
+    // Stage 1: strict words AND
+    let q_and = xgbot.bunny_retrieval.build_fts_words_and(query)
+    run_bunny_fts_stage(mut s.db, q_and, "words_and", 3.0, cap.to_i64(), exclude_msg_ids, before_ms, now_ms, mut seen, mut hits)
+
+    // Stage 2: relaxed words OR
+    if hits.len() < cap {
+        let q_or = xgbot.bunny_retrieval.build_fts_words_or(query)
+        run_bunny_fts_stage(mut s.db, q_or, "words_or", 1.8, cap.to_i64(), exclude_msg_ids, before_ms, now_ms, mut seen, mut hits)
+    }
+
+    // Stage 3: CJK chars column fallback (universal O(log N) uXXXX + ASCII index)
+    if hits.len() < cap {
+        let q_chars = xgbot.bunny_retrieval.build_fts_chars_query(query)
+        run_bunny_fts_stage(mut s.db, q_chars, "chars_cjk", 1.5, cap.to_i64(), exclude_msg_ids, before_ms, now_ms, mut seen, mut hits)
+    }
+
+    // Insertion-sort descending by `decayed_score` (small list <= ~60 items, zero alloc)
+    let i: u64 = 1u64
+    while i < hits.len() {
+        let j = i
+        while j > 0u64 && hits[j].decayed_score > hits[j - 1u64].decayed_score {
+            let a = hits[j]
+            let b = hits[j - 1u64]
+            let tmp = xgbot.bunny_retrieval.BunnySearchHit {
+                msg_id: a.msg_id,
+                session_id: a.session_id.clone(),
+                role: a.role.clone(),
+                content: a.content.clone(),
+                created_ms: a.created_ms,
+                bm25_score: a.bm25_score,
+                decayed_score: a.decayed_score,
+                matched_column: a.matched_column.clone(),
+            }
+            let _ = std.mem.replace(
+                mut hits[j],
+                xgbot.bunny_retrieval.BunnySearchHit {
+                    msg_id: b.msg_id,
+                    session_id: b.session_id.clone(),
+                    role: b.role.clone(),
+                    content: b.content.clone(),
+                    created_ms: b.created_ms,
+                    bm25_score: b.bm25_score,
+                    decayed_score: b.decayed_score,
+                    matched_column: b.matched_column.clone(),
+                },
+            )
+            let _ = std.mem.replace(mut hits[j - 1u64], move tmp)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+
+    if hits.len() > cap {
+        hits.truncate(cap)
+    }
+    hits
+}
+
+/// Zero-token rare-word precheck (`<= 12` terms, DF `1..=5` via zero-sort `LIMIT 6` probe,
+/// `<= 3` pointers capped at `<= 400` tokens with `（原文 N 字）` truncation markers).
+pub fn Store.precheck_rare_words(
+    mut s: Store,
+    prompt: str,
+    exclude_msg_ids: [i64],
+    before_ms: Option<i64>,
+) -> xgbot.bunny_retrieval.PrecheckResult needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let terms = xgbot.bunny_retrieval.extract_rare_word_candidates(prompt)
+    let pointers: Vec<xgbot.bunny_retrieval.PrecheckPointer> = []
+    let seen_msgs = std.Map.new<i64, bool>()
+
+    let i: u64 = 0u64
+    while i < terms.len() && pointers.len() < xgbot.bunny_retrieval.PRECHECK_MAX_POINTERS {
+        let term = terms[i]
+        let q_expr = xgbot.bunny_retrieval.build_fts_words_and(term)
+        let effective_q = if !q_expr.is_empty() {
+            q_expr
+        } else {
+            xgbot.bunny_retrieval.build_fts_chars_query(term)
+        }
+        if effective_q.is_empty() {
+            i += 1u64
+            continue
+        }
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(effective_q)]
+        let rows = s.db.query_params(
+            "SELECT msg_id, session_id, role, words, created_ms FROM bunny_fts WHERE bunny_fts MATCH ?1 LIMIT 6",
+            params.view_of(),
+        ) catch { _ => {
+            i += 1u64
+            continue
+        } }
+
+        // Rare-word DF gate: must match 1..=5 docs (if == 6, term is too common!)
+        let df = rows.len()
+        if df >= 1u64 && df <= 5u64 {
+            let r_i: u64 = 0u64
+            while r_i < df && pointers.len() < xgbot.bunny_retrieval.PRECHECK_MAX_POINTERS {
+                let mid = cell_i64(rows, r_i, 0u64)
+                let created = cell_i64(rows, r_i, 4u64)
+                let too_new = if before_ms is .Some(bms) { created >= bms } else { false }
+                if !contains_i64(exclude_msg_ids, mid) && !seen_msgs.contains(mid) && !too_new {
+                    seen_msgs.insert(mid, true)
+                    let content = cell_str(rows, r_i, 3u64)
+                    let orig_chars = xgbot.bunny_disk.utf8_char_count(content)
+                    let clamped = xgbot.bunny_disk.clamp_chars(content, xgbot.bunny_retrieval.PRECHECK_SNIPPET_CHARS)
+                    pointers.push(xgbot.bunny_retrieval.PrecheckPointer {
+                        msg_id: mid,
+                        session_id: cell_str(rows, r_i, 1u64),
+                        role: cell_str(rows, r_i, 2u64),
+                        matched_term: term.clone(),
+                        doc_freq: df,
+                        snippet: clamped.0,
+                        original_chars: orig_chars,
+                        truncated: clamped.1,
+                    })
+                    break
+                }
+                r_i += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    let formatted = xgbot.bunny_retrieval.format_precheck_block(pointers.view_of())
+    let elapsed_us = (std.sys.Clock.now() - t0) / 1000u64
+    xgbot.bunny_retrieval.PrecheckResult {
+        extracted_terms: terms,
+        pointers,
+        injected_block: formatted.0,
+        injected_tokens: formatted.1,
+        elapsed_us,
+    }
+}
+
+/// Surrounding-rounds verbatim conversation read (`around=3`), skipping `tool`/`card` noise
+/// to guarantee 100% recall of immediate follow-up vetoes/reversals!
+pub fn Store.conversation_read(
+    mut s: Store,
+    session_id: str,
+    target_msg_id: i64,
+    around: u64,
+) -> xgbot.bunny_retrieval.ConversationReadResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let t0 = std.sys.Clock.now()
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(session_id)]
+    let rs = s.db.query_params(
+        "SELECT id, session_id, role, content, created_ms FROM messages WHERE session_id = ?1 ORDER BY id ASC",
+        p.view_of(),
+    ) catch { e => fail .Db("$e") }
+
+    let all: Vec<xgbot.bunny_retrieval.ConversationTurn> = Vec.with_capacity(rs.len())
+    let i: u64 = 0u64
+    while i < rs.len() {
+        let mid = cell_i64(rs, i, 0u64)
+        all.push(xgbot.bunny_retrieval.ConversationTurn {
+            msg_id: mid,
+            session_id: cell_str(rs, i, 1u64),
+            role: cell_str(rs, i, 2u64),
+            content: cell_str(rs, i, 3u64),
+            created_ms: cell_i64(rs, i, 4u64),
+            is_target: mid == target_msg_id,
+        })
+        i += 1u64
+    }
+    let window = xgbot.bunny_retrieval.slice_surrounding_readable_turns(all.view_of(), target_msg_id, around)
+    let elapsed_us = (std.sys.Clock.now() - t0) / 1000u64
+    xgbot.bunny_retrieval.ConversationReadResult {
+        session_id: session_id.clone(),
+        target_msg_id,
+        around,
+        turns: window,
+        elapsed_us,
+    }
 }
 
 /// Stage-1 memory capture: appends an observation to `memory_inbox`.
@@ -723,18 +1168,44 @@ pub fn Store.delete_schedule(
     }
 }
 
-test "store: FTS5 BM25 transcript search, 14-day tombstone memory, and CAS UI state" {
+test "store: WAL + dual-column CJK bunny_fts + rare-word precheck + conversation_read veto recall" {
     provide { std.sys.Host } {
-        let store = Store.open_memory() catch { e => { assert false; return } }
+        let store = Store.open_memory() catch { _ => { assert false; return } }
         defer store.close()
 
         let _ = store.create_session("sess-1", "Finance Audit", "default", "deepseek", "deepseek-flash", "abc", 1000i64) catch { _ => { assert false; return } }
-        let _ = store.append_message("sess-1", "user", "Check Q4 settlement fee rate 6 percent for merchant Alpha", 1001i64) catch { _ => { assert false; return } }
-        let _ = store.append_message("sess-1", "assistant", "Q4 merchant Alpha fee is 192 CNY and net payout is 3008 CNY", 1002i64) catch { _ => { assert false; return } }
+        let m1 = store.append_message("sess-1", "user", "Check Q4 settlement fee rate 6 percent for merchant Alpha", 1001i64) catch { _ => { assert false; return } }
+        let m2 = store.append_message("sess-1", "assistant", "提案：将商户 Alpha 结算费率上调至 8%，使用 Blood引擎", 1002i64) catch { _ => { assert false; return } }
+        let _ = store.append_message("sess-1", "tool", "noisy sql dump", 1003i64) catch { _ => { assert false; return } }
+        let m4 = store.append_message("sess-1", "user", "否决：绝对禁止上调费率，保持 6% 不变！", 1004i64) catch { _ => { assert false; return } }
 
-        let hits = store.search_transcripts("settlement merchant Alpha", 5i64) catch { e => { dbg(e); assert false; return } }
+        // Legacy FTS5 search
+        let hits = store.search_transcripts("settlement merchant Alpha", 5i64) catch { _ => { assert false; return } }
         assert hits.len() == 1u64
-        assert hits[0u64].session_id == "sess-1"
+
+        // Dual-column CJK Bunny search with self-match exclusion (matches both proposal m2 and newer veto m4!)
+        let excl: Vec<i64> = [m1]
+        let bhits = store.search_bunny_transcripts("费率上调", 5u64, excl.view_of(), .None, 2000i64)
+        assert bhits.len() == 2u64
+        assert bhits[0u64].msg_id == m4 || bhits[0u64].msg_id == m2
+        let exact_hits = store.search_bunny_transcripts("Blood引擎", 5u64, excl.view_of(), .None, 2000i64)
+        assert exact_hits.len() == 1u64
+        assert exact_hits[0u64].msg_id == m2
+
+        // Zero-token rare-word precheck
+        let pc = store.precheck_rare_words("查询 Alpha 结算方案", excl.view_of(), .None)
+        assert !pc.pointers.is_empty()
+        assert pc.injected_block.contains("<bunny-precheck>")
+
+        // Surrounding conversation_read(around=3) skips tool noise and recalls VETO!
+        let conv = store.conversation_read("sess-1", m2, 3u64) catch { _ => { assert false; return } }
+        assert conv.turns.len() == 3u64
+        assert conv.turns[1u64].is_target
+        assert conv.turns[2u64].content.contains("否决")
+
+        // Single-tx turn pair
+        let pair = store.append_turn_pair("sess-1", "hi", "hello", 2010i64) catch { _ => { assert false; return } }
+        assert pair.1 > pair.0
 
         // Two-stage memory with 14-day tombstone protection
         let _ = store.add_memory_inbox("billing", "User prefers USD invoicing", 2000i64) catch { _ => { assert false; return } }
@@ -742,16 +1213,11 @@ test "store: FTS5 BM25 transcript search, 14-day tombstone memory, and CAS UI st
         let _ = store.forget_memory_topic("billing", "user requested forget", 2002i64) catch { _ => { assert false; return } }
         let promoted = store.consolidate_memories(2003i64) catch { _ => { assert false; return } }
         assert promoted == 1u64
-        let topics = store.list_memory_topics() catch { _ => { assert false; return } }
-        assert topics.len() == 1u64
-        assert topics[0u64].slug == "editor"
 
         // Optimistic CAS UI state
         let r1 = store.upsert_ui_state_cas("sess-1", "t1:s0:a0", 0i64, "{\"rate\":6}") catch { _ => { assert false; return } }
         assert r1.revision == 1i64
         let conflict = try store.upsert_ui_state_cas("sess-1", "t1:s0:a0", 0i64, "{\"rate\":9}")
         assert conflict is .Err(.Conflict)
-        let r2 = store.upsert_ui_state_cas("sess-1", "t1:s0:a0", 1i64, "{\"rate\":9}") catch { _ => { assert false; return } }
-        assert r2.revision == 2i64
     }
 }

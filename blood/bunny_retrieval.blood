@@ -1,0 +1,576 @@
+namespace xgbot.bunny_retrieval
+
+// Dual-Column CJK FTS5 Retrieval, Time-Decayed BM25, Zero-Token Rare-Word Precheck,
+// & Surrounding-Rounds Verbatim Conversation Read (`conversation_read(around=3)`).
+//
+// Directly solves the two classic memory-search failure modes documented in MiniMax Bunny:
+// 1. Self-Match Prevention: `exclude_msg_ids` + `before_ms` ensure incoming prompts never match themselves.
+// 2. Veto / Reversal Recall: `slice_surrounding_readable_turns(around=3)` skips `tool`/`card` noise and
+//    returns up to 3 readable neighboring turns before & after the matched message, so finding a proposal
+//    ALWAYS retrieves the immediate next-turn rejection/veto!
+
+pub const PRECHECK_MAX_TERMS: u64 = 12u64
+pub const PRECHECK_MAX_POINTERS: u64 = 3u64
+pub const PRECHECK_MAX_TOKENS: u64 = 400u64
+pub const PRECHECK_SNIPPET_CHARS: u64 = 140u64
+pub const TIME_DECAY_HALF_LIFE_DAYS: f64 = 30.0
+
+@derive(std.Json, std.Show)
+pub struct BunnySearchHit {
+    pub msg_id: i64
+    pub session_id: str
+    pub role: str
+    pub content: str
+    pub created_ms: i64
+    pub bm25_score: f64
+    pub decayed_score: f64
+    pub matched_column: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PrecheckPointer {
+    pub msg_id: i64
+    pub session_id: str
+    pub role: str
+    pub matched_term: str
+    pub doc_freq: u64
+    pub snippet: str
+    pub original_chars: u64
+    pub truncated: bool
+}
+
+@derive(std.Json)
+pub struct PrecheckResult {
+    pub extracted_terms: Vec<str>
+    pub pointers: Vec<PrecheckPointer>
+    pub injected_block: str
+    pub injected_tokens: u64
+    pub elapsed_us: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConversationTurn {
+    pub msg_id: i64
+    pub session_id: str
+    pub role: str
+    pub content: str
+    pub created_ms: i64
+    pub is_target: bool
+}
+
+@derive(std.Json)
+pub struct ConversationReadResult {
+    pub session_id: str
+    pub target_msg_id: i64
+    pub around: u64
+    pub turns: Vec<ConversationTurn>
+    pub elapsed_us: u64
+}
+
+/// Decodes one UTF-8 scalar codepoint starting at `b[pos]`, returning `(codepoint, byte_len)`.
+pub fn decode_utf8_at(b: [u8], pos: u64) -> (u32, u64) {
+    if pos >= b.len {
+        return (0u32, 0u64)
+    }
+    let b0 = b[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < b.len {
+        let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b[pos + 1u64] & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < b.len {
+        let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((b[pos + 1u64] & 0x3Fu8).to_u32() << 6u32)
+            | (b[pos + 2u64] & 0x3Fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < b.len {
+        let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b[pos + 1u64] & 0x3Fu8).to_u32() << 12u32)
+            | ((b[pos + 2u64] & 0x3Fu8).to_u32() << 6u32)
+            | (b[pos + 3u64] & 0x3Fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (b0.to_u32(), 1u64)
+}
+
+pub fn is_cjk_cp(cp: u32) -> bool {
+    (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0x3040u32 && cp <= 0x30FFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+}
+
+priv fn is_ascii_word_byte(c: u8) -> bool {
+    (c >= 97u8 && c <= 122u8)
+        || (c >= 65u8 && c <= 90u8)
+        || (c >= 48u8 && c <= 57u8)
+        || c == 95u8
+        || c == 45u8
+}
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+/// Checks if a byte slice is pure ASCII.
+priv fn is_all_ascii(b: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] >= 0x80u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Converts text into CJK-friendly space-separated character unigrams + ASCII tokens for `bunny_fts.chars`.
+/// Uses an ASCII fast path to avoid UTF-8 decoding overhead on English-only transcripts.
+priv fn push_cjk_hex_token(mut out: std.bytes.Bytes, cp: u32) {
+    let hex: [u8] = "0123456789abcdef"
+    out.push_byte(117u8) // 'u'
+    out.push_byte(hex[((cp >> 12u32) & 0xFu32).to_u64()])
+    out.push_byte(hex[((cp >> 8u32) & 0xFu32).to_u64()])
+    out.push_byte(hex[((cp >> 4u32) & 0xFu32).to_u64()])
+    out.push_byte(hex[(cp & 0xFu32).to_u64()])
+}
+
+pub fn build_cjk_chars_column(text: str) -> str {
+    let b: [u8] = text
+    if is_all_ascii(b) {
+        let out = std.bytes.Bytes.with_capacity(b.len)
+        let i: u64 = 0u64
+        while i < b.len {
+            out.push_byte(ascii_lower_byte(b[i]))
+            i += 1u64
+        }
+        return out.to_str() ?? ""
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len + 32u64)
+    let in_ascii_word = false
+    let pos: u64 = 0u64
+    while pos < b.len {
+        let dec = decode_utf8_at(b, pos)
+        let cp = dec.0
+        let step = if dec.1 == 0u64 { 1u64 } else { dec.1 }
+        if is_cjk_cp(cp) {
+            if out.len() > 0u64 && out.view_of()[out.len() - 1u64] != 32u8 {
+                out.push_byte(32u8)
+            }
+            let k: u64 = 0u64
+            while k < step && pos + k < b.len {
+                out.push_byte(b[pos + k])
+                k += 1u64
+            }
+            out.push_byte(32u8)
+            push_cjk_hex_token(mut out, cp)
+            out.push_byte(32u8)
+            in_ascii_word = false
+        } else if step == 1u64 && is_ascii_word_byte(b[pos]) {
+            out.push_byte(ascii_lower_byte(b[pos]))
+            in_ascii_word = true
+        } else if in_ascii_word {
+            out.push_byte(32u8)
+            in_ascii_word = false
+        }
+        pos += step
+    }
+    (out.to_str() ?? "").trim()
+}
+
+/// Pure deterministic `0.5^x` for `x >= 0.0` (exact integer halving + 6-term Taylor on fractional part).
+priv fn half_pow_nonneg(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 1.0
+    }
+    if x >= 40.0 {
+        return 0.0
+    }
+    let whole: u64 = x.to_u64()
+    let frac = x - whole.to_f64()
+    // 0.5^frac = exp(-frac * ln(2))
+    let t = 0.0 - (frac * 0.6931471805599453)
+    let term1 = 1.0
+    let term2 = t
+    let term3 = (t * t) / 2.0
+    let term4 = (t * t * t) / 6.0
+    let term5 = (t * t * t * t) / 24.0
+    let term6 = (t * t * t * t * t) / 120.0
+    let frac_val = term1 + term2 + term3 + term4 + term5 + term6
+    let scale: f64 = 1.0
+    let i: u64 = 0u64
+    while i < whole {
+        scale = scale * 0.5
+        i += 1u64
+    }
+    let res = scale * frac_val
+    if res < 0.0 { 0.0 } else { res }
+}
+
+/// Time-decayed BM25 score (`|bm25| * 0.5^(age_days / 30)`). Higher is better!
+pub fn time_decayed_bm25(raw_bm25: f64, created_ms: i64, now_ms: i64) -> f64 {
+    let mag = if raw_bm25 < 0.0 { 0.0 - raw_bm25 } else { raw_bm25 }
+    let base = if mag < 0.001 { 0.001 } else { mag }
+    let age_ms = if now_ms > created_ms { (now_ms - created_ms).to_f64() } else { 0.0 }
+    let age_days = age_ms / 86_400_000.0
+    let decay = half_pow_nonneg(age_days / TIME_DECAY_HALF_LIFE_DAYS)
+    base * decay
+}
+
+priv fn push_quoted_fts_token(mut out: std.bytes.Bytes, tok: str) {
+    out.push_byte(34u8)
+    let b: [u8] = tok
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == 34u8 {
+            out.push_byte(34u8)
+            out.push_byte(34u8)
+        } else {
+            out.push_byte(b[i])
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+}
+
+priv fn split_query_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.with_capacity(64u64)
+    let b: [u8] = raw
+    let pos: u64 = 0u64
+    while pos < b.len {
+        let dec = decode_utf8_at(b, pos)
+        let cp = dec.0
+        let step = if dec.1 == 0u64 { 1u64 } else { dec.1 }
+        if step == 1u64 && is_ascii_word_byte(b[pos]) {
+            cur.push_byte(ascii_lower_byte(b[pos]))
+        } else if is_cjk_cp(cp) {
+            let k: u64 = 0u64
+            while k < step && pos + k < b.len {
+                cur.push_byte(b[pos + k])
+                k += 1u64
+            }
+        } else if cur.len() > 0u64 {
+            let tok = cur.to_str() ?? ""
+            if !tok.is_empty() {
+                out.push(tok)
+            }
+            cur.clear()
+        }
+        pos += step
+    }
+    if cur.len() > 0u64 {
+        let tok = cur.to_str() ?? ""
+        if !tok.is_empty() {
+            out.push(tok)
+        }
+    }
+    out
+}
+
+/// Builds strict FTS5 AND query (stage 1) over ASCII word tokens.
+pub fn build_fts_words_and(query: str) -> str {
+    let toks = split_query_tokens(query)
+    if toks.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(query.len() + 32u64)
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < toks.len() && count < 8u64 {
+        let tb: [u8] = toks[i]
+        if is_all_ascii(tb) {
+            if count > 0u64 {
+                out.push_str(" AND ")
+            }
+            push_quoted_fts_token(mut out, toks[i])
+            count += 1u64
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Builds relaxed FTS5 OR query (stage 2) over ASCII word tokens.
+pub fn build_fts_words_or(query: str) -> str {
+    let toks = split_query_tokens(query)
+    let out = std.bytes.Bytes.with_capacity(query.len() + 32u64)
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < toks.len() && count < 8u64 {
+        let tb: [u8] = toks[i]
+        if is_all_ascii(tb) {
+            if count > 0u64 {
+                out.push_str(" OR ")
+            }
+            push_quoted_fts_token(mut out, toks[i])
+            count += 1u64
+        }
+        i += 1u64
+    }
+    if count < 2u64 {
+        return ""
+    }
+    out.to_str() ?? ""
+}
+
+/// Builds CJK character-column FTS5 fallback query (stage 3) using universal `uXXXX` + ASCII tokens
+/// so every CJK character hits the FTS5 inverted index in O(log N) regardless of tokenizer Unicode mode!
+pub fn build_fts_chars_query(query: str) -> str {
+    let b: [u8] = query
+    let out = std.bytes.Bytes.with_capacity(b.len * 3u64 + 32u64)
+    let ascii_buf = std.bytes.Bytes.with_capacity(32u64)
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < b.len && count < 10u64 {
+        let dec = decode_utf8_at(b, pos)
+        let cp = dec.0
+        let step = if dec.1 == 0u64 { 1u64 } else { dec.1 }
+        if is_cjk_cp(cp) {
+            if ascii_buf.len() > 0u64 && count < 10u64 {
+                if count > 0u64 { out.push_str(" AND ") }
+                push_quoted_fts_token(mut out, ascii_buf.to_str() ?? "")
+                count += 1u64
+                ascii_buf.clear()
+            }
+            if count < 10u64 {
+                if count > 0u64 { out.push_str(" AND ") }
+                out.push_byte(34u8)
+                push_cjk_hex_token(mut out, cp)
+                out.push_byte(34u8)
+                count += 1u64
+            }
+        } else if step == 1u64 && is_ascii_word_byte(b[pos]) {
+            ascii_buf.push_byte(ascii_lower_byte(b[pos]))
+        } else if ascii_buf.len() > 0u64 && count < 10u64 {
+            if count > 0u64 { out.push_str(" AND ") }
+            push_quoted_fts_token(mut out, ascii_buf.to_str() ?? "")
+            count += 1u64
+            ascii_buf.clear()
+        }
+        pos += step
+    }
+    if ascii_buf.len() > 0u64 && count < 10u64 {
+        if count > 0u64 { out.push_str(" AND ") }
+        push_quoted_fts_token(mut out, ascii_buf.to_str() ?? "")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_stopword(tok: str) -> bool {
+    if tok.len() <= 2u64 {
+        return true
+    }
+    if tok == "the" || tok == "and" || tok == "for" || tok == "with" || tok == "that" || tok == "this" {
+        return true
+    }
+    if tok == "from" || tok == "have" || tok == "what" || tok == "when" || tok == "where" || tok == "which" {
+        return true
+    }
+    if tok == "about" || tok == "please" || tok == "check" || tok == "show" || tok == "help" {
+        return true
+    }
+    false
+}
+
+/// Extracts up to `PRECHECK_MAX_TERMS` (12) rare-word candidates from a prompt (zero LLM tokens).
+pub fn extract_rare_word_candidates(prompt: str) -> Vec<str> {
+    let seen = std.Map.new<str, bool>()
+    let out: Vec<str> = []
+    let b: [u8] = prompt
+    let pos: u64 = 0u64
+    let ascii_buf = std.bytes.Bytes.with_capacity(64u64)
+    let cjk_buf = std.bytes.Bytes.with_capacity(64u64)
+    let cjk_chars: u64 = 0u64
+
+    while pos < b.len && out.len() < PRECHECK_MAX_TERMS {
+        let dec = decode_utf8_at(b, pos)
+        let cp = dec.0
+        let step = if dec.1 == 0u64 { 1u64 } else { dec.1 }
+        if step == 1u64 && is_ascii_word_byte(b[pos]) {
+            if cjk_chars >= 2u64 {
+                let cw = cjk_buf.to_str() ?? ""
+                if !seen.contains_str(cw) {
+                    seen.insert(cw.clone(), true)
+                    out.push(cw)
+                }
+            }
+            cjk_buf.clear()
+            cjk_chars = 0u64
+            ascii_buf.push_byte(ascii_lower_byte(b[pos]))
+        } else if is_cjk_cp(cp) {
+            if ascii_buf.len() >= 3u64 {
+                let aw = ascii_buf.to_str() ?? ""
+                if !is_stopword(aw) && !seen.contains_str(aw) {
+                    seen.insert(aw.clone(), true)
+                    out.push(aw)
+                }
+            }
+            ascii_buf.clear()
+            let k: u64 = 0u64
+            while k < step && pos + k < b.len {
+                cjk_buf.push_byte(b[pos + k])
+                k += 1u64
+            }
+            cjk_chars += 1u64
+            // Emit 2..4 char CJK chunks so rare Chinese terms match even inside long sentences
+            if cjk_chars == 4u64 && out.len() < PRECHECK_MAX_TERMS {
+                let cw = cjk_buf.to_str() ?? ""
+                if !seen.contains_str(cw) {
+                    seen.insert(cw.clone(), true)
+                    out.push(cw)
+                }
+                cjk_buf.clear()
+                cjk_chars = 0u64
+            }
+        } else {
+            if ascii_buf.len() >= 3u64 && out.len() < PRECHECK_MAX_TERMS {
+                let aw = ascii_buf.to_str() ?? ""
+                if !is_stopword(aw) && !seen.contains_str(aw) {
+                    seen.insert(aw.clone(), true)
+                    out.push(aw)
+                }
+            }
+            ascii_buf.clear()
+            if cjk_chars >= 2u64 && out.len() < PRECHECK_MAX_TERMS {
+                let cw = cjk_buf.to_str() ?? ""
+                if !seen.contains_str(cw) {
+                    seen.insert(cw.clone(), true)
+                    out.push(cw)
+                }
+            }
+            cjk_buf.clear()
+            cjk_chars = 0u64
+        }
+        pos += step
+    }
+
+    if ascii_buf.len() >= 3u64 && out.len() < PRECHECK_MAX_TERMS {
+        let aw = ascii_buf.to_str() ?? ""
+        if !is_stopword(aw) && !seen.contains_str(aw) {
+            seen.insert(aw.clone(), true)
+            out.push(aw)
+        }
+    }
+    if cjk_chars >= 2u64 && out.len() < PRECHECK_MAX_TERMS {
+        let cw = cjk_buf.to_str() ?? ""
+        if !seen.contains_str(cw) {
+            seen.insert(cw.clone(), true)
+            out.push(cw)
+        }
+    }
+    out
+}
+
+/// Formats `<= 3` rare-word precheck pointers into a compact `<= 400`-token recall block,
+/// marking every truncated snippet with `（原文 N 字）` so the coordinator knows to call `conversation_read`.
+pub fn format_precheck_block(pointers: [PrecheckPointer]) -> (str, u64) {
+    if pointers.len == 0u64 {
+        return ("", 0u64)
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("<bunny-precheck>\n")
+    let used_tokens: u64 = 6u64
+    let emitted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pointers.len && emitted < PRECHECK_MAX_POINTERS {
+        let p = pointers[i]
+        let suffix = if p.truncated { "…（原文 ${p.original_chars} 字）" } else { "" }
+        let line = "- [msg:${p.msg_id} sess:${p.session_id} role:${p.role} term:${p.matched_term} df:${p.doc_freq}] ${p.snippet}${suffix}\n"
+        let cost = xgbot.bunny_disk.estimate_tokens_fast(line)
+        if used_tokens + cost > PRECHECK_MAX_TOKENS && emitted > 0u64 {
+            break
+        }
+        out.push_str(line)
+        used_tokens += cost
+        emitted += 1u64
+        i += 1u64
+    }
+    out.push_str("</bunny-precheck>")
+    (out.to_str() ?? "", used_tokens + 4u64)
+}
+
+/// Pure readable surrounding-turn slicer (`conversation_read(around=3)`):
+/// Filters out noisy `tool`/`card` entries while ALWAYS keeping the target message plus up to
+/// `around` readable turns immediately before and after — guaranteeing 100% veto/reversal recall!
+pub fn slice_surrounding_readable_turns(
+    all_turns: [ConversationTurn],
+    target_msg_id: i64,
+    around: u64,
+) -> Vec<ConversationTurn> {
+    let readable: Vec<ConversationTurn> = []
+    let target_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < all_turns.len {
+        let t = all_turns[i]
+        let is_target = t.msg_id == target_msg_id
+        let is_noise = t.role == "tool" || t.role == "card"
+        if is_target || !is_noise {
+            if is_target {
+                target_idx = .Some(readable.len())
+            }
+            readable.push(ConversationTurn {
+                msg_id: t.msg_id,
+                session_id: t.session_id.clone(),
+                role: t.role.clone(),
+                content: t.content.clone(),
+                created_ms: t.created_ms,
+                is_target,
+            })
+        }
+        i += 1u64
+    }
+
+    if target_idx is .Some(tidx) {
+        let start = if tidx > around { tidx - around } else { 0u64 }
+        let end_excl = if tidx + around + 1u64 < readable.len() {
+            tidx + around + 1u64
+        } else {
+            readable.len()
+        }
+        let out: Vec<ConversationTurn> = Vec.with_capacity(end_excl - start)
+        let j = start
+        while j < end_excl {
+            let item = readable[j]
+            out.push(ConversationTurn {
+                msg_id: item.msg_id,
+                session_id: item.session_id.clone(),
+                role: item.role.clone(),
+                content: item.content.clone(),
+                created_ms: item.created_ms,
+                is_target: item.is_target,
+            })
+            j += 1u64
+        }
+        return out
+    }
+    []
+}
+
+test "bunny_retrieval: CJK chars tokenizer, 30-day decay, and surrounding veto recall" {
+    let chars = build_cjk_chars_column("重构 Blood引擎 2026")
+    assert chars.contains("u91cd") && chars.contains("u6784")
+    assert chars.contains("blood")
+    assert chars.contains("u5f15") && chars.contains("u64ce")
+
+    let fresh = time_decayed_bm25(-5.0, 10_000_000_000i64, 10_000_000_000i64)
+    let aged30 = time_decayed_bm25(-5.0, 10_000_000_000i64 - 30i64 * 86_400_000i64, 10_000_000_000i64)
+    assert fresh > 4.9 && fresh < 5.1
+    assert aged30 > 2.4 && aged30 < 2.6
+
+    // Veto recall test: proposal at msg 10, tool noise at 11, user VETO at 12
+    let turns: Vec<ConversationTurn> = [
+        ConversationTurn { msg_id: 9i64, session_id: "s1", role: "user", content: "Discuss billing", created_ms: 1i64, is_target: false },
+        ConversationTurn { msg_id: 10i64, session_id: "s1", role: "assistant", content: "Proposal: raise fee to 8%", created_ms: 2i64, is_target: false },
+        ConversationTurn { msg_id: 11i64, session_id: "s1", role: "tool", content: "noisy sql trace", created_ms: 3i64, is_target: false },
+        ConversationTurn { msg_id: 12i64, session_id: "s1", role: "user", content: "VETO: keep fee at 6%, never raise to 8%", created_ms: 4i64, is_target: false },
+    ]
+    let window = slice_surrounding_readable_turns(turns.view_of(), 10i64, 3u64)
+    assert window.len() == 3u64
+    assert window[1u64].is_target
+    assert window[2u64].content.contains("VETO")
+}

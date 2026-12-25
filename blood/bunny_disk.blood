@@ -1,0 +1,569 @@
+namespace xgbot.bunny_disk
+
+// Hybrid `.xgbot/bunny/` Markdown Persistence Engine (MiniMax Bunny architecture):
+// - Human-readable Markdown files on disk alongside SQLite FTS5!
+// - Atomic temp-file write + rename (`write_atomic`) so brief/memory files never tear on crash.
+// - 7 fixed sections for Space `brief.md` with fenced-code-aware parser (` ``` ` / `~~~`).
+// - 12-hex SHA-256 optimistic concurrency revision hash (`409 Conflict` on stale write).
+// - 12,000-char soft tidy: trims old progress/decided history into `context-archive.md`.
+// - `memory/memory.md` (200-line soft cap -> `archive.md`), `memory/daily/YYYY-MM-DD.md`,
+//   `memory/forgotten.md`, and `skills/candidates/wf-<slug>.md` SKILL.md drafts.
+
+pub const BRIEF_SOFT_LIMIT_CHARS: u64 = 12_000u64
+pub const BRIEF_ARCHIVE_TRIM_TARGET: u64 = 4_000u64
+pub const MEMORY_SOFT_LIMIT_LINES: u64 = 200u64
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SpaceBrief {
+    pub latest_progress: str = ""
+    pub next_suggestion: str = ""
+    pub conventions: str = ""
+    pub decided: str = ""
+    pub progress: str = ""
+    pub open_questions: str = ""
+    pub next_steps: str = ""
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SpaceMetaDisk {
+    pub id: str
+    pub slug: str
+    pub title: str
+    pub status: str
+    pub archive_count: u32 = 0u32
+    pub created_ms: i64
+    pub updated_ms: i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MemoryEntryDisk {
+    pub id: str
+    pub category: str = "practice"
+    pub content: str
+    pub active: bool = true
+    pub updated_ms: i64 = 0i64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DailyObservation {
+    pub date: str = ""
+    pub source: str = "session"
+    pub category: str = "practice"
+    pub statement: str
+    pub created_ms: i64 = 0i64
+}
+
+/// Counts UTF-8 Unicode scalar characters (not raw bytes).
+pub fn utf8_char_count(s: str) -> u64 {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < b.len {
+        // UTF-8 continuation bytes have top two bits == 10 (0x80..0xBF)
+        if (b[i] & 0xC0u8) != 0x80u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Clamps a UTF-8 string to at most `max_chars` scalar characters on a valid UTF-8 boundary.
+/// Returns `(clamped_text, was_truncated)`.
+pub fn clamp_chars(s: str, max_chars: u64) -> (str, bool) {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    let chars: u64 = 0u64
+    while i < b.len {
+        if (b[i] & 0xC0u8) != 0x80u8 {
+            if chars == max_chars {
+                let prefix: view str = s[0u64..i]
+                return (prefix.to_owned(), true)
+            }
+            chars += 1u64
+        }
+        i += 1u64
+    }
+    (s.clone(), false)
+}
+
+/// Fast CJK-aware token estimator:
+/// - Non-ASCII multibyte chars (CJK) ~ 1 token each
+/// - ASCII ~ 1 token per 4 bytes
+pub fn estimate_tokens_fast(text: str) -> u64 {
+    let b: [u8] = text
+    let ascii_bytes: u64 = 0u64
+    let non_ascii_chars: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len {
+        let c = b[i]
+        if c < 0x80u8 {
+            ascii_bytes += 1u64
+        } else if (c & 0xC0u8) != 0x80u8 {
+            non_ascii_chars += 1u64
+        }
+        i += 1u64
+    }
+    non_ascii_chars + ((ascii_bytes + 3u64) / 4u64)
+}
+
+pub fn SpaceBrief.render_markdown(b: SpaceBrief) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("## 最新进展\n")
+    out.push_str(b.latest_progress.trim())
+    out.push_str("\n\n## 下一步建议\n")
+    out.push_str(b.next_suggestion.trim())
+    out.push_str("\n\n## 约定\n")
+    out.push_str(b.conventions.trim())
+    out.push_str("\n\n## 已定\n")
+    out.push_str(b.decided.trim())
+    out.push_str("\n\n## 进展\n")
+    out.push_str(b.progress.trim())
+    out.push_str("\n\n## 待确认\n")
+    out.push_str(b.open_questions.trim())
+    out.push_str("\n\n## 下一步\n")
+    out.push_str(b.next_steps.trim())
+    out.push_str("\n")
+    out.to_str() ?? ""
+}
+
+pub fn SpaceBrief.revision_hash(b: SpaceBrief) -> str {
+    let md = b.render_markdown()
+    let raw: [u8] = md
+    let full = xgbot.audit.sha256_hex(raw)
+    if full.len() >= 12u64 {
+        let short: view str = full[0u64..12u64]
+        return short.to_owned()
+    }
+    full
+}
+
+pub fn SpaceBrief.apply_section(mut b: SpaceBrief, section: str, content: str) -> bool {
+    let key = section.trim()
+    if key == "latest_progress" || key == "最新进展" {
+        b.latest_progress = content.clone()
+        return true
+    }
+    if key == "next_suggestion" || key == "下一步建议" {
+        b.next_suggestion = content.clone()
+        return true
+    }
+    if key == "conventions" || key == "约定" {
+        b.conventions = content.clone()
+        return true
+    }
+    if key == "decided" || key == "已定" {
+        b.decided = content.clone()
+        return true
+    }
+    if key == "progress" || key == "进展" {
+        b.progress = content.clone()
+        return true
+    }
+    if key == "open_questions" || key == "待确认" {
+        b.open_questions = content.clone()
+        return true
+    }
+    if key == "next_steps" || key == "下一步" {
+        b.next_steps = content.clone()
+        return true
+    }
+    false
+}
+
+priv fn match_heading_section(trimmed: str) -> u8 {
+    if trimmed == "## 最新进展" || trimmed == "## Latest Progress" { return 1u8 }
+    if trimmed == "## 下一步建议" || trimmed == "## Next Suggestion" { return 2u8 }
+    if trimmed == "## 约定" || trimmed == "## Conventions" { return 3u8 }
+    if trimmed == "## 已定" || trimmed == "## Decided" { return 4u8 }
+    if trimmed == "## 进展" || trimmed == "## Progress" { return 5u8 }
+    if trimmed == "## 待确认" || trimmed == "## Open Questions" { return 6u8 }
+    if trimmed == "## 下一步" || trimmed == "## Next Steps" { return 7u8 }
+    0u8
+}
+
+priv fn flush_section_buf(mut brief: SpaceBrief, sec_id: u8, buf: std.bytes.Bytes) {
+    let txt = (buf.to_str() ?? "").trim()
+    match sec_id {
+        1u8 => { brief.latest_progress = txt }
+        2u8 => { brief.next_suggestion = txt }
+        3u8 => { brief.conventions = txt }
+        4u8 => { brief.decided = txt }
+        5u8 => { brief.progress = txt }
+        6u8 => { brief.open_questions = txt }
+        7u8 => { brief.next_steps = txt }
+        _ => {}
+    }
+}
+
+/// Fenced-code-aware parser for 7-section `brief.md`.
+/// Tracks ` ``` ` and `~~~` fences so `##` headers inside code snippets NEVER corrupt sections!
+pub fn parse_brief_markdown(md: str) -> SpaceBrief {
+    let brief = SpaceBrief {}
+    let cur_sec: u8 = 0u8
+    let in_fence = false
+    let fence_char: u8 = 0u8
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+
+    let lines = md.split("\n")
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let raw_line = lines[i]
+        let line = if raw_line.ends_with("\r") {
+            let trimmed_r: view str = raw_line[0u64..(raw_line.len() - 1u64)]
+            trimmed_r.to_owned()
+        } else {
+            raw_line.clone()
+        }
+        let trimmed = line.trim()
+
+        // Track fenced code blocks
+        if trimmed.starts_with("```") {
+            if !in_fence {
+                in_fence = true
+                fence_char = 96u8
+            } else if fence_char == 96u8 {
+                in_fence = false
+                fence_char = 0u8
+            }
+        } else if trimmed.starts_with("~~~") {
+            if !in_fence {
+                in_fence = true
+                fence_char = 126u8
+            } else if fence_char == 126u8 {
+                in_fence = false
+                fence_char = 0u8
+            }
+        }
+
+        if !in_fence && trimmed.starts_with("## ") {
+            let next_sec = match_heading_section(trimmed)
+            if next_sec != 0u8 {
+                if cur_sec != 0u8 {
+                    flush_section_buf(mut brief, cur_sec, buf)
+                }
+                buf.clear()
+                cur_sec = next_sec
+                i += 1u64
+                continue
+            }
+        }
+
+        if cur_sec != 0u8 {
+            if buf.len() > 0u64 {
+                buf.push_byte(10u8)
+            }
+            buf.push_str(line)
+        }
+        i += 1u64
+    }
+
+    if cur_sec != 0u8 {
+        flush_section_buf(mut brief, cur_sec, buf)
+    }
+    brief
+}
+
+/// Soft-tidies a `SpaceBrief` when its rendered Markdown exceeds 12,000 characters,
+/// returning an optional archived excerpt for `context-archive.md`.
+pub fn tidy_brief_if_needed(mut brief: SpaceBrief) -> Option<str> {
+    let rendered = brief.render_markdown()
+    if utf8_char_count(rendered) <= BRIEF_SOFT_LIMIT_CHARS {
+        return .None
+    }
+    let archive = std.bytes.Bytes.with_capacity(BRIEF_ARCHIVE_TRIM_TARGET)
+    let p_chars = utf8_char_count(brief.progress)
+    if p_chars > BRIEF_ARCHIVE_TRIM_TARGET / 2u64 {
+        let keep = BRIEF_ARCHIVE_TRIM_TARGET / 2u64
+        let trim_n = p_chars - keep
+        let split_res = clamp_chars(brief.progress, trim_n)
+        let archived_part = split_res.0
+        archive.push_str("### Archived Progress\n")
+        archive.push_str(archived_part)
+        archive.push_str("\n\n")
+        if archived_part.len() < brief.progress.len() {
+            let tail: view str = brief.progress[archived_part.len()..brief.progress.len()]
+            brief.progress = "...(archived)\n${tail.trim()}"
+        }
+    }
+    let d_chars = utf8_char_count(brief.decided)
+    if utf8_char_count(brief.render_markdown()) > BRIEF_SOFT_LIMIT_CHARS && d_chars > BRIEF_ARCHIVE_TRIM_TARGET / 2u64 {
+        let keep = BRIEF_ARCHIVE_TRIM_TARGET / 2u64
+        let trim_n = d_chars - keep
+        let split_res = clamp_chars(brief.decided, trim_n)
+        let archived_part = split_res.0
+        archive.push_str("### Archived Decisions\n")
+        archive.push_str(archived_part)
+        archive.push_str("\n\n")
+        if archived_part.len() < brief.decided.len() {
+            let tail: view str = brief.decided[archived_part.len()..brief.decided.len()]
+            brief.decided = "...(archived)\n${tail.trim()}"
+        }
+    }
+    if archive.len() == 0u64 {
+        return .None
+    }
+    .Some(archive.to_str() ?? "")
+}
+
+/// Atomic temp-file write + rename (guarantees crash-safe Markdown & metadata files).
+pub fn write_atomic_str(path: str, content: str, nonce: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(pdir) {
+        if !pdir.is_empty() && pdir != "." {
+            std.sys.Fs.make_dir_all(pdir)?
+        }
+    }
+    let tmp_path = "${path}.tmp.${nonce}"
+    let raw: [u8] = content
+    let v: Vec<u8> = Vec.with_capacity(raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        v.push(raw[i])
+        i += 1u64
+    }
+    std.sys.Fs.write(tmp_path, v)?
+    std.sys.Fs.rename(tmp_path, path)?
+}
+
+pub struct BunnyDisk {
+    pub root: str
+}
+
+pub fn BunnyDisk.new(workspace_root: str) -> BunnyDisk {
+    let xg = std.path.join(workspace_root, ".xgbot")
+    BunnyDisk {
+        root: std.path.join(xg, "bunny"),
+    }
+}
+
+pub fn BunnyDisk.from_root(bunny_root: str) -> BunnyDisk {
+    BunnyDisk { root: bunny_root.clone() }
+}
+
+pub fn BunnyDisk.ensure_layout(d: BunnyDisk) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(d.root)
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(d.root, "spaces"))
+    let mem = std.path.join(d.root, "memory")
+    let _ = try std.sys.Fs.make_dir_all(mem)
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(mem, "daily"))
+    let sk = std.path.join(d.root, "skills")
+    let _ = try std.sys.Fs.make_dir_all(std.path.join(sk, "candidates"))
+}
+
+pub fn BunnyDisk.space_dir(d: BunnyDisk, slug: str) -> str {
+    let spaces = std.path.join(d.root, "spaces")
+    std.path.join(spaces, slug)
+}
+
+pub fn BunnyDisk.save_space(
+    d: BunnyDisk,
+    meta: SpaceMetaDisk,
+    brief: SpaceBrief,
+    archived_excerpt: Option<str>,
+    nonce: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sdir = d.space_dir(meta.slug)
+    std.sys.Fs.make_dir_all(sdir)?
+    let brief_path = std.path.join(sdir, "brief.md")
+    let meta_path = std.path.join(sdir, "meta.json")
+    write_atomic_str(brief_path, brief.render_markdown(), nonce)?
+    write_atomic_str(meta_path, std.json.encode(meta), nonce + 1u64)?
+    if archived_excerpt is .Some(chunk) {
+        let arch_path = std.path.join(sdir, "context-archive.md")
+        let existing = (try std.sys.Fs.read_text(arch_path)).ok() ?? ""
+        let combined = if existing.is_empty() {
+            "# Context Archive (${meta.slug})\n\n${chunk}"
+        } else {
+            "${existing}\n---\n${chunk}"
+        }
+        write_atomic_str(arch_path, combined, nonce + 2u64)?
+    }
+}
+
+pub fn BunnyDisk.load_space(d: BunnyDisk, slug: str) -> Option<(SpaceMetaDisk, SpaceBrief)> needs { std.sys.Fs } {
+    let sdir = d.space_dir(slug)
+    let meta_path = std.path.join(sdir, "meta.json")
+    let brief_path = std.path.join(sdir, "brief.md")
+    let meta_txt = (try std.sys.Fs.read_text(meta_path)).ok() ?? ""
+    if meta_txt.is_empty() {
+        return .None
+    }
+    let meta = std.json.decode<SpaceMetaDisk>(meta_txt) catch { _ => return .None }
+    let brief_txt = (try std.sys.Fs.read_text(brief_path)).ok() ?? ""
+    let brief = parse_brief_markdown(brief_txt)
+    .Some((meta, brief))
+}
+
+pub fn BunnyDisk.list_saved_spaces(d: BunnyDisk) -> Vec<(SpaceMetaDisk, SpaceBrief)> needs { std.sys.Fs } {
+    let spaces_dir = std.path.join(d.root, "spaces")
+    let entries = (try std.sys.Fs.list(spaces_dir)).ok() ?? []
+    let out: Vec<(SpaceMetaDisk, SpaceBrief)> = []
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.kind == .Dir {
+            if d.load_space(e.name) is .Some(pair) {
+                out.push(pair)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn BunnyDisk.sync_memory_markdown(
+    d: BunnyDisk,
+    entries: [MemoryEntryDisk],
+    nonce: u64,
+) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mem_dir = std.path.join(d.root, "memory")
+    std.sys.Fs.make_dir_all(mem_dir)?
+
+    let active_buf = std.bytes.Bytes.with_capacity(1024u64)
+    active_buf.push_str("# XGbot Bunny Curated Memory\n\n")
+    let arch_buf = std.bytes.Bytes.with_capacity(512u64)
+    arch_buf.push_str("# XGbot Bunny Memory Archive\n\n")
+
+    let kept: u64 = 0u64
+    let archived: u64 = 0u64
+    let line_count: u64 = 2u64
+    let i: u64 = 0u64
+    while i < entries.len {
+        let e = entries[i]
+        if e.active && line_count < MEMORY_SOFT_LIMIT_LINES {
+            active_buf.push_str("- [")
+            active_buf.push_str(e.category)
+            active_buf.push_str("] **")
+            active_buf.push_str(e.id)
+            active_buf.push_str("**: ")
+            active_buf.push_str(e.content)
+            active_buf.push_str("\n")
+            kept += 1u64
+            line_count += 1u64
+        } else {
+            arch_buf.push_str("- [")
+            arch_buf.push_str(e.category)
+            arch_buf.push_str("] **")
+            arch_buf.push_str(e.id)
+            arch_buf.push_str("**: ")
+            arch_buf.push_str(e.content)
+            arch_buf.push_str("\n")
+            archived += 1u64
+        }
+        i += 1u64
+    }
+    write_atomic_str(std.path.join(mem_dir, "memory.md"), active_buf.to_str() ?? "", nonce)?
+    if archived > 0u64 {
+        write_atomic_str(std.path.join(mem_dir, "archive.md"), arch_buf.to_str() ?? "", nonce + 1u64)?
+    }
+    (kept, archived)
+}
+
+pub fn BunnyDisk.append_daily_observation(
+    d: BunnyDisk,
+    obs: DailyObservation,
+    nonce: u64,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mem_dir = std.path.join(d.root, "memory")
+    let daily_dir = std.path.join(mem_dir, "daily")
+    std.sys.Fs.make_dir_all(daily_dir)?
+    let day = if obs.date.trim().is_empty() { "2026-12-25" } else { obs.date.trim() }
+    let file_path = std.path.join(daily_dir, "${day}.md")
+    let prev = (try std.sys.Fs.read_text(file_path)).ok() ?? ""
+    let line = "- [${obs.category}] (${obs.source}) ${obs.statement}\n"
+    let next_txt = if prev.is_empty() {
+        "# Daily Memory Log (${day})\n\n${line}"
+    } else {
+        "${prev}${line}"
+    }
+    write_atomic_str(file_path, next_txt, nonce)?
+    file_path
+}
+
+pub fn BunnyDisk.append_forgotten(
+    d: BunnyDisk,
+    slug: str,
+    reason: str,
+    expires_ms: i64,
+    nonce: u64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mem_dir = std.path.join(d.root, "memory")
+    std.sys.Fs.make_dir_all(mem_dir)?
+    let fpath = std.path.join(mem_dir, "forgotten.md")
+    let prev = (try std.sys.Fs.read_text(fpath)).ok() ?? ""
+    let line = "- `${slug}` · reason=${reason} · tombstone_until_ms=${expires_ms}\n"
+    let next_txt = if prev.is_empty() {
+        "# Forgotten Memory Tombstones (14-Day Anti-Resurrection)\n\n${line}"
+    } else {
+        "${prev}${line}"
+    }
+    write_atomic_str(fpath, next_txt, nonce)?
+}
+
+pub fn BunnyDisk.write_candidate_draft(
+    d: BunnyDisk,
+    slug: str,
+    title: str,
+    trigger_pattern: str,
+    steps: [str],
+    nonce: u64,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sk_dir = std.path.join(d.root, "skills")
+    let cand_dir = std.path.join(sk_dir, "candidates")
+    std.sys.Fs.make_dir_all(cand_dir)?
+    let file_path = std.path.join(cand_dir, "${slug}.md")
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("---\nname: ")
+    out.push_str(slug)
+    out.push_str("\ndescription: ")
+    out.push_str(title)
+    out.push_str("\ntrigger: ")
+    out.push_str(trigger_pattern)
+    out.push_str("\n---\n\n# ")
+    out.push_str(title)
+    out.push_str("\n\n## Workflow Steps\n")
+    let i: u64 = 0u64
+    while i < steps.len {
+        out.push_u64(i + 1u64)
+        out.push_str(". ")
+        out.push_str(steps[i])
+        out.push_str("\n")
+        i += 1u64
+    }
+    write_atomic_str(file_path, out.to_str() ?? "", nonce)?
+    file_path
+}
+
+test "bunny_disk: fenced-code-aware 7-section brief roundtrip and 12k soft tidy" {
+    let orig = SpaceBrief {
+        latest_progress: "完成阶段 1 验证",
+        next_suggestion: "推进阶段 2 压测",
+        conventions: "代码片段包含假标题：\n```markdown\n## 已定\nFAKE INSIDE CODE\n```\n保持真实结构。",
+        decided: "使用 Blood 0.0.22 零 GC 引擎",
+        progress: "已完成 Arena 与 SQLite WAL 改造",
+        open_questions: "是否默认开启双列 CJK FTS5？",
+        next_steps: "运行 4 路压测脚本",
+    }
+    let md = orig.render_markdown()
+    let parsed = parse_brief_markdown(md)
+    assert parsed.decided == orig.decided
+    assert parsed.conventions.contains("FAKE INSIDE CODE")
+    assert parsed.revision_hash() == orig.revision_hash()
+
+    // Trigger 12k soft tidy
+    let big = std.bytes.Bytes.with_capacity(14000u64)
+    let i: u64 = 0u64
+    while i < 500u64 {
+        big.push_str("里程碑日志条目编号-")
+        big.push_u64(i)
+        big.push_str("：完成验证与压测归档记录。\n")
+        i += 1u64
+    }
+    let bloated = SpaceBrief {
+        latest_progress: "最新进度",
+        progress: big.to_str() ?? "",
+    }
+    let arch = tidy_brief_if_needed(mut bloated)
+    assert arch is .Some(_)
+    assert utf8_char_count(bloated.render_markdown()) <= BRIEF_SOFT_LIMIT_CHARS
+}

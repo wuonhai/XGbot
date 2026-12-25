@@ -1,7 +1,8 @@
 namespace xgbot
 
-// XGbot-Blood CLI entrypoint:
-//   xgbot serve [--port 3000 --cwd . --db .xgbot/xgbot_blood.db --web-dir web_astryx/dist]
+// XGbot-Blood v2 CLI entrypoint:
+//   xgbot serve [--port 3000 --cwd . --db .xgbot/xgbot_blood.db --web-dir web_astryx/dist --coalesce-ms 2000 --api-key KEY]
+//   xgbot verify
 //   xgbot grep <pattern> <dir> [limit]
 //   xgbot find <dir> [filter]
 //   xgbot bench-fts <db_path> <num_docs> <query> [iters]
@@ -10,11 +11,11 @@ namespace xgbot
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(
-        "xgbot (Blood 0.0.22 zero-GC personal agent)\nCommands:\n  serve [--port N] [--cwd DIR] [--db PATH] [--web-dir DIR]\n  grep <pattern> <dir> [limit]\n  find <dir> [filter]\n  bench-fts <db_path> <num_docs> <query> [iters]\n  bench-redact <iters>\n  bench-sse <iters>\n"
+        "xgbot (Blood 0.0.22 zero-GC Bunny persistence personal agent)\nCommands:\n  serve [--port N] [--cwd DIR] [--db PATH] [--web-dir DIR] [--coalesce-ms N] [--provider P] [--model M] [--api-key K]\n  verify\n  grep <pattern> <dir> [limit]\n  find <dir> [filter]\n  bench-fts <db_path> <num_docs> <query> [iters]\n  bench-redact <iters>\n  bench-sse <iters>\n"
     )?
 }
 
-priv fn run_serve(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
+priv fn run_serve(args: [str]) -> u8 needs { std.sys.Host, http.Client, http.SseHub, http.WorkerLane, http.PipeLane } fails { std.sys.IoError, http.RouteConflict, xgbot.store.StoreError } {
     let cfg = xgbot.server.ServerConfig {}
     let i: u64 = 1u64
     while i < args.len {
@@ -38,6 +39,15 @@ priv fn run_serve(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoEr
         } else if a == "--model" && i + 1u64 < args.len {
             cfg.model = args[i + 1u64].clone()
             i += 2u64
+        } else if a == "--base-url" && i + 1u64 < args.len {
+            cfg.base_url = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--api-key" && i + 1u64 < args.len {
+            cfg.api_key = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--coalesce-ms" && i + 1u64 < args.len {
+            cfg.coalesce_ms = std.num.parse_u64(args[i + 1u64]) ?? 2_000u64
+            i += 2u64
         } else {
             i += 1u64
         }
@@ -50,12 +60,41 @@ priv fn run_serve(args: [str]) -> u8 needs { std.sys.Host } fails { std.sys.IoEr
         }
     }
 
+    let store_shared = xgbot.server.open_persistent_store(cfg.db_path)
+    defer std.sync.Shared.release_mutex_with(move store_shared, { move s => s.close() })
+    let rt = xgbot.server.init_runtime_handles(cfg)
+    defer rt.release()
+
     let port = cfg.port
-    std.sys.Stdio.eprintln("xgbot-blood listening on http://127.0.0.1:${port} (zero-GC, bsqlite FTS5, web=${cfg.web_dir})")
-    provide { xgbot.server.LiveRuntime(cfg), xgbot.server.XgbotApp } {
-        http.serve_with(port, http.ServeOptions { addr: http.LOOPBACK }, { _ => .Continue })?
+    std.sys.Stdio.eprintln("xgbot-blood v2 listening on http://127.0.0.1:${port} (zero-GC, Vec Arena, WAL FTS5, Bunny SSE, coalesce=${cfg.coalesce_ms}ms, web=${cfg.web_dir})")
+    provide {
+        xgbot.server.LiveRuntime(cfg, store_shared, rt),
+        xgbot.server.XgbotExchange,
+        xgbot.server.BunnyTicker,
+    } {
+        http.serve_exchange(
+            port,
+            http.ServeOptions {
+                addr: http.LOOPBACK,
+                tick_ms: .Some(100u64),
+            },
+        )?
     }
     0u8
+}
+
+priv fn run_verify() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let summaries = xgbot.verify_models.run_all_verify_models()
+    let all_ok = true
+    let i: u64 = 0u64
+    while i < summaries.len() {
+        if !summaries[i].proved {
+            all_ok = false
+        }
+        i += 1u64
+    }
+    std.sys.Stdio.write_out("${std.json.encode(summaries)}\n")?
+    if all_ok { 0u8 } else { 1u8 }
 }
 
 priv fn run_grep(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
@@ -106,7 +145,6 @@ priv fn run_bench_fts(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.
     }
     defer store.close()
 
-    // Populate N historical turns if requested (> 0)
     let t_idx0 = std.sys.Clock.now()
     if num_docs > 0u64 {
         let rows: Vec<(str, str, str, i64)> = Vec.with_capacity(num_docs)
@@ -185,7 +223,17 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let cmd = if args.len() > 0u64 { args[0u64] } else { "serve" }
     try {
         if cmd == "serve" {
-            return run_serve(args.view_of())?
+            provide {
+                http.DnsLookup,
+                http.ClientFetch(http.ClientFetchConfig.default()),
+                http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 64u64, max_topics: 64u64, max_topics_per_conn: 8u64 }),
+                http.WorkerLane.None,
+                http.PipeLane.None,
+            } {
+                return run_serve(args.view_of())?
+            }
+        } else if cmd == "verify" {
+            return run_verify()?
         } else if cmd == "grep" {
             return run_grep(args.view_of())?
         } else if cmd == "find" {
@@ -205,8 +253,12 @@ pub fn main() -> u8 needs { std.sys.Host } {
             std.sys.Stdio.eprintln("xgbot io error")
             1u8
         }
+        xgbot.store.StoreError.Db(msg) => {
+            std.sys.Stdio.eprintln("xgbot db error: ${msg}")
+            1u8
+        }
         _ => {
-            std.sys.Stdio.eprintln("xgbot route conflict")
+            std.sys.Stdio.eprintln("xgbot startup error")
             1u8
         }
     }

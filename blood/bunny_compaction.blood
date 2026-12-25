@@ -1,0 +1,318 @@
+namespace xgbot.bunny_compaction
+
+// Early 60% Soft Compaction Engine (MiniMax Bunny Context Lifecycle):
+// - Effective window = context_window - min(max_output_tokens, context_window / 4)
+// - Soft line = 60% of effective window (triggers proactive 6-share compaction BEFORE degradation!)
+// - Hard line = 95% of effective window (triggers emergency deterministic zero-LLM compaction)
+// - Tool-result watermark = 256 KiB (large tool outputs stripped/truncated first)
+// - 6-share rebuild budget:
+//     58% structured header (including 70/30 Work-State Ledger: active rules vs open questions)
+//     42% retained verbatim recent turns
+
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000u64
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 16_384u64
+pub const MAX_REBUILD_BUDGET_TOKENS: u64 = 24_000u64
+pub const TOOL_WATERMARK_BYTES: u64 = 262_144u64
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CompactionThresholds {
+    pub context_window: u64
+    pub effective_window: u64
+    pub soft_line: u64
+    pub hard_line: u64
+    pub rebuild_budget: u64
+    pub tool_watermark_bytes: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CompactionStatus {
+    pub level: str
+    pub used_tokens: u64
+    pub utilization_pct: f64
+    pub thresholds: CompactionThresholds
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CompactionTurn {
+    pub role: str
+    pub content: str
+    pub is_tool_result: bool = false
+}
+
+@derive(std.Json)
+pub struct CompactionInput {
+    pub context_window: u64 = DEFAULT_CONTEXT_WINDOW
+    pub max_output_tokens: u64 = DEFAULT_MAX_OUTPUT_TOKENS
+    pub active_rules: Vec<str> = []
+    pub open_questions: Vec<str> = []
+    pub active_space_summary: str = ""
+    pub turns: Vec<CompactionTurn> = []
+    pub force_emergency: bool = false
+}
+
+@derive(std.Json)
+pub struct CompactedContext {
+    pub triggered: bool
+    pub mode: str
+    pub original_tokens: u64
+    pub compacted_tokens: u64
+    pub saved_tokens: u64
+    pub savings_pct: f64
+    pub truncated_tool_results: u64
+    pub header_markdown: str
+    pub retained_turns: Vec<CompactionTurn>
+    pub thresholds: CompactionThresholds
+}
+
+pub fn compute_thresholds(context_window: u64, max_output_tokens: u64) -> CompactionThresholds {
+    let win = if context_window < 4_096u64 { 4_096u64 } else { context_window }
+    let quarter = win / 4u64
+    let reserve = if max_output_tokens < quarter { max_output_tokens } else { quarter }
+    let effective = win - reserve
+    let soft_line = (effective * 60u64) / 100u64
+    let hard_line = (effective * 95u64) / 100u64
+    let raw_rebuild = (soft_line * 20u64) / 100u64
+    let rebuild_budget = if raw_rebuild > MAX_REBUILD_BUDGET_TOKENS {
+        MAX_REBUILD_BUDGET_TOKENS
+    } else if raw_rebuild < 512u64 {
+        512u64
+    } else {
+        raw_rebuild
+    }
+    CompactionThresholds {
+        context_window: win,
+        effective_window: effective,
+        soft_line,
+        hard_line,
+        rebuild_budget,
+        tool_watermark_bytes: TOOL_WATERMARK_BYTES,
+    }
+}
+
+pub fn evaluate_status(used_tokens: u64, context_window: u64, max_output_tokens: u64) -> CompactionStatus {
+    let th = compute_thresholds(context_window, max_output_tokens)
+    let level = if used_tokens >= th.hard_line {
+        "hard_emergency"
+    } else if used_tokens >= th.soft_line {
+        "soft_compact"
+    } else {
+        "nominal"
+    }
+    let util = if th.effective_window > 0u64 {
+        let pct_x10 = (used_tokens * 1000u64) / th.effective_window
+        pct_x10.to_f64() / 10.0
+    } else {
+        0.0
+    }
+    CompactionStatus {
+        level,
+        used_tokens,
+        utilization_pct: util,
+        thresholds: th,
+    }
+}
+
+pub fn evaluate_and_compact(input: CompactionInput) -> CompactedContext {
+    let th = compute_thresholds(input.context_window, input.max_output_tokens)
+
+    // 1. Measure original tokens and enforce 256 KiB tool-result watermark
+    let orig_tokens: u64 = 0u64
+    let truncated_tools: u64 = 0u64
+    let cleaned_turns: Vec<CompactionTurn> = Vec.with_capacity(input.turns.len())
+
+    let i: u64 = 0u64
+    while i < input.turns.len() {
+        let t = input.turns[i]
+        orig_tokens += xgbot.bunny_disk.estimate_tokens_fast(t.content)
+        if t.is_tool_result && t.content.len() > TOOL_WATERMARK_BYTES {
+            truncated_tools += 1u64
+            let head_pair = xgbot.bunny_disk.clamp_chars(t.content, 400u64)
+            cleaned_turns.push(CompactionTurn {
+                role: t.role.clone(),
+                content: "${head_pair.0}\n...[tool output truncated >256KiB watermark, original ${t.content.len()} bytes]",
+                is_tool_result: true,
+            })
+        } else {
+            cleaned_turns.push(CompactionTurn {
+                role: t.role.clone(),
+                content: t.content.clone(),
+                is_tool_result: t.is_tool_result,
+            })
+        }
+        i += 1u64
+    }
+
+    let post_wm_tokens: u64 = 0u64
+    let k: u64 = 0u64
+    while k < cleaned_turns.len() {
+        post_wm_tokens += xgbot.bunny_disk.estimate_tokens_fast(cleaned_turns[k].content)
+        k += 1u64
+    }
+
+    let needs_hard = input.force_emergency || post_wm_tokens >= th.hard_line
+    let needs_soft = post_wm_tokens >= th.soft_line
+
+    if !needs_hard && !needs_soft && truncated_tools == 0u64 {
+        return CompactedContext {
+            triggered: false,
+            mode: "none",
+            original_tokens: orig_tokens,
+            compacted_tokens: orig_tokens,
+            saved_tokens: 0u64,
+            savings_pct: 0.0,
+            truncated_tool_results: 0u64,
+            header_markdown: "",
+            retained_turns: cleaned_turns,
+            thresholds: th,
+        }
+    }
+
+    // 2. 6-Share Rebuild Budget: 58% Header (70% Active Rules / 30% Open Questions) + 42% Retained Turns
+    let header_budget = (th.rebuild_budget * 58u64) / 100u64
+    let retained_budget = th.rebuild_budget - header_budget
+    let rules_budget = (header_budget * 70u64) / 100u64
+    let questions_budget = header_budget - rules_budget
+
+    let hdr = std.bytes.Bytes.with_capacity(2048u64)
+    hdr.push_str("## Compacted Working Context\n")
+    if !input.active_space_summary.trim().is_empty() {
+        let sp_trim = xgbot.bunny_disk.clamp_chars(input.active_space_summary.trim(), 240u64)
+        hdr.push_str("### Active Space\n")
+        hdr.push_str(sp_trim.0)
+        hdr.push_str("\n\n")
+    }
+
+    // 70% share: Active Rules & Corrections (never lost during compaction!)
+    hdr.push_str("### Active Rules & Corrections (70% Share)\n")
+    let rules_used: u64 = 0u64
+    let r_i: u64 = 0u64
+    while r_i < input.active_rules.len() {
+        let rule = input.active_rules[r_i]
+        let cost = xgbot.bunny_disk.estimate_tokens_fast(rule) + 4u64
+        if rules_used + cost > rules_budget {
+            break
+        }
+        hdr.push_str("- ")
+        hdr.push_str(rule)
+        hdr.push_str("\n")
+        rules_used += cost
+        r_i += 1u64
+    }
+
+    // 30% share: Open Questions & Context Gaps
+    hdr.push_str("\n### Open Questions & Gaps (30% Share)\n")
+    let q_used: u64 = 0u64
+    let q_i: u64 = 0u64
+    while q_i < input.open_questions.len() {
+        let q = input.open_questions[q_i]
+        let cost = xgbot.bunny_disk.estimate_tokens_fast(q) + 4u64
+        if q_used + cost > questions_budget {
+            break
+        }
+        hdr.push_str("- ")
+        hdr.push_str(q)
+        hdr.push_str("\n")
+        q_used += cost
+        q_i += 1u64
+    }
+
+    // 42% share: Retain newest verbatim turns from the tail
+    let rev_retained: Vec<CompactionTurn> = []
+    let ret_used: u64 = 0u64
+    let max_recent: u64 = if needs_hard { 4u64 } else { 12u64 }
+    let idx = cleaned_turns.len()
+    while idx > 0u64 && rev_retained.len() < max_recent {
+        idx -= 1u64
+        let t = cleaned_turns[idx]
+        let cost = xgbot.bunny_disk.estimate_tokens_fast(t.content) + 4u64
+        if ret_used + cost > retained_budget && !rev_retained.is_empty() {
+            break
+        }
+        rev_retained.push(CompactionTurn {
+            role: t.role.clone(),
+            content: t.content.clone(),
+            is_tool_result: t.is_tool_result,
+        })
+        ret_used += cost
+    }
+    rev_retained.reverse()
+
+    let dropped = if cleaned_turns.len() > rev_retained.len() {
+        cleaned_turns.len() - rev_retained.len()
+    } else {
+        0u64
+    }
+    hdr.push_str("\n### Folded History Summary\n- Folded ")
+    hdr.push_u64(dropped)
+    hdr.push_str(" older turns into SQLite FTS5 archive (recoverable via `/bunny/retrieval/search` & `/bunny/conversation/read`).\n")
+
+    let header_md = hdr.to_str() ?? ""
+    let compacted_tokens = xgbot.bunny_disk.estimate_tokens_fast(header_md) + ret_used
+    let saved = if orig_tokens > compacted_tokens { orig_tokens - compacted_tokens } else { 0u64 }
+    let savings_pct = if orig_tokens > 0u64 {
+        let pct_x10 = (saved * 1000u64) / orig_tokens
+        pct_x10.to_f64() / 10.0
+    } else {
+        0.0
+    }
+
+    let mode = if needs_hard {
+        "emergency_zero_llm"
+    } else if needs_soft {
+        "soft_60pct_6share"
+    } else {
+        "tool_watermark_only"
+    }
+
+    CompactedContext {
+        triggered: true,
+        mode,
+        original_tokens: orig_tokens,
+        compacted_tokens,
+        saved_tokens: saved,
+        savings_pct,
+        truncated_tool_results: truncated_tools,
+        header_markdown: header_md,
+        retained_turns: rev_retained,
+        thresholds: th,
+    }
+}
+
+test "bunny_compaction: triggers at 60% soft line, truncates >256KiB tools, preserves 70/30 rules" {
+    let turns: Vec<CompactionTurn> = []
+    let i: u64 = 0u64
+    while i < 80u64 {
+        turns.push(CompactionTurn {
+            role: if i % 2u64 == 0u64 { "user" } else { "assistant" },
+            content: "Detailed engineering discussion turn ${i} covering architecture benchmarks memory footprint latency compaction thresholds and WAL SQLite tuning.",
+            is_tool_result: false,
+        })
+        i += 1u64
+    }
+    // Add one oversized tool result > 256 KiB
+    let big = std.bytes.Bytes.with_capacity(270_000u64)
+    let j: u64 = 0u64
+    while j < 27_000u64 {
+        big.push_str("0123456789")
+        j += 1u64
+    }
+    turns.push(CompactionTurn {
+        role: "tool",
+        content: big.to_str() ?? "",
+        is_tool_result: true,
+    })
+
+    let res = evaluate_and_compact(CompactionInput {
+        context_window: 16_000u64,
+        max_output_tokens: 2_000u64,
+        active_rules: ["严禁删除生产 WAL 数据库", "所有接口必须使用乐观锁 revision"],
+        open_questions: ["是否启用多核 SO_REUSEPORT？"],
+        active_space_summary: "Blood v2 Bunny 重构",
+        turns,
+    })
+    assert res.triggered
+    assert res.truncated_tool_results == 1u64
+    assert res.savings_pct > 75.0
+    assert res.header_markdown.contains("严禁删除生产 WAL 数据库")
+    assert res.header_markdown.contains("是否启用多核 SO_REUSEPORT")
+}

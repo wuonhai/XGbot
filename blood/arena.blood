@@ -1,0 +1,386 @@
+namespace xgbot.arena
+
+// Data-Oriented Generational Vec Arena & Intrusive IndexList for XGbot-Blood v2.
+//
+// Zero pointer-chasing `Shared<Mutex<Node>>` linked lists:
+// - All entities live contiguously in `Vec<SlotEntry<T>>` (cache-line friendly).
+// - Handles are 8-byte `@derive(Copy)` generational `SlotId { index: u32, generation: u32 }`.
+// - O(1) insert (reuses vacant slots in-place via `std.mem.replace`), O(1) remove (bumps
+//   generation to defeat ABA / stale references), O(1) zero-copy `with_view` & `with_mut`.
+// - Intrusive `IndexList` chains siblings inside the same `Arena<T>` with zero per-node
+//   heap allocations or secondary `Vec` indirections.
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct SlotId {
+    pub index: u32
+    pub generation: u32
+}
+
+pub fn SlotId.invalid() -> SlotId {
+    SlotId { index: 0u32, generation: 0u32 }
+}
+
+pub fn SlotId.is_valid(id: SlotId) -> bool {
+    id.generation != 0u32
+}
+
+pub fn SlotId.to_tag(id: SlotId) -> str {
+    "slot:${id.index}#${id.generation}"
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct LinkNode {
+    pub prev: Option<SlotId> = .None
+    pub next: Option<SlotId> = .None
+}
+
+pub fn LinkNode.empty() -> LinkNode {
+    LinkNode { prev: .None, next: .None }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct IndexList {
+    pub head: Option<SlotId> = .None
+    pub tail: Option<SlotId> = .None
+    pub len: u32 = 0u32
+}
+
+pub fn IndexList.new() -> IndexList {
+    IndexList { head: .None, tail: .None, len: 0u32 }
+}
+
+pub fn IndexList.is_empty(l: IndexList) -> bool {
+    l.len == 0u32
+}
+
+pub enum SlotEntry<T: std.Storable> {
+    Occupied { generation: u32, value: T }
+    Vacant { generation: u32, next_free: Option<u32> }
+}
+
+pub struct Arena<T: std.Storable> {
+    priv slots: Vec<SlotEntry<T>>
+    priv free_head: Option<u32>
+    priv count: u64
+}
+
+pub fn Arena.new<T: std.Storable>() -> Arena<T> {
+    Arena<T> {
+        slots: [],
+        free_head: .None,
+        count: 0u64,
+    }
+}
+
+pub fn Arena.with_capacity<T: std.Storable>(cap: u64) -> Arena<T> {
+    Arena<T> {
+        slots: Vec.with_capacity(cap),
+        free_head: .None,
+        count: 0u64,
+    }
+}
+
+pub fn Arena.len<T: std.Storable>(a: Arena<T>) -> u64 {
+    a.count
+}
+
+pub fn Arena.is_empty<T: std.Storable>(a: Arena<T>) -> bool {
+    a.count == 0u64
+}
+
+pub fn Arena.capacity<T: std.Storable>(a: Arena<T>) -> u64 {
+    a.slots.len()
+}
+
+pub fn Arena.insert<T: std.Storable>(mut a: Arena<T>, move value: T) -> SlotId {
+    if a.free_head is .Some(free_idx) {
+        let idx_u64 = free_idx.to_u64()
+        let gen: u32 = 1u32
+        let next_f: Option<u32> = .None
+        match a.slots[idx_u64] {
+            .Vacant { generation, next_free } => {
+                gen = if generation == 0u32 { 1u32 } else { generation }
+                next_f = next_free
+            }
+            .Occupied { generation, .. } => {
+                gen = generation
+            }
+        }
+        a.free_head = next_f
+        let _ = std.mem.replace(mut a.slots[idx_u64], .Occupied { generation: gen, value: move value })
+        a.count += 1u64
+        return SlotId { index: free_idx, generation: gen }
+    }
+    let idx = a.slots.len().to_u32()
+    a.slots.push(.Occupied { generation: 1u32, value: move value })
+    a.count += 1u64
+    SlotId { index: idx, generation: 1u32 }
+}
+
+pub fn Arena.contains<T: std.Storable>(a: Arena<T>, id: SlotId) -> bool {
+    if !id.is_valid() {
+        return false
+    }
+    let idx = id.index.to_u64()
+    if idx >= a.slots.len() {
+        return false
+    }
+    match a.slots[idx] {
+        .Occupied { generation, .. } => generation == id.generation
+        .Vacant { .. } => false
+    }
+}
+
+/// Zero-copy generational read borrow: invokes `f(view value)` in-place without cloning `T`.
+pub fn Arena.with_view<T: std.Storable, R>(a: Arena<T>, id: SlotId, f: (view T) -> R from { f }) -> Option<R> {
+    if !id.is_valid() {
+        return .None
+    }
+    let idx = id.index.to_u64()
+    if idx >= a.slots.len() {
+        return .None
+    }
+    match a.slots[idx] {
+        .Occupied { generation, value } => {
+            if generation == id.generation {
+                .Some(f(value))
+            } else {
+                .None
+            }
+        }
+        .Vacant { .. } => .None
+    }
+}
+
+/// Zero-clone O(1) in-place mutation via `std.mem.replace` swap-out / mutate / swap-back.
+pub fn Arena.with_mut<T: std.Storable, R>(mut a: Arena<T>, id: SlotId, f: (mut T) -> R from { f }) -> Option<R> {
+    if !id.is_valid() {
+        return .None
+    }
+    let idx = id.index.to_u64()
+    if idx >= a.slots.len() {
+        return .None
+    }
+    let matches = match a.slots[idx] {
+        .Occupied { generation, .. } => generation == id.generation
+        .Vacant { .. } => false
+    }
+    if !matches {
+        return .None
+    }
+    let old = std.mem.replace(
+        mut a.slots[idx],
+        .Vacant { generation: id.generation, next_free: .None },
+    )
+    match move old {
+        .Occupied { generation, value } => {
+            let item = value
+            let res = f(mut item)
+            let _ = std.mem.replace(
+                mut a.slots[idx],
+                .Occupied { generation, value: move item },
+            )
+            .Some(move res)
+        }
+        .Vacant { .. } => .None
+    }
+}
+
+pub fn Arena.remove<T: std.Storable>(mut a: Arena<T>, id: SlotId) -> Option<T> {
+    if !id.is_valid() {
+        return .None
+    }
+    let idx = id.index.to_u64()
+    if idx >= a.slots.len() {
+        return .None
+    }
+    let matches = match a.slots[idx] {
+        .Occupied { generation, .. } => generation == id.generation
+        .Vacant { .. } => false
+    }
+    if !matches {
+        return .None
+    }
+    let next_gen = id.generation.wrapping_add(1u32)
+    let safe_gen = if next_gen == 0u32 { 1u32 } else { next_gen }
+    let prev_free = a.free_head
+    let old = std.mem.replace(
+        mut a.slots[idx],
+        .Vacant { generation: safe_gen, next_free: prev_free },
+    )
+    a.free_head = .Some(id.index)
+    if a.count > 0u64 {
+        a.count -= 1u64
+    }
+    match move old {
+        .Occupied { value, .. } => .Some(move value)
+        .Vacant { .. } => .None
+    }
+}
+
+pub fn Arena.for_each_live<T: std.Storable>(a: Arena<T>, f: (SlotId, view T) -> ()) {
+    let i: u64 = 0u64
+    let n = a.slots.len()
+    while i < n {
+        match a.slots[i] {
+            .Occupied { generation, value } => {
+                f(SlotId { index: i.to_u32(), generation }, value)
+            }
+            .Vacant { .. } => {}
+        }
+        i += 1u64
+    }
+}
+
+// Intrusive IndexList helpers over any Arena<T> via accessor callbacks (zero allocs!)
+pub fn IndexList.push_back<T: std.Storable>(
+    mut list: IndexList,
+    mut arena: Arena<T>,
+    node_id: SlotId,
+    set_link: (mut T, LinkNode) -> (),
+    set_next: (mut T, Option<SlotId>) -> (),
+) {
+    let old_tail = list.tail
+    let _ = arena.with_mut(node_id, { mut item =>
+        set_link(mut item, LinkNode { prev: old_tail, next: .None })
+        0u8
+    })
+    if old_tail is .Some(tid) {
+        let _ = arena.with_mut(tid, { mut prev_item =>
+            set_next(mut prev_item, .Some(node_id))
+            0u8
+        })
+    } else {
+        list.head = .Some(node_id)
+    }
+    list.tail = .Some(node_id)
+    list.len += 1u32
+}
+
+pub fn IndexList.unlink<T: std.Storable>(
+    mut list: IndexList,
+    mut arena: Arena<T>,
+    node_id: SlotId,
+    get_link: (view T) -> LinkNode,
+    set_link: (mut T, LinkNode) -> (),
+    set_prev: (mut T, Option<SlotId>) -> (),
+    set_next: (mut T, Option<SlotId>) -> (),
+) {
+    let ln = if arena.with_view(node_id, get_link) is .Some(v) {
+        v
+    } else {
+        return
+    }
+    if ln.prev is .Some(pid) {
+        let _ = arena.with_mut(pid, { mut p =>
+            set_next(mut p, ln.next)
+            0u8
+        })
+    } else {
+        list.head = ln.next
+    }
+    if ln.next is .Some(nid) {
+        let _ = arena.with_mut(nid, { mut n =>
+            set_prev(mut n, ln.prev)
+            0u8
+        })
+    } else {
+        list.tail = ln.prev
+    }
+    let _ = arena.with_mut(node_id, { mut cur =>
+        set_link(mut cur, LinkNode.empty())
+        0u8
+    })
+    if list.len > 0u32 {
+        list.len -= 1u32
+    }
+}
+
+pub fn IndexList.for_each<T: std.Storable>(
+    list: IndexList,
+    arena: Arena<T>,
+    get_next: (view T) -> Option<SlotId>,
+    visit: (SlotId, view T) -> (),
+) {
+    let cur = list.head
+    let guard: u32 = 0u32
+    while cur is .Some(id) && guard <= list.len {
+        let nxt = arena.with_view(id, { v =>
+            let n = get_next(v)
+            visit(id, v)
+            n
+        })
+        if nxt is .Some(next_id) {
+            cur = next_id
+        } else {
+            break
+        }
+        guard += 1u32
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct TestNode {
+    val: u64
+    link: LinkNode
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bench_arena_recycle_zero_alloc(mut a: Arena<TestNode>, mut first_id: SlotId) -> u64 {
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if a.with_view(first_id, { v => v.val }) is .Some(val) {
+            sum += val
+        }
+        let removed = a.remove(first_id)
+        let next_v = if removed is .Some(n) { n.val + 1u64 } else { 0u64 }
+        first_id = a.insert(TestNode { val: next_v, link: LinkNode.empty() })
+        i += 1u64
+    }
+    sum
+}
+
+test "arena: generational ABA safety, slot recycling, and intrusive IndexList" {
+    let a = Arena.with_capacity<TestNode>(8u64)
+    let id1 = a.insert(TestNode { val: 10u64, link: LinkNode.empty() })
+    let id2 = a.insert(TestNode { val: 20u64, link: LinkNode.empty() })
+    let id3 = a.insert(TestNode { val: 30u64, link: LinkNode.empty() })
+    assert a.len() == 3u64
+
+    let list = IndexList.new()
+    list.push_back(mut a, id1, { mut n, l => { n.link = l } }, { mut n, nxt => { n.link.next = nxt } })
+    list.push_back(mut a, id2, { mut n, l => { n.link = l } }, { mut n, nxt => { n.link.next = nxt } })
+    list.push_back(mut a, id3, { mut n, l => { n.link = l } }, { mut n, nxt => { n.link.next = nxt } })
+    assert list.len == 3u32
+
+    list.unlink(
+        mut a,
+        id2,
+        { n => n.link },
+        { mut n, l => { n.link = l } },
+        { mut n, p => { n.link.prev = p } },
+        { mut n, nx => { n.link.next = nx } },
+    )
+    assert list.len == 2u32
+    let popped = a.remove(id2)
+    assert popped is .Some(_)
+    assert !a.contains(id2)
+
+    let id4 = a.insert(TestNode { val: 40u64, link: LinkNode.empty() })
+    assert id4.index == id2.index
+    assert id4.generation > id2.generation
+    assert !a.contains(id2)
+    assert a.contains(id4)
+
+    let acc: u64 = 0u64
+    list.for_each(a, { n => n.link.next }, { _sid, n => { acc += n.val } })
+    assert acc == 40u64
+}
+
+test "arena: steady-state lookup + remove + insert recycling charges ZERO heap allocations" {
+    let a = Arena.with_capacity<TestNode>(4u64)
+    let id = a.insert(TestNode { val: 1u64, link: LinkNode.empty() })
+    let total = bench_arena_recycle_zero_alloc(mut a, mut id)
+    assert total == 2080u64
+}
