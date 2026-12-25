@@ -1065,25 +1065,26 @@ function activityGroupView(node, decide, uiContext = null) {
   return update
 }
 
-function taskView(card, open) {
+function taskView(card, open, onClaimVerdict) {
   const node = el('section', 'taskCard')
   node.dataset.task = card.id
   const title = el('strong')
   const status = el('span', 'taskState')
   const detail = el('p')
+  const bunnyRow = el('div', 'taskBunnyRow')
   const date = el('time')
   const toggle = button('', () => { card.expanded = !expanded(); update() }, 'taskFold')
   const expanded = () => card.live || (card.expanded ?? !card.folded)
   const arrow = icon('chevron')
   const glyph = el('span','taskGlyph')
   const tools = el('div','taskTools')
-  let toolSig
+  let toolSig, bunnySig
   glyph.append(icon(card.scheduledAt ? 'calendar' : 'task'))
   toggle.append(glyph, title, status, arrow)
   const bottom = el('div','taskFoot')
   const jump = button('进入任务', () => open(card.sessionId), 'openTask', 'diagonal')
   bottom.append(date, jump)
-  node.append(toggle, detail, tools, bottom)
+  node.append(toggle, detail, bunnyRow, tools, bottom)
   function update() {
     const label = taskLabels[card.status] || '任务'
     node.dataset.status = card.status
@@ -1095,6 +1096,17 @@ function taskView(card, open) {
     title.textContent = card.title
     status.textContent = label + (card.step ? ' · 第 ' + card.step + ' 步' : '')
     detail.textContent = card.detail || (card.live ? '正在准备…' : '进入任务，发送第一条消息')
+    const bSig = [card.bunnyTier, card.bunnyAttention, card.bunnyStatus, card.bunnyReworkCount, card.bunnyClaimPending, card.bunnyClaimRevision].join('|')
+    if (bSig !== bunnySig) {
+      bunnySig = bSig
+      bunnyRow.replaceChildren()
+      if (card.bunnyTier) bunnyRow.append(el('span', 'bunnyBadge tier-' + card.bunnyTier, '验收:' + card.bunnyTier))
+      if (card.bunnyAttention) bunnyRow.append(el('span', 'bunnyBadge attn-' + card.bunnyAttention, card.bunnyAttention))
+      if (card.bunnyReworkCount > 0) bunnyRow.append(el('span', 'bunnyBadge rework', '静默返工 ' + card.bunnyReworkCount + '/2'))
+      if (card.bunnyClaimPending && onClaimVerdict) {
+        bunnyRow.append(button('确认验收', () => onClaimVerdict(card), 'bunnyClaimBtn'))
+      }
+    }
     const sig = JSON.stringify(card.tools)
     if (sig !== toolSig) {
       toolSig = sig
@@ -1156,7 +1168,7 @@ export function transcript(root, scroll, decide, uiContext = null) {
     for (const entry of entries) {
       if (!views.has(entry.key)) {
         if (entry.kind === 'task') {
-          views.set(entry.key, taskView(entry.key, uiContext.openTask))
+          views.set(entry.key, taskView(entry.key, uiContext.openTask, uiContext.onClaimVerdict))
         } else if (entry.kind === 'assistant') {
           const node = el('article', 'text')
           const update = messageView(node, { kind: 'text' }, host, uiContext, decide)

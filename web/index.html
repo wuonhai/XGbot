@@ -86,6 +86,7 @@
         <button id="showBrief" data-icon="notes" hidden>任务简报</button>
         <button id="clearScope" class="icon" data-icon="x" aria-label="返回主聊天"></button>
       </div>
+      <div id="btwDock" class="btwDock" hidden aria-live="polite"></div>
       <div id="hitlDock" class="hitlDock" hidden aria-live="polite"></div>
       <div class="demoBar">
         <span id="sample" hidden>本地演示</span>
@@ -137,7 +138,7 @@
           </div>
           <div class="inputLine">
             <button type="button" id="moreTools" class="icon" aria-label="附件与工具" aria-expanded="false" aria-controls="toolsBar" data-icon="plus"></button>
-            <textarea id="prompt" aria-label="消息" placeholder="消息" rows="1"></textarea>
+            <textarea id="prompt" aria-label="消息" placeholder="消息（支持 /btw 零污染侧问）" rows="1"></textarea>
             <button type="button" id="mic" class="icon" aria-label="语音输入" data-icon="mic"></button>
             <button type="button" id="pause" title="等待已启动的操作完成后暂停" hidden>暂停</button>
             <button type="submit" id="send" class="icon btnPrimary" aria-label="发送消息" data-icon="up" disabled></button>
@@ -159,6 +160,7 @@
     </div>
     <div id="profileTabs" role="tablist" aria-label="智能体信息">
       <button role="tab" data-tab="tasks" data-icon="list">任务</button>
+      <button role="tab" data-tab="bunny" data-icon="bolt">常驻</button>
       <button role="tab" data-tab="topics" data-icon="chat">主题</button>
       <button role="tab" data-tab="permissions" data-icon="shield">权限</button>
       <button role="tab" data-tab="identity" data-icon="fingerprint">身份</button>

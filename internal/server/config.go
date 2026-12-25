@@ -73,6 +73,10 @@ type ServerConfig struct {
 	// Optional local frontend directory (--web-dir or XGBOT_WEB_DIR) served live from disk
 	// via os.DirFS instead of embedded assets (zero Go rebuild needed while editing web/*).
 	WebDir string
+	// Persistent WAL SQLite database path (--db, defaults to <cwd>/.xgbot/xgbot.db).
+	DBPath string
+	// Bunny batch coalescing window in milliseconds (--coalesce-ms, defaults to 2000).
+	CoalesceMs int
 }
 
 // CLIArgs holds parsed CLI configuration for the xgbot binary.
@@ -91,6 +95,8 @@ func DefaultServerConfig() ServerConfig {
 	if err != nil || cwd == "" {
 		cwd = "."
 	}
+	comp := session.DefaultCompactionSettings()
+	comp.ThresholdRatio = 0.60
 	return ServerConfig{
 		Cwd:                  cwd,
 		SessionsDir:          filepath.Join(cwd, ConfigDirName, "sessions"),
@@ -99,7 +105,7 @@ func DefaultServerConfig() ServerConfig {
 		ToolsMode:            ToolsModeAll,
 		CacheRetention:       ai.CacheRetentionShort,
 		DefaultThinkingLevel: ai.ThinkingHigh,
-		Compaction:           session.DefaultCompactionSettings(),
+		Compaction:           comp,
 		SubagentRegistry:     session.WithDefaultDocumentPreset(),
 		DiscoverableTools:    tools.NewDiscoverableToolRegistry(),
 	}
@@ -366,6 +372,22 @@ func ParseCLIArgsWithEnv(args []string, env map[string]string) (*CLIArgs, error)
 			}
 			cfg.SessionsDir = v
 			sessionsDirExplicit = true
+		case "--db":
+			v, err := nextVal(&i, "--db")
+			if err != nil {
+				return nil, err
+			}
+			cfg.DBPath = v
+		case "--coalesce-ms":
+			v, err := nextVal(&i, "--coalesce-ms")
+			if err != nil {
+				return nil, err
+			}
+			ms, err := strconv.Atoi(v)
+			if err != nil || ms <= 0 {
+				return nil, fmt.Errorf("invalid coalesce-ms '%s'", v)
+			}
+			cfg.CoalesceMs = ms
 		case "--memory":
 			memory = true
 		case "--no-memory":

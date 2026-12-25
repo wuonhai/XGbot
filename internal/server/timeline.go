@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/wuonhai/XGbot/internal/bunny"
 	"github.com/wuonhai/XGbot/internal/session"
 )
 
@@ -22,23 +23,43 @@ type Timeline struct {
 }
 
 type Task struct {
-	ScheduleID  string     `json:"scheduleId,omitempty"`
-	ScheduledAt int64      `json:"scheduledAt,omitempty"`
-	Status      TurnStatus `json:"status,omitempty"`
-	Step        int        `json:"step,omitempty"`
-	NeedsReview bool       `json:"needsReview,omitempty"`
-	TopicID     string     `json:"topicId,omitempty"`
-	ID          string     `json:"id"`
-	TimelineID  string     `json:"timelineId"`
-	SessionID   string     `json:"sessionId"`
-	Title       string     `json:"title"`
-	Created     string     `json:"created"`
-	Modified    string     `json:"modified"`
+	ScheduleID         string     `json:"scheduleId,omitempty"`
+	ScheduledAt        int64      `json:"scheduledAt,omitempty"`
+	Status             TurnStatus `json:"status,omitempty"`
+	Step               int        `json:"step,omitempty"`
+	NeedsReview        bool       `json:"needsReview,omitempty"`
+	TopicID            string     `json:"topicId,omitempty"`
+	ID                 string     `json:"id"`
+	TimelineID         string     `json:"timelineId"`
+	SessionID          string     `json:"sessionId"`
+	Title              string     `json:"title"`
+	Created            string     `json:"created"`
+	Modified           string     `json:"modified"`
+	BunnyAssignmentID  string     `json:"bunnyAssignmentId,omitempty"`
+	BunnyTier          string     `json:"bunnyTier,omitempty"`
+	BunnyStatus        string     `json:"bunnyStatus,omitempty"`
+	BunnyAttention     string     `json:"bunnyAttention,omitempty"`
+	BunnyReworkCount   int        `json:"bunnyReworkCount,omitempty"`
+	BunnyClaimPending  bool       `json:"bunnyClaimPending,omitempty"`
+	BunnyClaimRevision string     `json:"bunnyClaimRevision,omitempty"`
+	BunnyPyramidL2     string     `json:"bunnyPyramidL2,omitempty"`
 }
 
 // Use only already-open journals. Listing a timeline must not reopen historic
 // tasks, claim their file locks, or expose message bodies.
 func (a *AppState) taskActivity(task *Task) {
+	if a.bunnyActor != nil {
+		if as, ok := a.bunnyActor.GetAssignmentByTaskID(task.ID); ok {
+			task.BunnyAssignmentID = as.ID
+			task.BunnyTier = string(as.Tier)
+			task.BunnyStatus = string(as.Status)
+			task.BunnyAttention = as.AttentionLevel
+			task.BunnyReworkCount = as.ReworkCount
+			task.BunnyClaimPending = as.Status == bunny.StatusClaimPending
+			task.BunnyClaimRevision = as.ClaimRevision
+			task.BunnyPyramidL2 = as.PyramidL2
+		}
+	}
 	a.sessionsMu.RLock()
 	s := a.sessions[task.SessionID]
 	a.sessionsMu.RUnlock()
@@ -241,10 +262,25 @@ func (a *AppState) createTask(ctx context.Context, timelineID, title, key, topic
 		return Task{}, false, err
 	}
 	h := m.Session.SessionManager().Header()
-	return Task{
+	task := Task{
 		ID: h.TaskID, TimelineID: h.TimelineID, SessionID: h.ID, TopicID: h.TopicID,
 		Title: title, Created: h.Timestamp, Modified: h.Timestamp,
-	}, true, nil
+	}
+	if a.bunnyActor != nil {
+		if as, _, bErr := a.bunnyActor.SubmitAssignment(bunny.SubmitAssignmentRequest{
+			SpaceID:   "default",
+			TaskID:    task.ID,
+			SessionID: task.SessionID,
+			Title:     title,
+			Prompt:    title,
+		}); bErr == nil {
+			task.BunnyAssignmentID = as.ID
+			task.BunnyTier = string(as.Tier)
+			task.BunnyStatus = string(as.Status)
+			task.BunnyAttention = as.AttentionLevel
+		}
+	}
+	return task, true, nil
 }
 
 func registerTimelineRoutes(mux *http.ServeMux, state *AppState) {

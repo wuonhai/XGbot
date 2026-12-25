@@ -175,7 +175,7 @@ h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: i
 #connection svg { width: 10px; height: 10px; fill: white; stroke: white; stroke-width: 1 }
 #profileTabs { position: relative; display: flex; margin: 0 0 8px; border-radius: 22px; background: var(--bg-secondary); padding: 3px }
 #profileTabs::before {
-  content: ""; position: absolute; width: calc(25% - 1.5px); top: 3px; bottom: 3px; background: var(--surface);
+  content: ""; position: absolute; width: calc((100% - 6px) / 5); top: 3px; bottom: 3px; background: var(--surface);
   box-shadow: var(--float); border-radius: 30px; transition: transform .22s var(--ease-bui);
   transform: translateX(calc(var(--index, 0) * 100%));
 }
@@ -1550,3 +1550,60 @@ details p { margin-top: 8px; color: var(--muted) }
 @media (prefers-reduced-motion: reduce) {
   *, *::after, *::before { animation: none !important; transition: none !important }
 }
+
+/* Always-On Bunny Single-Screen Integration */
+.taskBunnyRow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0 4px 38px }
+.taskBunnyRow:empty { display: none }
+.bunnyBadge {
+  display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px;
+  font-size: 11px; font-weight: 500; background: var(--bg-secondary); color: var(--muted);
+  border: 1px solid var(--line);
+}
+.bunnyBadge.isa { color: var(--blue); border-color: var(--accent-200); background: var(--accent-100) }
+.bunnyBadge.tier-heavy, .bunnyBadge.attn-L2 { color: #b85d14; background: rgba(217, 119, 6, 0.12); border-color: rgba(217, 119, 6, 0.3) }
+.bunnyBadge.attn-L1 { color: var(--blue); background: var(--accent-100); border-color: var(--accent-200) }
+.bunnyBadge.rework { color: #9a3412; background: rgba(234, 88, 12, 0.1) }
+.bunnyClaimBtn {
+  padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  background: var(--blue); color: #fff; border: 0; cursor: pointer;
+}
+.bunnyCard {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+  padding: 10px 12px; margin-bottom: 10px;
+}
+.bunnyCardHead { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; font-size: 13px }
+.bunnyKpiGrid { display: grid; grid-template-columns: 1fr; gap: 4px; font-size: 12px; color: var(--muted); margin-bottom: 8px }
+.bunnyKpi { padding: 4px 8px; border-radius: 8px; background: var(--bg-secondary) }
+.bunnyActionRow { display: flex; gap: 6px; flex-wrap: wrap }
+.bunnyActionRow button { flex: 1; font-size: 12px; padding: 6px 8px }
+.bunnyGauge {
+  position: relative; height: 8px; border-radius: 999px; background: var(--bg-secondary);
+  overflow: hidden; margin: 6px 0;
+}
+.bunnyGaugeFill { height: 100%; background: var(--blue); transition: width .25s ease }
+.bunnyGaugeFill[data-level=soft] { background: #d97706 }
+.bunnyGaugeFill[data-level=hard] { background: #dc2626 }
+.bunnyGaugeMark { position: absolute; left: 60%; top: 0; bottom: 0; width: 2px; background: rgba(217, 119, 6, 0.7) }
+.bunnyEditor {
+  width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+  line-height: 1.45; padding: 8px; border-radius: 9px; border: 1px solid var(--line);
+  background: var(--bg-secondary); color: var(--text-primary); resize: vertical; margin-bottom: 6px;
+}
+.bunnyInlineForm { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px }
+.bunnyInlineForm select, .bunnyInlineForm input {
+  width: 100%; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--surface); color: var(--text-primary); font-size: 12px;
+}
+.bunnyOutboxItem {
+  font-size: 12px; padding: 7px 9px; border-radius: 9px; background: var(--bg-secondary);
+  margin-bottom: 6px; line-height: 1.4; overflow-wrap: anywhere;
+}
+.bunnyOutboxItem p { margin: 4px 0 0; color: var(--muted); white-space: pre-wrap }
+.btwDock {
+  max-width: var(--col); width: 100%; margin: 0 auto 8px;
+  background: var(--surface); border: 1px solid var(--accent-200); border-radius: 14px;
+  padding: 10px 14px; box-shadow: var(--float); font-size: 13px;
+}
+.btwHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px }
+.btwBody { margin: 0; white-space: pre-wrap; line-height: 1.5; color: var(--text-primary) }
+

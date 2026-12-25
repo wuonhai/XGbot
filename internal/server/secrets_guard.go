@@ -2,23 +2,16 @@ package server
 
 import (
 	"context"
-	"encoding/json"
-	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"github.com/wuonhai/XGbot/internal/agent"
 	"github.com/wuonhai/XGbot/internal/ai"
+	"github.com/wuonhai/XGbot/internal/simdaccel"
 )
 
-const secretRedactedToken = "[REDACTED_SECRET]"
-
-var genericSecretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}\b`),
-	regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._-]{20,}`),
-}
+const secretRedactedToken = simdaccel.RedactedToken
 
 // IsProtectedStoragePath reports whether targetPath resolves to a sensitive host
 // credential or config storage path (.xgbot/config.toml, secrets*, api-tokens*)
@@ -81,37 +74,10 @@ func CommandTargetsProtectedStorage(cmd string) bool {
 }
 
 // RedactSecrets masks configured provider API keys (plaintext, JSON-escaped, and
-// URL-encoded) plus generic sk-*/Bearer tokens from outbound tool text.
+// URL-encoded) plus generic sk-*/ghp_*/AKIA/AIza/xox*-/Bearer tokens from outbound tool text
+// using Go 1.28 AVX2 SIMD pre-filtering with zero-alloc fast paths.
 func RedactSecrets(text string, secrets []string) string {
-	if text == "" {
-		return text
-	}
-	out := text
-	for _, s := range secrets {
-		s = strings.TrimSpace(s)
-		if len(s) < 8 {
-			continue
-		}
-		out = strings.ReplaceAll(out, s, secretRedactedToken)
-		if enc, err := json.Marshal(s); err == nil && len(enc) > 2 {
-			escaped := string(enc[1 : len(enc)-1])
-			if escaped != s {
-				out = strings.ReplaceAll(out, escaped, secretRedactedToken)
-			}
-		}
-		if urlEsc := url.QueryEscape(s); urlEsc != s {
-			out = strings.ReplaceAll(out, urlEsc, secretRedactedToken)
-		}
-	}
-	for _, re := range genericSecretPatterns {
-		out = re.ReplaceAllStringFunc(out, func(match string) string {
-			if strings.HasPrefix(strings.ToLower(match), "bearer ") {
-				return "Bearer " + secretRedactedToken
-			}
-			return secretRedactedToken
-		})
-	}
-	return out
+	return simdaccel.RedactSecrets(text, secrets)
 }
 
 // collectActiveSecrets gathers currently configured plaintext API keys for output redaction.

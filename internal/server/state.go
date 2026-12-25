@@ -15,7 +15,9 @@ import (
 
 	"github.com/wuonhai/XGbot/internal/agent"
 	"github.com/wuonhai/XGbot/internal/ai"
+	"github.com/wuonhai/XGbot/internal/bunny"
 	"github.com/wuonhai/XGbot/internal/session"
+	"github.com/wuonhai/XGbot/internal/store"
 	"github.com/wuonhai/XGbot/internal/tools"
 )
 
@@ -243,6 +245,10 @@ type AppState struct {
 	timelineMu sync.Mutex
 	scheduler  scheduleRunner
 	mcp        []*mcpHub
+
+	lazyStore   *store.LazyStore
+	bunnyActor  *bunny.Actor
+	healthCache atomic.Pointer[[]byte]
 }
 
 // NewAppState constructs an AppState from ServerConfig.
@@ -304,7 +310,18 @@ func NewAppState(cfg ServerConfig) (*AppState, error) {
 	auditLedger := NewAuditLedger(filepath.Join(cfg.SessionsDir, "audit_ledger.jsonl"))
 	providers := NewProviderStore(cfg.ConfigPath, cfg.ProvidersFile, cfg.DefaultModel, cfg.APIKey)
 
-	return &AppState{
+	dbPath := cfg.DBPath
+	if strings.TrimSpace(dbPath) == "" {
+		dbPath = filepath.Join(filepath.Dir(cfg.SessionsDir), "xgbot.db")
+	}
+	lazyStore := store.NewLazyStore(dbPath)
+	bunnyRoot := filepath.Join(filepath.Dir(cfg.SessionsDir), "bunny")
+	coalesceMs := cfg.CoalesceMs
+	if coalesceMs <= 0 {
+		coalesceMs = bunny.DefaultCoalesceMs
+	}
+
+	app := &AppState{
 		mcp:          hubs,
 		config:       cfg,
 		memory:       memStore,
@@ -314,18 +331,33 @@ func NewAppState(cfg ServerConfig) (*AppState, error) {
 		skillsResult: skillsRes,
 		auditLedger:  auditLedger,
 		sessions:     make(map[string]*ManagedSession),
-	}, nil
+		lazyStore:    lazyStore,
+	}
+	app.bunnyActor = bunny.NewActor(bunny.Config{
+		Cwd:        cfg.Cwd,
+		BunnyRoot:  bunnyRoot,
+		CoalesceMs: coalesceMs,
+		Store:      lazyStore,
+		Executor:   app.defaultBunnyWorkerExecutor,
+	})
+	return app, nil
 }
 
-// Close releases all open session journals and the optional workspace memory lock (crucial on Windows).
+// Close releases all open session journals, Bunny actor, SQLite store, and memory locks.
 func (a *AppState) Close() {
 	a.scheduler.stop()
+	if a.bunnyActor != nil {
+		a.bunnyActor.Close()
+	}
 	a.sessionsMu.Lock()
 	for id, m := range a.sessions {
 		m.Close()
 		delete(a.sessions, id)
 	}
 	a.sessionsMu.Unlock()
+	if a.lazyStore != nil {
+		_ = a.lazyStore.Close()
+	}
 	if a.memory != nil {
 		_ = a.memory.Close()
 	}
@@ -337,6 +369,23 @@ func (a *AppState) ActiveModel() ai.Model                  { return a.providers.
 func (a *AppState) SkillsResult() session.LoadSkillsResult { return a.skillsResult }
 func (a *AppState) AuditLedger() *AuditLedger              { return a.auditLedger }
 func (a *AppState) Extensions() []ExtensionInfo            { return a.extensions }
+func (a *AppState) Store() *store.LazyStore                { return a.lazyStore }
+func (a *AppState) Bunny() *bunny.Actor                    { return a.bunnyActor }
+
+// CachedHealthJSON returns pre-serialized /health JSON bytes (built once and invalidated on provider mutation).
+func (a *AppState) CachedHealthJSON() []byte {
+	if p := a.healthCache.Load(); p != nil {
+		return *p
+	}
+	b := buildHealthJSON(a)
+	a.healthCache.Store(&b)
+	return b
+}
+
+// InvalidateHealthCache clears the cached /health JSON payload after provider/config updates.
+func (a *AppState) InvalidateHealthCache() {
+	a.healthCache.Store(nil)
+}
 
 func (a *AppState) Memory() (*MemoryStore, error) {
 	if a.memory == nil {

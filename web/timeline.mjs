@@ -44,7 +44,14 @@ export class TaskFeed {
         (run?.pauseRequested ? '正在收尾' : preview || card.result || task.preview || '')
       Object.assign(card, {
         title: task.title, topicId: task.topicId, scheduledAt: task.scheduledAt, status, live, step: run?.step ?? task.step,
-        detail: detail.slice(0, 180), time: s?.started || Date.parse(task.modified),
+        detail: (task.bunnyPyramidL2 || detail).slice(0, 180), time: s?.started || Date.parse(task.modified),
+        bunnyAssignmentId: task.bunnyAssignmentId || '',
+        bunnyTier: task.bunnyTier || '',
+        bunnyStatus: task.bunnyStatus || '',
+        bunnyAttention: task.bunnyAttention || '',
+        bunnyReworkCount: task.bunnyReworkCount || 0,
+        bunnyClaimPending: Boolean(task.bunnyClaimPending),
+        bunnyClaimRevision: task.bunnyClaimRevision || '',
       })
       next.set(id, card)
       return card

@@ -72,10 +72,11 @@ func NewHandler(state *AppState) http.Handler {
 	registerTopicRoutes(mux, state)
 	registerScheduleRoutes(mux, state)
 	registerBotRoutes(mux, state)
+	registerBunnyRoutes(mux, state)
 	state.startScheduler()
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		handleHealth(state, w, r)
+		handleHealthFast(state, w, r)
 	})
 	mux.HandleFunc("GET /files/download", func(w http.ResponseWriter, r *http.Request) {
 		handleDownloadWorkspaceFile(state, w, r)
@@ -96,6 +97,7 @@ func NewHandler(state *AppState) http.Handler {
 			writeError(w, err)
 			return
 		}
+		state.InvalidateHealthCache()
 		writeJSON(w, http.StatusOK, snap)
 	})
 	mux.HandleFunc("POST /providers/reload", func(w http.ResponseWriter, r *http.Request) {
@@ -104,6 +106,7 @@ func NewHandler(state *AppState) http.Handler {
 			writeError(w, err)
 			return
 		}
+		state.InvalidateHealthCache()
 		writeJSON(w, http.StatusOK, snap)
 	})
 	mux.HandleFunc("PUT /providers/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -117,6 +120,7 @@ func NewHandler(state *AppState) http.Handler {
 			writeError(w, err)
 			return
 		}
+		state.InvalidateHealthCache()
 		writeJSON(w, http.StatusOK, snap)
 	})
 	mux.HandleFunc("DELETE /providers/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -125,6 +129,7 @@ func NewHandler(state *AppState) http.Handler {
 			writeError(w, err)
 			return
 		}
+		state.InvalidateHealthCache()
 		writeJSON(w, http.StatusOK, snap)
 	})
 
@@ -972,12 +977,37 @@ func runManaged(runCtx context.Context, managed *ManagedSession, action StartAct
 	managed.lastEnd = nil
 	managed.endMu.Unlock()
 
+	extractMsgText := func(m ai.Message) string {
+		var b strings.Builder
+		for _, blk := range m.Content {
+			if blk.Text != "" {
+				if b.Len() > 0 {
+					b.WriteByte('\n')
+				}
+				b.WriteString(blk.Text)
+			}
+		}
+		return b.String()
+	}
 	var lastStop ai.StopReason
+	var lastUserText, lastAsstText string
 	msgs := managed.Session.Messages()
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == "assistant" {
+		if lastAsstText == "" && msgs[i].Role == "assistant" {
 			lastStop = msgs[i].StopReason
+			lastAsstText = extractMsgText(msgs[i])
+		} else if lastUserText == "" && msgs[i].Role == "user" {
+			lastUserText = extractMsgText(msgs[i])
+		}
+		if lastAsstText != "" && lastUserText != "" {
 			break
+		}
+	}
+	if managed.app != nil && managed.app.Store() != nil && (lastUserText != "" || lastAsstText != "") {
+		if st, sErr := managed.app.Store().Get(); sErr == nil {
+			now := nowMillis()
+			sid := managed.Session.SessionID()
+			_ = st.AppendTurnPair(sid, fmt.Sprintf("%s-u-%d", sid, now), lastUserText, fmt.Sprintf("%s-a-%d", sid, now), lastAsstText, now)
 		}
 	}
 	failed := runErr != nil || endEv == nil

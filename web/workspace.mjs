@@ -236,7 +236,7 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
   const wide = matchMedia('(min-width: 1080px)')
   const mobile = matchMedia('(max-width: 760px)')
   let tab = 'tasks', prev, agentName = load('agentName', 'XGbot')
-  let bot, savingBot = false
+  let bot, savingBot = false, bunnySnap = null, bunnyVer = 0, bunnyDraft = null, bunnySaving = false
   const schedule = schedules({modal, state, request, refresh, go})
   const collapsed = new Set()
   function section(title, key = title) {
@@ -384,25 +384,173 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
       const label = card?.live ? '进行中' : sessionBucket(t.modified)
       if (!groups.has(label)) groups.set(label, section(label))
       const meta = card && taskLabels[card.status]
+      const bunnyTag = t.bunnyTier ? `${t.bunnyTier}·${t.bunnyAttention || 'L0'}` : ''
       const node = item(card?.live ? 'refresh' : t.scheduleId ? 'calendar' : 'task', t.title, card?.detail || t.preview,
-        [meta, timeOf(t.modified)].filter(Boolean).join(' · '), () => go(t.sessionId))
+        [meta, bunnyTag, timeOf(t.modified)].filter(Boolean).join(' · '), () => go(t.sessionId))
       if (t.sessionId === current.id) node.setAttribute('aria-current','true')
       groups.get(label).append(node)
+    }
+  }
+  async function reloadBunny() {
+    try {
+      bunnySnap = await request('/bunny/overview')
+      bunnyVer++
+      update()
+    } catch { /* ignore when offline */ }
+  }
+  function syncBunny(snap) {
+    if (!snap) return
+    bunnySnap = snap
+    bunnyVer++
+    update()
+  }
+  function renderBunny() {
+    const snap = bunnySnap
+    if (!snap) {
+      content.append(el('p', 'empty', '正在连接 Always-On Bunny 常驻引擎…'))
+      reloadBunny()
+      return
+    }
+    const statCard = el('div', 'bunnyCard')
+    const statHead = el('div', 'bunnyCardHead')
+    statHead.append(el('strong', '', 'Always-On 引擎'), el('span', 'bunnyBadge isa', snap.isa || 'go1.28-simd'))
+    const kpi = el('div', 'bunnyKpiGrid')
+    kpi.append(
+      el('div', 'bunnyKpi', `Worker 槽位: ${snap.running_slots}/${snap.max_running_slots}`),
+      el('div', 'bunnyKpi', `等待审批(0槽): ${snap.waiting_hitl_count} · 排队: ${snap.queued_count}`),
+      el('div', 'bunnyKpi', `批聚合(${snap.coalesce_ms}ms): ${snap.coalesced_batches} 批 · 待发: ${snap.pending_coalesce}`),
+      el('div', 'bunnyKpi', `60s 唤醒: ${snap.wakeups_last_min}/3 · Arena 活槽: ${(snap.arena_stats?.assignments_live || 0) + (snap.arena_stats?.ledger_live || 0)}`),
+    )
+    const quickRow = el('div', 'bunnyActionRow')
+    quickRow.append(
+      action('bunnyVerifyBtn', '4 模型 BFS 验证', async () => {
+        try {
+          const rep = await request('/bunny/verify')
+          const list = el('div', 'bunnyVerifyList')
+          list.append(el('p', 'hint', `总计穷举 ${rep.total_states} 状态 / ${rep.total_transitions} 转移 · 全部通过: ${rep.all_passed}`))
+          for (const m of rep.models || []) {
+            list.append(el('div', 'bunnyOutboxItem', `${m.passed ? 'PASS' : 'FAIL'} · ${m.name} (${m.states} states / ${m.transitions} transitions)`))
+          }
+          modal('形式化状态机穷举证明 (4 模型)', list)
+        } catch (err) { toast(err.message) }
+      }, 'secondaryBtn'),
+      action('bunnyFlushBtn', '触发批聚合', async () => {
+        try {
+          await request('/bunny/inbox', { kind: 'ui_probe', summary: '面板触发事件批聚合验证' })
+          await request('/bunny/coalesce/flush', { force: true })
+          await reloadBunny()
+          toast('已聚合推送至 L1 通知箱')
+        } catch (err) { toast(err.message) }
+      }, 'secondaryBtn'),
+    )
+    statCard.append(statHead, kpi, quickRow)
+    content.append(statCard)
+
+    // 60% Early Compaction Gauge
+    const health = snap.context_health || { utilization: 0, estimated_tokens: 0, context_window: 200000, status: 'healthy' }
+    const pct = Math.min(100, Math.round((health.utilization || 0) * 100))
+    const gaugeCard = el('div', 'bunnyCard')
+    const gHead = el('div', 'bunnyCardHead')
+    gHead.append(el('strong', '', '60% 提前压缩仪表'), el('span', 'bunnyBadge ' + (pct >= 60 ? 'attn-L2' : 'attn-L0'), `${pct}% · ${health.status || 'healthy'}`))
+    const bar = el('div', 'bunnyGauge')
+    const fill = el('div', 'bunnyGaugeFill')
+    fill.style.width = Math.max(2, pct) + '%'
+    fill.dataset.level = pct >= 95 ? 'hard' : pct >= 60 ? 'soft' : 'ok'
+    bar.append(fill, el('span', 'bunnyGaugeMark', ''))
+    gaugeCard.append(gHead, bar, el('small', 'hint', `软阈值 60% / 硬阈值 95% · 工具水位 256 KiB (${health.estimated_tokens || 0} / ${health.context_window || 200000} tok)`))
+    content.append(gaugeCard)
+
+    // 7-Section Space Brief OCC Editor
+    const sp = (snap.spaces || []).find(s => s.id === 'default') || (snap.spaces || [])[0]
+    if (sp) {
+      const briefSec = section(`7 节 Space Brief · rev:${sp.revision}`, 'bunnyBrief')
+      const editor = el('textarea', 'bunnyEditor')
+      editor.id = 'bunnyBriefEditor'
+      editor.rows = 8
+      editor.value = bunnyDraft ?? sp.brief_markdown ?? ''
+      editor.oninput = () => { bunnyDraft = editor.value }
+      const saveBtn = action('saveBunnyBrief', bunnySaving ? '保存中…' : '原子保存 Brief (OCC)', async () => {
+        if (bunnySaving) return
+        bunnySaving = true
+        update()
+        try {
+          const updated = await request('/bunny/spaces/' + encodeURIComponent(sp.id) + '/brief', {
+            expected_revision: sp.revision,
+            brief_markdown: editor.value,
+          }, undefined, 'PUT')
+          bunnyDraft = null
+          toast('Brief 已原子写入 · 新版本 ' + updated.revision)
+          await reloadBunny()
+        } catch (err) {
+          toast(err.status === 409 ? '版本冲突 (409)，已刷新最新 Brief' : err.message)
+          if (err.status === 409) { bunnyDraft = null; await reloadBunny() }
+        } finally { bunnySaving = false; update() }
+      }, 'panelButton')
+      saveBtn.disabled = bunnySaving
+      briefSec.append(editor, saveBtn)
+    }
+
+    // 70/30 Work-State Ledger
+    const ledSec = section(`70/30 工作态账本 · ${(snap.ledger || []).length}`, 'bunnyLedger')
+    const ledForm = el('form', 'bunnyInlineForm')
+    const ledKind = el('select')
+    ledKind.id = 'bunnyLedgerKind'
+    for (const [v, lbl] of [['constraint', '硬约束 (70%)'], ['decision', '架构决策 (70%)'], ['goal', '核心目标 (70%)'], ['progress', '阶段进展 (30%)']]) {
+      ledKind.add(new Option(lbl, v))
+    }
+    const ledInput = field('bunnyLedgerInput', '新增账本约束或进展…', '')
+    const ledAdd = action('addBunnyLedger', '写入', null, 'secondaryBtn')
+    ledForm.onsubmit = async e => {
+      e.preventDefault()
+      if (!ledInput.value.trim()) return
+      try {
+        await request('/bunny/ledger', { space_id: 'default', kind: ledKind.value, content: ledInput.value.trim() })
+        ledInput.value = ''
+        toast('已写入 70/30 账本并同步 worker-constraints.md')
+        await reloadBunny()
+      } catch (err) { toast(err.message) }
+    }
+    ledForm.append(ledKind, ledInput, ledAdd)
+    ledSec.append(ledForm)
+    for (const entry of (snap.ledger || []).slice(-6).reverse()) {
+      ledSec.append(el('div', 'bunnyOutboxItem', `[${entry.kind}] ${entry.content}`))
+    }
+
+    // L1/L2 Outbox & Repeated-Workflow SKILL.md Candidates
+    const outSec = section(`L1/L2 金字塔通知箱 · ${(snap.outbox || []).length}`, 'bunnyOutbox')
+    if (!(snap.outbox || []).length) {
+      outSec.append(el('p', 'empty', '暂无聚合通知（L0 静默返工不会打扰主界面）。'))
+    } else {
+      for (const o of (snap.outbox || []).slice(-5).reverse()) {
+        const row = el('div', 'bunnyOutboxItem')
+        row.append(el('span', 'bunnyBadge attn-' + o.attention_level, o.attention_level), el('strong', '', ' ' + o.title), el('p', '', o.message))
+        outSec.append(row)
+      }
+    }
+
+    const candSec = section(`重复工作流 SKILL.md 候选池 · ${(snap.skill_candidates || []).length}`, 'bunnySkills')
+    if (!(snap.skill_candidates || []).length) {
+      candSec.append(el('p', 'empty', '同名任务重复 ≥3 次自动晋升为 SKILL.md 候选。'))
+    } else {
+      for (const c of (snap.skill_candidates || []).slice(-5).reverse()) {
+        candSec.append(el('div', 'bunnyOutboxItem', `${c.promoted ? '★ 已晋升 SKILL.md' : `${c.count}/3 次`} · ${c.title}`))
+      }
     }
   }
   function update() {
     const snap = state()
     const { current, health, permission, board, topicIndex, cards } = snap
     if (!current || $('#profile').inert) return
-    const activity = tab === 'tasks' && [...cards.values()].map(c => c.status + c.step).join('|')
+    const activity = tab === 'tasks' && [...cards.values()].map(c => c.status + c.step + c.bunnyClaimPending).join('|')
     const deps = [tab, current, current.busy, current.model, current.enableWebTools,
-      permission, health.model, health.provider, board, topicIndex, activity, extracting, agentName, bot, savingBot]
+      permission, health.model, health.provider, board, topicIndex, activity, extracting, agentName, bot, savingBot, bunnyVer, bunnySaving]
     if (prev && deps.every((v, i) => v === prev[i])) return
     prev = deps
     const focus = document.activeElement?.id === 'topicSearch'
     content.replaceChildren()
     content.dataset.tab = tab
     if (tab === 'tasks') tasks(snap)
+    if (tab === 'bunny') renderBunny()
     if (tab === 'topics') topics(topicIndex)
     if (focus) $('#topicSearch')?.focus()
     if (tab === 'permissions') {
@@ -726,5 +874,5 @@ export function mountWorkspace({ modal, openSettings, closePopovers, sidebar, se
     $('#offlineBanner').hidden = online
     $('#connection span').textContent = online ? '已连接' : '连接断开'
   }
-  return { update, profile, appearance, connection, preview, showBrief, syncSchedules: schedule.sync, syncBot }
+  return { update, profile, appearance, connection, preview, showBrief, syncSchedules: schedule.sync, syncBot, syncBunny, reloadBunny }
 }

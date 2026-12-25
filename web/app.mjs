@@ -103,12 +103,28 @@ function askFromUi(text) {
   $('#composer').requestSubmit()
 }
 
+async function claimBunnyVerdict(card) {
+  if (!card?.bunnyAssignmentId || !card?.bunnyClaimRevision) return
+  try {
+    await request('/bunny/assignments/' + encodeURIComponent(card.bunnyAssignmentId) + '/claim', {
+      expected_revision: card.bunnyClaimRevision,
+      approve: true,
+    })
+    toast('已通过 revision 锁确认验收')
+    await refresh(true)
+    workspace?.reloadBunny?.()
+  } catch (err) {
+    toast(err.status === 409 ? '验收版本已过期，请刷新核对' : err.message)
+  }
+}
+
 const render = transcript($('#messages'), scroll, decide, {
   openblocks,
   onDraft: fillDraftFromUi,
   onAsk: askFromUi,
   onDocument: (title, text) => workspace.preview(title, text),
   openTask: id => openSession(id),
+  onClaimVerdict: claimBunnyVerdict,
   isActivityCollapsed: () => collapseActivity,
   isAdvancedUiEnabled: () => advancedUiPref,
 })
@@ -2420,6 +2436,41 @@ $('#regenerate').onclick = () => {
   }
 }
 
+function showBtwDock(resp) {
+  const dock = $('#btwDock')
+  if (!dock) return
+  const head = el('div', 'btwHead')
+  const tags = el('div', 'taskBunnyRow')
+  tags.style.margin = '0'
+  tags.append(el('span', 'bunnyBadge isa', '/btw 零污染侧通道'))
+  if (resp.rare_word_hits?.length) tags.append(el('span', 'bunnyBadge attn-L1', `命中 ${resp.rare_word_hits.length} 条稀缺词`))
+  const close = button('', () => { dock.hidden = true; dock.replaceChildren() }, 'icon')
+  close.ariaLabel = '关闭侧问回复'
+  close.append(icon('x'))
+  head.append(tags, close)
+  const body = el('p', 'btwBody', resp.answer || '')
+  dock.replaceChildren(head, body)
+  dock.hidden = false
+}
+
+let bunnyEventSource = null
+function connectBunnySSE() {
+  if (bunnyEventSource || typeof EventSource === 'undefined') return
+  try {
+    bunnyEventSource = new EventSource('/bunny/events')
+    bunnyEventSource.addEventListener('overview', e => {
+      try { workspace.syncBunny(JSON.parse(e.data)) } catch { /* ignore */ }
+    })
+    for (const evType of ['assignment_updated', 'outbox_pushed', 'brief_updated', 'ledger_updated', 'compaction_triggered']) {
+      bunnyEventSource.addEventListener(evType, () => {
+        workspace.reloadBunny()
+        if (evType === 'assignment_updated' && board) refresh(false)
+      })
+    }
+    bunnyEventSource.onerror = () => { /* EventSource auto-reconnects silently */ }
+  } catch { /* ignore in non-browser environments */ }
+}
+
 $('#composer').onsubmit = async e => {
   e.preventDefault()
   if (send.disabled) return
@@ -2428,6 +2479,18 @@ $('#composer').onsubmit = async e => {
   if (s.chat.run?.endReason === 'loop_guard') return $('#resume').click()
   const message = input.value.trim()
   if (!message) return
+  if (/^\/btw(?:\s|$)/i.test(message)) {
+    const q = message.replace(/^\/btw\s*/i, '').trim()
+    if (!q) return toast('请在 /btw 后输入侧问内容')
+    input.value = ''
+    input.oninput()
+    try {
+      const resp = await request('/bunny/btw', { space_id: 'default', question: q })
+      showBtwDock(resp)
+      workspace.reloadBunny()
+    } catch (err) { toast(err.message) }
+    return
+  }
   if (!s.id) {
     creating = true
     input.readOnly = true
@@ -2477,6 +2540,7 @@ async function init() {
     workspace.connection(true)
     controls()
     await refresh(true)
+    connectBunnySSE()
     if (board) document.body.classList.add('timelineReady')
     else { current.loading = false; controls() }
     if (enableUiPref) {
