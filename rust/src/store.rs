@@ -110,11 +110,17 @@ impl fmt::Display for StoreError {
 }
 
 /// Linear-style RAII SQLite Store.
-/// IMPORTANT: `fts_search_stmt` is declared BEFORE `conn` so Rust drops the prepared
+/// IMPORTANT: cached statements are declared BEFORE `conn` so Rust drops every prepared
 /// statement BEFORE closing the underlying SQLite connection!
 #[must_use = "Store owns SQLite WAL connection"]
 pub struct Store {
     fts_search_stmt: CachedStmt,
+    bunny_fallback_stmt: CachedStmt,
+    precheck_stmt: CachedStmt,
+    conv_read_stmt: CachedStmt,
+    ins_msg_stmt: Option<CachedStmt>,
+    ins_bfts_stmt: Option<CachedStmt>,
+    upd_sess_stmt: Option<CachedStmt>,
     conn: Connection,
 }
 
@@ -138,6 +144,14 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
 CREATE VIRTUAL TABLE IF NOT EXISTS transcripts_fts USING fts5(session_id, role, content, created_ms);
+CREATE VIRTUAL TABLE IF NOT EXISTS bunny_fts USING fts5(
+    msg_id UNINDEXED,
+    session_id UNINDEXED,
+    role UNINDEXED,
+    created_ms UNINDEXED,
+    words,
+    chars
+);
 CREATE TABLE IF NOT EXISTS memory_inbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     topic_hint TEXT NOT NULL,
@@ -186,26 +200,67 @@ CREATE TABLE IF NOT EXISTS schedules (
 
 const FTS_QUERY_SQL: &str =
     "SELECT session_id, role, content, created_ms FROM transcripts_fts WHERE transcripts_fts MATCH ?1 ORDER BY rowid DESC LIMIT ?2";
+const BUNNY_FALLBACK_FTS_SQL: &str =
+    "SELECT session_id, role, words, created_ms FROM bunny_fts WHERE bunny_fts MATCH ?1 LIMIT ?2";
+const PRECHECK_SQL: &str =
+    "SELECT msg_id, session_id, role, words, created_ms FROM bunny_fts WHERE bunny_fts MATCH ?1 LIMIT 6";
+const CONV_READ_SQL: &str =
+    "SELECT id, role, content, created_ms FROM messages WHERE session_id = ?1 AND id BETWEEN ?2 AND ?3 ORDER BY id ASC";
+const INS_MSG_SQL: &str =
+    "INSERT INTO messages(session_id, role, content, created_ms) VALUES (?1, ?2, ?3, ?4)";
+const INS_BFTS_SQL: &str =
+    "INSERT INTO bunny_fts(msg_id, session_id, role, created_ms, words, chars) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+const UPD_SESS_SQL: &str =
+    "UPDATE sessions SET updated_ms = ?1 WHERE id = ?2";
 
 impl Store {
-    pub fn open(_fs: FsCap, path: &str) -> Result<Self, StoreError> {
-        let conn = Connection::open(path)?;
+    fn init_rw(conn: Connection) -> Result<Self, StoreError> {
         conn.exec_batch(SCHEMA_SQL)?;
         let fts_search_stmt = CachedStmt::new(&conn, FTS_QUERY_SQL)?;
+        let bunny_fallback_stmt = CachedStmt::new(&conn, BUNNY_FALLBACK_FTS_SQL)?;
+        let precheck_stmt = CachedStmt::new(&conn, PRECHECK_SQL)?;
+        let conv_read_stmt = CachedStmt::new(&conn, CONV_READ_SQL)?;
+        let ins_msg_stmt = Some(CachedStmt::new(&conn, INS_MSG_SQL)?);
+        let ins_bfts_stmt = Some(CachedStmt::new(&conn, INS_BFTS_SQL)?);
+        let upd_sess_stmt = Some(CachedStmt::new(&conn, UPD_SESS_SQL)?);
         Ok(Self {
             fts_search_stmt,
+            bunny_fallback_stmt,
+            precheck_stmt,
+            conv_read_stmt,
+            ins_msg_stmt,
+            ins_bfts_stmt,
+            upd_sess_stmt,
+            conn,
+        })
+    }
+
+    pub fn open(_fs: FsCap, path: &str) -> Result<Self, StoreError> {
+        let conn = Connection::open(path)?;
+        Self::init_rw(conn)
+    }
+
+    pub fn open_read_only(path: &str) -> Result<Self, StoreError> {
+        let conn = Connection::open_read_only(path)?;
+        let fts_search_stmt = CachedStmt::new(&conn, FTS_QUERY_SQL)?;
+        let bunny_fallback_stmt = CachedStmt::new(&conn, BUNNY_FALLBACK_FTS_SQL)?;
+        let precheck_stmt = CachedStmt::new(&conn, PRECHECK_SQL)?;
+        let conv_read_stmt = CachedStmt::new(&conn, CONV_READ_SQL)?;
+        Ok(Self {
+            fts_search_stmt,
+            bunny_fallback_stmt,
+            precheck_stmt,
+            conv_read_stmt,
+            ins_msg_stmt: None,
+            ins_bfts_stmt: None,
+            upd_sess_stmt: None,
             conn,
         })
     }
 
     pub fn open_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        conn.exec_batch(SCHEMA_SQL)?;
-        let fts_search_stmt = CachedStmt::new(&conn, FTS_QUERY_SQL)?;
-        Ok(Self {
-            fts_search_stmt,
-            conn,
-        })
+        Self::init_rw(conn)
     }
 
     pub fn close(self) {
@@ -307,31 +362,88 @@ impl Store {
         content: &str,
         created_ms: i64,
     ) -> Result<i64, StoreError> {
-        let mut st = self.conn.prepare(
-            "INSERT INTO messages(session_id, role, content, created_ms) VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        st.bind_str(1, session_id)?;
-        st.bind_str(2, role)?;
-        st.bind_str(3, content)?;
-        st.bind_i64(4, created_ms)?;
-        st.step_done()?;
+        self.conn.exec_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<i64, StoreError> {
+            let rowid = self.append_message_tx(session_id, role, content, created_ms)?;
+            if let Some(ref mut upd) = self.upd_sess_stmt {
+                upd.reset();
+                upd.bind_i64(&self.conn, 1, created_ms)?;
+                upd.bind_str(&self.conn, 2, session_id)?;
+                upd.step_done(&self.conn)?;
+            }
+            Ok(rowid)
+        })();
+        match res {
+            Ok(id) => {
+                self.conn.exec_batch("COMMIT;")?;
+                Ok(id)
+            }
+            Err(e) => {
+                let _ = self.conn.exec_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    /// Writes a user+assistant turn pair inside ONE single WAL transaction using cached prepared statements!
+    pub fn append_turn_pair(
+        &mut self,
+        session_id: &str,
+        user_msg: &str,
+        user_ms: i64,
+        assistant_msg: &str,
+        assistant_ms: i64,
+    ) -> Result<(i64, i64), StoreError> {
+        self.conn.exec_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(i64, i64), StoreError> {
+            let uid = self.append_message_tx(session_id, "user", user_msg, user_ms)?;
+            let aid = self.append_message_tx(session_id, "assistant", assistant_msg, assistant_ms)?;
+            if let Some(ref mut upd) = self.upd_sess_stmt {
+                upd.reset();
+                upd.bind_i64(&self.conn, 1, assistant_ms)?;
+                upd.bind_str(&self.conn, 2, session_id)?;
+                upd.step_done(&self.conn)?;
+            }
+            Ok((uid, aid))
+        })();
+        match res {
+            Ok(ids) => {
+                self.conn.exec_batch("COMMIT;")?;
+                Ok(ids)
+            }
+            Err(e) => {
+                let _ = self.conn.exec_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    fn append_message_tx(
+        &mut self,
+        session_id: &str,
+        role: &str,
+        content: &str,
+        created_ms: i64,
+    ) -> Result<i64, StoreError> {
+        let st = self.ins_msg_stmt.as_mut().ok_or_else(|| StoreError::Db("read-only store".into()))?;
+        st.reset();
+        st.bind_str(&self.conn, 1, session_id)?;
+        st.bind_str(&self.conn, 2, role)?;
+        st.bind_str(&self.conn, 3, content)?;
+        st.bind_i64(&self.conn, 4, created_ms)?;
+        st.step_done(&self.conn)?;
         let rowid = self.conn.last_insert_rowid();
 
-        let mut fts = self.conn.prepare(
-            "INSERT INTO transcripts_fts(session_id, role, content, created_ms) VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        fts.bind_str(1, session_id)?;
-        fts.bind_str(2, role)?;
-        fts.bind_str(3, content)?;
-        fts.bind_i64(4, created_ms)?;
-        fts.step_done()?;
-
-        let mut upd = self
-            .conn
-            .prepare("UPDATE sessions SET updated_ms = ?1 WHERE id = ?2")?;
-        upd.bind_i64(1, created_ms)?;
-        upd.bind_str(2, session_id)?;
-        upd.step_done()?;
+        let cjk_chars = crate::bunny::retrieval::build_cjk_chars_column(content);
+        let bfts = self.ins_bfts_stmt.as_mut().ok_or_else(|| StoreError::Db("read-only store".into()))?;
+        bfts.reset();
+        bfts.bind_i64(&self.conn, 1, rowid)?;
+        bfts.bind_str(&self.conn, 2, session_id)?;
+        bfts.bind_str(&self.conn, 3, role)?;
+        bfts.bind_i64(&self.conn, 4, created_ms)?;
+        bfts.bind_str(&self.conn, 5, content)?;
+        bfts.bind_str(&self.conn, 6, &cjk_chars)?;
+        bfts.step_done(&self.conn)?;
 
         Ok(rowid)
     }
@@ -358,6 +470,192 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// Bunny `conversation_read(session_id, target_msg_id, around=3)` using cached prepared statement!
+    pub fn conversation_read(
+        &mut self,
+        session_id: &str,
+        target_msg_id: i64,
+        around: usize,
+    ) -> Result<crate::bunny::retrieval::ConversationReadResult, StoreError> {
+        let t0 = std::time::Instant::now();
+        let cap_around = around.clamp(1, 10);
+        let span = (cap_around as i64) * 4 + 12;
+        self.conv_read_stmt.reset();
+        self.conv_read_stmt.bind_str(&self.conn, 1, session_id)?;
+        self.conv_read_stmt
+            .bind_i64(&self.conn, 2, target_msg_id.saturating_sub(span))?;
+        self.conv_read_stmt
+            .bind_i64(&self.conn, 3, target_msg_id.saturating_add(span))?;
+        let mut raw = Vec::new();
+        while self.conv_read_stmt.step_row(&self.conn)? {
+            raw.push((
+                self.conv_read_stmt.col_i64(0),
+                self.conv_read_stmt.col_str(1),
+                self.conv_read_stmt.col_str(2),
+                self.conv_read_stmt.col_i64(3),
+            ));
+        }
+        self.conv_read_stmt.reset();
+        let turns = crate::bunny::retrieval::slice_surrounding_readable_turns(
+            &raw,
+            session_id,
+            target_msg_id,
+            cap_around,
+        );
+        Ok(crate::bunny::retrieval::ConversationReadResult {
+            session_id: session_id.to_string(),
+            target_msg_id,
+            around: cap_around,
+            turns,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+        })
+    }
+
+    /// Dual-column Bunny FTS5 search (`words` strict AND time-decayed BM25 -> relaxed OR -> CJK `chars`),
+    /// strictly enforcing `exclude_msg_ids` and `before_ms` so the incoming prompt never self-matches!
+    pub fn search_bunny_transcripts(
+        &mut self,
+        query: &str,
+        limit: usize,
+        exclude_msg_ids: &[i64],
+        before_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<Vec<crate::bunny::retrieval::BunnySearchHit>, StoreError> {
+        use crate::bunny::retrieval::{
+            BunnySearchHit, build_fts_chars_query, build_fts_words_and, build_fts_words_or,
+            time_decayed_bm25,
+        };
+        let cap = limit.clamp(1, 30);
+        let run_pass = |conn: &Connection, match_expr: &str, mode: &str, apply_decay: bool| -> Result<Vec<BunnySearchHit>, StoreError> {
+            if match_expr.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut st = conn.prepare(
+                "SELECT msg_id, session_id, role, words, created_ms, bm25(bunny_fts) \
+                 FROM bunny_fts WHERE bunny_fts MATCH ?1 ORDER BY bm25(bunny_fts) ASC LIMIT ?2",
+            )?;
+            st.bind_str(1, match_expr)?;
+            st.bind_i64(2, (cap * 3) as i64)?;
+            let mut hits = Vec::new();
+            while st.step_row()? {
+                let msg_id = st.col_i64(0);
+                let created_ms = st.col_i64(4);
+                if exclude_msg_ids.contains(&msg_id) {
+                    continue;
+                }
+                if let Some(bm) = before_ms {
+                    if created_ms >= bm {
+                        continue;
+                    }
+                }
+                let raw_bm25 = st.col_f64(5);
+                let decayed = if apply_decay {
+                    time_decayed_bm25(raw_bm25, created_ms, now_ms)
+                } else {
+                    raw_bm25.abs()
+                };
+                hits.push(BunnySearchHit {
+                    msg_id,
+                    session_id: st.col_str(1),
+                    role: st.col_str(2),
+                    content: st.col_str(3),
+                    created_ms,
+                    bm25_score: raw_bm25,
+                    decayed_score: decayed,
+                    matched_column: mode.to_string(),
+                });
+            }
+            hits.sort_by(|a, b| {
+                b.decayed_score
+                    .partial_cmp(&a.decayed_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            hits.truncate(cap);
+            Ok(hits)
+        };
+
+        // Pass 1: Strict AND on `words` with 30-day time-decayed BM25
+        let and_q = build_fts_words_and(query);
+        let mut hits = run_pass(&self.conn, &and_q, "words_and", true)?;
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+        // Pass 2: Relaxed OR on `words` with pure BM25
+        let or_q = build_fts_words_or(query);
+        hits = run_pass(&self.conn, &or_q, "words_or", false)?;
+        if !hits.is_empty() {
+            return Ok(hits);
+        }
+        // Pass 3: CJK `chars` fallback
+        let chars_q = build_fts_chars_query(query);
+        run_pass(&self.conn, &chars_q, "chars_cjk", true)
+    }
+
+    /// Zero-token rare-word precheck using cached FTS5 prepared statement!
+    pub fn precheck_rare_words(
+        &mut self,
+        prompt: &str,
+        exclude_msg_ids: &[i64],
+        before_ms: Option<i64>,
+    ) -> Result<crate::bunny::retrieval::PrecheckResult, StoreError> {
+        use crate::bunny::retrieval::{
+            PrecheckResult, build_fts_chars_query, extract_candidate_terms,
+            format_precheck_pointers, is_cjk, select_top_rare_pointers,
+        };
+        let t0 = std::time::Instant::now();
+        let terms = extract_candidate_terms(prompt);
+        let mut candidates = Vec::new();
+
+        for term in &terms {
+            let match_expr = if term.chars().any(is_cjk) {
+                build_fts_chars_query(term)
+            } else {
+                format!("words:\"{}\"", term.replace('"', "\"\""))
+            };
+            if match_expr.is_empty() {
+                continue;
+            }
+            self.precheck_stmt.reset();
+            self.precheck_stmt.bind_str(&self.conn, 1, &match_expr)?;
+            let mut matched_rows = Vec::new();
+            while self.precheck_stmt.step_row(&self.conn)? {
+                let mid = self.precheck_stmt.col_i64(0);
+                let created = self.precheck_stmt.col_i64(4);
+                if exclude_msg_ids.contains(&mid) {
+                    continue;
+                }
+                if let Some(bm) = before_ms {
+                    if created >= bm {
+                        continue;
+                    }
+                }
+                matched_rows.push((
+                    mid,
+                    self.precheck_stmt.col_str(1),
+                    self.precheck_stmt.col_str(2),
+                    self.precheck_stmt.col_str(3),
+                ));
+            }
+            self.precheck_stmt.reset();
+            let df = matched_rows.len();
+            if (1..=5).contains(&df) {
+                if let Some((mid, sid, role, content)) = matched_rows.into_iter().next() {
+                    candidates.push((term.clone(), df, mid, sid, role, content));
+                }
+            }
+        }
+
+        let pointers = select_top_rare_pointers(candidates);
+        let (injected_block, injected_tokens) = format_precheck_pointers(&pointers);
+        Ok(PrecheckResult {
+            extracted_terms: terms,
+            pointers,
+            injected_block,
+            injected_tokens,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+        })
     }
 
     /// Bulk-indexes N transcript turns inside a single WAL transaction using one prepared statement.
@@ -413,6 +711,24 @@ impl Store {
                     created_ms,
                 });
             })?;
+        if out.is_empty() {
+            let bq = crate::bunny::retrieval::build_fts_words_and(query);
+            if !bq.is_empty() {
+                let _ = self.bunny_fallback_stmt.query_fts(
+                    &self.conn,
+                    &bq,
+                    cap,
+                    |sid, role, snippet, created_ms| {
+                        out.push(TranscriptHit {
+                            session_id: sid,
+                            role,
+                            snippet,
+                            created_ms,
+                        });
+                    },
+                );
+            }
+        }
         Ok(out)
     }
 
@@ -725,9 +1041,10 @@ impl Store {
 }
 
 pub fn normalize_slug(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len());
     let mut last_dash = false;
-    for ch in raw.trim().chars() {
+    for ch in trimmed.chars() {
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
             last_dash = false;
@@ -738,7 +1055,11 @@ pub fn normalize_slug(raw: &str) -> String {
     }
     let s = out.trim_matches('-').to_string();
     if s.is_empty() {
-        "general".to_string()
+        if trimmed.is_empty() {
+            "general".to_string()
+        } else {
+            format!("wf-{}", &crate::audit::sha256_hex(trimmed.as_bytes())[..8])
+        }
     } else {
         s
     }

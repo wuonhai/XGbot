@@ -1,16 +1,29 @@
 [package]
 name = "xgbot-rust"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "Ultra-low-RSS, zero-GC, Blood-architecture-inspired Rust rewrite of XGbot with SQLite FTS5, SIMD grep/redaction, exhaustive formal model checking, and Meta Astryx workbench"
+description = "Tokio + Axum + Generational Vec Arena + Full MiniMax Bunny Persistence rewrite of XGbot with SQLite3 WAL FTS5, SIMD grep/redaction, formal BFS proofs, and Meta Astryx workbench"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio"] }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-tls = "0.6"
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 libc = "0.2"
 memchr = "2"
+parking_lot = "0.12"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros", "signal"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 opt-level = 3
@@ -18,3 +31,6 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.release.package."*"]
+opt-level = "s"

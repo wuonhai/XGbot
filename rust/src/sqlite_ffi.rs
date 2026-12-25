@@ -24,6 +24,7 @@ pub struct Sqlite3Stmt {
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
+const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
 const SQLITE_OPEN_FULLMUTEX: c_int = 0x0001_0000;
@@ -77,6 +78,7 @@ unsafe extern "C" {
     fn sqlite3_column_text(stmt: *mut Sqlite3Stmt, col: c_int) -> *const u8;
     fn sqlite3_column_bytes(stmt: *mut Sqlite3Stmt, col: c_int) -> c_int;
     fn sqlite3_column_int64(stmt: *mut Sqlite3Stmt, col: c_int) -> i64;
+    fn sqlite3_column_double(stmt: *mut Sqlite3Stmt, col: c_int) -> f64;
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +131,40 @@ impl Connection {
             "PRAGMA journal_mode = WAL;\
              PRAGMA synchronous = NORMAL;\
              PRAGMA cache_size = -1024;\
+             PRAGMA mmap_size = 0;\
+             PRAGMA temp_store = MEMORY;",
+        )?;
+        Ok(conn)
+    }
+
+    pub fn open_read_only(path: &str) -> Result<Self, SqliteError> {
+        let cpath = CString::new(path).map_err(|_| SqliteError("invalid path".into()))?;
+        let mut raw: *mut Sqlite3 = ptr::null_mut();
+        let rc = unsafe {
+            sqlite3_open_v2(
+                cpath.as_ptr(),
+                &mut raw,
+                SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
+                ptr::null(),
+            )
+        };
+        if rc != SQLITE_OK {
+            let msg = if raw.is_null() {
+                format!("open_read_only failed with code {rc}")
+            } else {
+                let s = unsafe { CStr::from_ptr(sqlite3_errmsg(raw)) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { sqlite3_close_v2(raw) };
+                s
+            };
+            return Err(SqliteError(msg));
+        }
+        unsafe { sqlite3_busy_timeout(raw, 5000) };
+        let conn = Self { raw };
+        conn.exec_batch(
+            "PRAGMA query_only = ON;\
+             PRAGMA cache_size = -512;\
              PRAGMA mmap_size = 0;\
              PRAGMA temp_store = MEMORY;",
         )?;
@@ -307,6 +343,11 @@ impl<'conn> Statement<'conn> {
     pub fn col_i64(&self, col: i32) -> i64 {
         unsafe { sqlite3_column_int64(self.raw, col) }
     }
+
+    #[inline]
+    pub fn col_f64(&self, col: i32) -> f64 {
+        unsafe { sqlite3_column_double(self.raw, col) }
+    }
 }
 
 impl Drop for Statement<'_> {
@@ -369,6 +410,68 @@ impl CachedStmt {
             sqlite3_reset(self.raw);
         }
         Ok(())
+    }
+    #[inline]
+    pub fn reset(&mut self) {
+        unsafe {
+            sqlite3_reset(self.raw);
+            sqlite3_clear_bindings(self.raw);
+        }
+    }
+
+    #[inline]
+    pub fn bind_str(&mut self, conn: &Connection, idx: i32, val: &str) -> Result<(), SqliteError> {
+        let rc = unsafe {
+            sqlite3_bind_text(
+                self.raw,
+                idx,
+                val.as_ptr() as *const c_char,
+                val.len() as c_int,
+                sqlite_transient(),
+            )
+        };
+        if rc != SQLITE_OK {
+            return Err(conn.last_error());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn bind_i64(&mut self, conn: &Connection, idx: i32, val: i64) -> Result<(), SqliteError> {
+        let rc = unsafe { sqlite3_bind_int64(self.raw, idx, val) };
+        if rc != SQLITE_OK {
+            return Err(conn.last_error());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn step_done(&mut self, conn: &Connection) -> Result<(), SqliteError> {
+        let rc = unsafe { sqlite3_step(self.raw) };
+        if rc != SQLITE_DONE && rc != SQLITE_ROW {
+            return Err(conn.last_error());
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn step_row(&mut self, conn: &Connection) -> Result<bool, SqliteError> {
+        let rc = unsafe { sqlite3_step(self.raw) };
+        match rc {
+            SQLITE_ROW => Ok(true),
+            SQLITE_DONE => Ok(false),
+            _ => Err(conn.last_error()),
+        }
+    }
+
+    #[inline]
+    pub fn col_str(&self, col: i32) -> String {
+        unsafe { col_str_raw(self.raw, col) }
+    }
+
+    #[inline]
+    pub fn col_i64(&self, col: i32) -> i64 {
+        unsafe { sqlite3_column_int64(self.raw, col) }
     }
 }
 

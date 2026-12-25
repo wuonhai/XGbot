@@ -1,7 +1,8 @@
+pub mod arena;
 pub mod audit;
+pub mod bunny;
 pub mod caps;
 pub mod gzip_ffi;
-pub mod http_srv;
 pub mod security;
 pub mod server;
 pub mod sqlite_ffi;
