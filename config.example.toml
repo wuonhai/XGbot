@@ -4,7 +4,7 @@
 #   1. Copy this file to `.xgbot/config.toml` (workspace-scoped) or `~/.xgbot/config.toml` (user-global),
 #      or pass an explicit path via `--config <file>` / `XGBOT_CONFIG=<file>`.
 #   2. Set the corresponding environment variable (e.g. `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`).
-#   3. Switch active providers anytime in the Web UI model selector or by editing `model_provider` below.
+#   3. Select a profile with `model_provider` below and restart the server.
 #
 # Security note:
 #   Prefer `env_key` over a literal `api_key`. Plaintext keys are never returned to the Web UI,
@@ -12,6 +12,10 @@
 
 # Active provider profile key under [model_providers.<id>]
 model_provider = "deepseek"
+
+# Optional routing overrides. Use keys defined in [model_providers.<id>].
+# fast_provider = "deepseek_chat"
+# strong_provider = "openai"
 
 # Default reasoning depth: off | minimal | low | medium | high | xhigh | max
 thinking = "high"

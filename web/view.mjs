@@ -1,7 +1,7 @@
 import { $, el, icon, button } from './dom.mjs'
 import { active } from './events.mjs'
 import { Timeline, taskLabels } from './timeline.mjs'
-import { groupState, toolBody, toolRenderer } from './tools.mjs'
+import { answeredQuestion, groupState, toolBody, toolRenderer } from './tools.mjs'
 import { createOpenBlocksAdapter, hasOpenBlocks } from './ui/openblocks_adapter.mjs'
 import { attachOpenBlocksPartExports } from './ui/openblocks_export.mjs'
 import { isAdvancedWidgetLang, createAdvancedWidget } from './ui/advanced_widget.mjs'
@@ -13,10 +13,13 @@ export function dismissToast() {
   if (!node) return
   node.hidden = true
   node.replaceChildren()
+  if (node.parentElement !== document.body) document.body.append(node)
 }
 export function toast(message, undo = null) {
   const node = $('#toast')
   if (!node) return
+  const host = $('dialog[open]') || document.body
+  if (node.parentElement !== host) host.append(node)
   node.replaceChildren(el('span', 'toast-msg', message))
   if (undo) node.append(button('撤销', () => { dismissToast(); undo() }))
   node.hidden = false
@@ -64,6 +67,7 @@ function copy(text) {
       node.replaceChildren(icon('check'))
       clearTimeout(resetTimer)
       resetTimer = setTimeout(() => {
+        if (node.matches('.meta button:focus:not(:focus-visible)')) node.blur()
         node.classList.remove('copied')
         node.title = '复制'
         node.replaceChildren(icon('copy'))
@@ -232,9 +236,11 @@ function renderCodeBlock(lang, source, onDocument, widgetHost) {
   return wrap
 }
 
-export function markdown(text, onDocument, widgetHost = null) {
+export function markdown(text, onDocument, widgetHost = null, progress = null) {
   const out = document.createDocumentFragment()
-  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n')
+  const source = String(text ?? '').replace(/\r\n?/g, '\n')
+  const lines = source.slice(progress?.offset || 0).split('\n')
+  let boundary = -1, completed = 0
   let para = null
   let quote = null
   const listStack = []
@@ -261,7 +267,16 @@ export function markdown(text, onDocument, widgetHost = null) {
       continue
     }
 
-    if (!trimmed) { flushFlow(); continue }
+    if (!trimmed) {
+      flushFlow()
+      // Only a complete blank line outside a fence ends a stable block.
+      // The last line may still grow into a table delimiter or another item.
+      if (progress && i < lines.length - 1) {
+        boundary = i
+        completed = out.childElementCount
+      }
+      continue
+    }
 
     // GFM tables: header row + delimiter row + body rows
     if (raw.includes('|') && i + 1 < lines.length) {
@@ -398,6 +413,10 @@ export function markdown(text, onDocument, widgetHost = null) {
     else para.append(el('br'))
     inline(para, raw)
   }
+  if (boundary >= 0) {
+    for (let i = 0; i <= boundary; i++) progress.offset += lines[i].length + 1
+    progress.nodes += completed
+  }
   return out
 }
 
@@ -419,7 +438,7 @@ const GROUP_DONE_DWELL_MS = 1200
 
 // Shared shell for a single call, thinking block or group. Body creation is
 // deferred until explicitly clicked by the user — never auto-expands tall detail panes.
-function disclosure(node, decide, child = false, onManualOpen = null) {
+function disclosure(node, onManualOpen) {
   const head = el('button', 'line')
   head.type = 'button'
   const glyph = el('span', 'glyph')
@@ -452,7 +471,7 @@ function disclosure(node, decide, child = false, onManualOpen = null) {
         if (!children[i]) {
           const part = el('div', 'tool member')
           box.append(part)
-          children.push(disclosure(part, decide, true))
+          children.push(disclosure(part))
         }
         children[i]([member])
       }
@@ -487,10 +506,7 @@ function disclosure(node, decide, child = false, onManualOpen = null) {
 
     const key = [state, row.text]
     for (const r of rows) key.push(r.state, r.name, r.output, r.pending, r.duration, r.args, r.details, r.structured)
-    if (last?.length === key.length && last.every((v, i) => v === key[i])) {
-      expand()
-      return
-    }
+    if (last?.length === key.length && last.every((v, i) => v === key[i])) return
     last = key
     dirty = true
     node.dataset.state = state
@@ -505,7 +521,7 @@ function disclosure(node, decide, child = false, onManualOpen = null) {
       glyph.replaceChildren(icon(renderer.icon || 'wrench'))
       label.textContent = renderer.label || row.name || '准备工具'
       const queryTarget = Array.isArray(args.queries) ? args.queries.join('；') : args.query
-      const target = args.question || args.pattern || args.path || args.command || queryTarget || args.url || row.name
+      const target = args.question || args.pattern || args.path || args.command || queryTarget || args.url
       if (group) {
         label.textContent = groupLabel(rows, renderer, state)
         const done = rows.filter(r => !active(r.state) && r.state !== 'paused').length
@@ -514,7 +530,7 @@ function disclosure(node, decide, child = false, onManualOpen = null) {
             .filter(Boolean).join('、') + (rows.length > 2 ? ' 等' : '')
       } else {
         description = renderer.describe?.(row)
-        summary.textContent = description?.summary ? target + ' · ' + description.summary : target
+        summary.textContent = [target, description?.summary].filter(Boolean).join(' · ')
       }
       head.title = [row.name, summary.textContent, phase[state]].join(' · ')
       status.textContent = !group && state === 'done' && row.duration != null
@@ -524,42 +540,7 @@ function disclosure(node, decide, child = false, onManualOpen = null) {
     }
     expand()
   }
-  update.destroy = () => {
-    for (const c of children) c.destroy?.()
-  }
   return update
-}
-
-function formatCompactTokens(n) {
-  const num = Number(n || 0)
-  if (num >= 1_000_000) return (num / 1_000_000).toFixed(2).replace(/\.?0+$/, '') + 'M'
-  if (num >= 1_000) return (num / 1_000).toFixed(1).replace(/\.0$/, '') + 'k'
-  return String(Math.round(num))
-}
-
-export function formatTokenUsage(usage) {
-  if (!usage) return null
-  const input = Number(usage.input || 0)
-  const output = Number(usage.output || 0)
-  const cacheRead = Number(usage.cacheRead || 0)
-  const cacheWrite = Number(usage.cacheWrite || 0)
-  const total = Number(usage.totalTokens || 0) || (input + output + cacheRead + cacheWrite)
-  if (total <= 0) return null
-  const parts = [`输入 ${formatCompactTokens(input)}`]
-  if (cacheRead > 0) parts.push(`缓存 ${formatCompactTokens(cacheRead)}`)
-  parts.push(`输出 ${formatCompactTokens(output)}`)
-  const text = `${formatCompactTokens(total)} tokens（${parts.join(' · ')}）`
-  const promptTotal = input + cacheRead + cacheWrite
-  const hitRate = promptTotal > 0 && cacheRead > 0 ? ` (${Math.round((cacheRead / promptTotal) * 100)}%)` : ''
-  const tipParts = [
-    `输入 ${input.toLocaleString('en-US')}`,
-    ...(cacheRead > 0 ? [`缓存命中 ${cacheRead.toLocaleString('en-US')}${hitRate}`] : []),
-    ...(cacheWrite > 0 ? [`缓存写入 ${cacheWrite.toLocaleString('en-US')}`] : []),
-    `输出 ${output.toLocaleString('en-US')}`,
-    `总计 ${total.toLocaleString('en-US')} tokens`,
-    ...(usage.calls > 1 ? [`${usage.calls} 次模型调用`] : []),
-  ]
-  return { text, title: tipParts.join(' · ') }
 }
 
 // Only an explicitly labelled list at the end of a completed answer becomes draft buttons.
@@ -582,60 +563,27 @@ function quickReplies(body, onDraft) {
   list.replaceWith(actions)
 }
 
-// Reactions are local to the displayed conversation. Never mutate the model transcript.
-const reactions = new WeakMap()
-function messageActions(node, meta, row, onDraft, pickerHost = node) {
-  const picker = el('div', 'emojis')
-  picker.hidden = true
-  picker.onfocusout = e => {
-    if (!pickerHost.contains(e.relatedTarget) && !node.contains(e.relatedTarget)) picker.hidden = true
-  }
-  const reaction = button('', () => setReaction(''), 'reaction')
-  reaction.ariaLabel = '移除表情'
-  function setReaction(value) {
-    if (value) reactions.set(row, value)
-    else reactions.delete(row)
-    reaction.textContent = value
-    reaction.hidden = !value
-    picker.hidden = true
-  }
-  setReaction(reactions.get(row) || '')
-  const react = button('', () => {
-    picker.hidden = !picker.hidden
-    if (!picker.hidden) picker.firstChild.focus({ preventScroll: true })
-  }, 'icon reactBtn', 'smile')
-  react.ariaLabel = react.title = '添加表情'
-  for (const symbol of ['👍', '❤️', '😄', '🎉', '🤔', '👀']) {
-    picker.append(button(symbol, () => setReaction(symbol)))
-  }
-  picker.onkeydown = e => {
-    if (e.key !== 'Escape') return
-    e.stopPropagation()
-    picker.hidden = true
-    react.focus()
-  }
-  const reply = button('', () => {
-    const text = row.text.slice(0, 600) + (row.text.length > 600 ? '…' : '')
-    onDraft(text.split('\n').map(line => '> ' + line).join('\n') + '\n\n')
-  }, 'icon replyBtn', 'reply')
-  reply.ariaLabel = reply.title = '引用回复'
-  meta.append(react, reply, copy(row.text))
-  node.append(reaction)
-  pickerHost.append(picker)
+const messageClock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' })
+
+// The saved tool result already contains both sides. Never synthesize a new
+// user message or resubmit the answer when reconstructing a conversation.
+function exchangeView(result) {
+  const node = el('article', 'exchange')
+  const answer = el('div', 'myAnswer')
+  answer.append(icon('check'), el('span', '', result.answer))
+  answer.ariaLabel = '我的回答'
+  node.append(el('div', 'question', result.question), answer)
+  return { node }
 }
 
-function messageView(node, initialRow, uiHost, uiContext, decide) {
+function messageView(node, initialRow, uiHost, uiContext) {
   const { onDraft, onDocument } = uiContext || {}
   const user = initialRow.kind === 'user'
   const body = el('div', user ? 'bubble' : 'markdown')
   const footer = user ? null : el('div', 'answerFooter')
   if (footer) footer.hidden = true
-  const soloTokens = user ? null : el('span', 'tokenUsage answerTokensSolo')
   const meta = el('div', 'meta')
-  if (soloTokens) {
-    soloTokens.hidden = true
-    footer.append(soloTokens, meta)
-  }
+  footer?.append(meta)
   const wrap = el('div', 'messageWrap')
   const answerBody = user ? null : el('div', 'answerBody')
   const stamp = el('time', 'chatTime')
@@ -651,8 +599,8 @@ function messageView(node, initialRow, uiHost, uiContext, decide) {
   let obExport = null
   let actNode = null
   let actUpdate = null
-  let last
-  let lastMetaSig = ''
+  let last, progress
+  let lastActionText, lastTime
   let sawAnswerWrap = false
   const update = (rows, activitySubItems = []) => {
     const cur = rows?.[0] || (user ? initialRow : null)
@@ -660,9 +608,9 @@ function messageView(node, initialRow, uiHost, uiContext, decide) {
     const hasAct = !user && activitySubItems.some(r => !(r[0].kind === 'thinking' && !r[0].text && !r[0].live))
     if (!user) {
       const wasHidden = answerBody.hidden
-      answerBody.hidden = !hasText && hasAct
-      wrap.hidden = !hasText && hasAct
-      body.hidden = !hasText
+      const empty = !hasText && !hasAct
+      if (node.hidden !== empty) node.hidden = empty
+      if (answerBody.hidden !== !hasText) answerBody.hidden = !hasText
       node.classList.toggle('activity-only', !hasText && hasAct)
       if (!answerBody.hidden && wasHidden && sawAnswerWrap) {
         wrap.classList.add('answer-enter')
@@ -675,6 +623,7 @@ function messageView(node, initialRow, uiHost, uiContext, decide) {
       const advEnabled = Boolean(uiHost && (uiContext?.isAdvancedUiEnabled ? uiContext.isAdvancedUiEnabled() : true))
       const advSig = advEnabled ? '1' : '0'
       if (last?.text !== cur.text || last?.live !== cur.live || last?.scopeKey !== scopeKey || last?.advSig !== advSig) {
+        if (progress && (!cur.live || last.scopeKey !== scopeKey || !cur.text.startsWith(last.text))) progress = null
         last = { text: cur.text, live: cur.live, scopeKey, advSig }
         const widgetHost = !cur.live && advEnabled ? { onDraft, onToast: toast } : null
         if (user) {
@@ -706,7 +655,16 @@ function messageView(node, initialRow, uiHost, uiContext, decide) {
             obExport.sync?.()
           }
         } else {
-          body.replaceChildren(markdown(cur.text, cur.live ? null : onDocument, widgetHost))
+          // A revision or final render rebuilds the whole answer, including
+          // document actions and widgets that are unavailable during streaming.
+          if (cur.live) progress ??= { offset: 0, nodes: 0 }
+          const keep = progress?.nodes || 0
+          const fragment = markdown(cur.text, cur.live ? null : onDocument, widgetHost, progress)
+          if (!keep) body.replaceChildren(fragment)
+          else {
+            while (body.childElementCount > keep) body.lastElementChild.remove()
+            body.append(fragment)
+          }
           if (!cur.live) quickReplies(body, onDraft)
         }
       }
@@ -717,7 +675,7 @@ function messageView(node, initialRow, uiHost, uiContext, decide) {
       if (hasAct) {
         if (!actNode) {
           actNode = el('section', 'activity-group')
-          actUpdate = activityGroupView(actNode, decide, uiContext)
+          actUpdate = activityGroupView(actNode)
           node.insertBefore(actNode, answerBody)
         }
         actUpdate(activitySubItems, hasText, Boolean(cur?.live), cur?.time || 0)
@@ -726,36 +684,25 @@ function messageView(node, initialRow, uiHost, uiContext, decide) {
       }
     }
 
-    // Place subtle token stats and action buttons on the same row outside/below the answer bubble.
-    const showAssistantFooter = !user && Boolean(cur) && !cur.live && hasText
-    const tokenInfo = showAssistantFooter ? formatTokenUsage(cur.usage) : null
-    if (footer) {
-      if (tokenInfo) {
-        soloTokens.textContent = tokenInfo.text
-        soloTokens.title = tokenInfo.title
-        soloTokens.hidden = false
-      } else {
-        soloTokens.hidden = true
-      }
-      footer.hidden = !showAssistantFooter
-    }
-
+    footer?.toggleAttribute('hidden', !cur || !!cur.live || !hasText)
     const streamingNow = Boolean(cur?.live) || (!user && hasAct && actNode?.dataset?.state === 'running')
     node.classList.toggle('streaming', streamingNow)
 
     const rawTime = cur?.time || activitySubItems[0]?.[0]?.time || ''
-    const time = rawTime ? new Date(rawTime).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
-    stamp.textContent = time
+    const timeChanged = rawTime !== lastTime
+    if (timeChanged) {
+      lastTime = rawTime
+      const date = new Date(rawTime)
+      stamp.textContent = rawTime && Number.isFinite(date.valueOf()) ? messageClock.format(date) : ''
+    }
 
-    const metaSig = `${Boolean(cur)}:${Boolean(cur?.live)}:${cur?.text || ''}:${time}`
-    if (metaSig !== lastMetaSig) {
-      lastMetaSig = metaSig
+    const actionText = cur && !cur.live ? cur.text : undefined
+    if (actionText !== lastActionText || (timeChanged && actionText)) {
+      lastActionText = actionText
       meta.replaceChildren()
-      wrap.querySelectorAll(':scope > .reaction, :scope > .emojis').forEach(n => n.remove())
-      footer?.querySelectorAll(':scope > .emojis').forEach(n => n.remove())
       if (cur && !cur.live && (user || hasText)) {
-        messageActions(wrap, meta, cur, onDraft, footer || wrap)
-        if (time) meta.title = time
+        meta.append(copy(cur.text))
+        meta.title = stamp.textContent
       }
     }
   }
@@ -774,13 +721,6 @@ function messageView(node, initialRow, uiHost, uiContext, decide) {
 function formatDuration(ms) {
   if (!ms || ms <= 0) return ''
   return ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' s'
-}
-
-function toolTarget(row) {
-  const args = row?.args || {}
-  const queryTarget = Array.isArray(args.queries) ? args.queries.join('；') : args.query
-  const raw = args.question || args.pattern || args.path || args.command || queryTarget || args.url || row?.name || ''
-  return String(raw).replace(/\s+/g, ' ').trim()
 }
 
 function summarizeTools(tools) {
@@ -804,10 +744,10 @@ function summarizeTools(tools) {
   return parts.slice(0, 3).join('、')
 }
 
-function buildWaveDots() {
+export function buildWaveDots() {
   const grid = el('span', 'bui-wave-dots')
   grid.setAttribute('aria-hidden', 'true')
-  for (let i = 0; i < 9; i++) grid.append(el('i'))
+  for (let i = 0; i < 3; i++) grid.append(el('i'))
   return grid
 }
 
@@ -818,12 +758,8 @@ function formatThinkSeconds(ms) {
   return sec < 10 && Math.round(sec * 10) % 10 !== 0 ? `${sec.toFixed(1)} 秒` : `${Math.round(sec)} 秒`
 }
 
-// Transparent top-of-answer thinking & tool progress view (inspired by Grok):
-// - Transparent background & zero card border; keeps the 3x3 rolling square while running.
-// - Live turns stream up to 3 recent transparent step lines smoothly (shimmer on active step),
-//   then fold smoothly into a crisp single transparent line ("思考了 X 秒 >") once complete.
-// - Clicking the header expands/collapses the full transparent timeline tree.
-function activityGroupView(node, decide, uiContext = null) {
+// Show recent steps while running. A manual choice takes priority over auto-fold.
+function activityGroupView(node) {
   const head = el('button', 'activity-head')
   head.type = 'button'
   const indicator = el('span', 'activity-indicator')
@@ -831,8 +767,7 @@ function activityGroupView(node, decide, uiContext = null) {
   const wave = buildWaveDots()
   indicator.append(dot, wave)
   const title = el('span', 'activity-title')
-  const meta = el('span', 'activity-meta')
-  head.append(indicator, title, meta, icon('chevron'))
+  head.append(indicator, title, icon('chevron'))
   const detail = el('div', 'activity-detail')
   const wrap = el('div')
   const treeMeta = el('div', 'activity-tree-meta')
@@ -842,9 +777,8 @@ function activityGroupView(node, decide, uiContext = null) {
   detail.append(wrap)
   node.append(head, detail)
 
-  let manual, autoPeek = false, sawLive = false, initialized = false
+  let manual, autoPeek = false
   let groupFoldTimer = null
-  let liveTickTimer = null
   let liveStartMs = 0
   let measuredMs = 0
   let currentSubItems = []
@@ -857,26 +791,10 @@ function activityGroupView(node, decide, uiContext = null) {
     return r
   }
 
-  function pickLiveItems(visibleItems) {
-    if (!visibleItems.length) return []
-    const pending = visibleItems.filter(rows => rows.some(r => r.kind === 'tool' && r.state === 'approval'))
-    if (pending.length) return pending.slice(-1)
-    // Show up to 3 most recent meaningful steps (e.g. completed tool + active thinking/tool)
-    // for Grok-style smooth progression without vertical sprawl.
-    return visibleItems.slice(-3)
-  }
-
   function clearGroupFoldTimer() {
     if (groupFoldTimer) {
       clearTimeout(groupFoldTimer)
       groupFoldTimer = null
-    }
-  }
-
-  function stopLiveTick() {
-    if (liveTickTimer) {
-      clearInterval(liveTickTimer)
-      liveTickTimer = null
     }
   }
 
@@ -890,11 +808,10 @@ function activityGroupView(node, decide, uiContext = null) {
 
   function renderChildren(mode) {
     const visibleItems = currentSubItems.filter(rows => !(rows[0].kind === 'thinking' && !rows[0].text && !rows[0].live))
-    const targetItems = mode === 'peek' ? pickLiveItems(visibleItems) : visibleItems
+    const targetItems = mode === 'peek' ? visibleItems.slice(-3) : visibleItems
     const targetKeys = new Set(targetItems.map(childKeyOf))
     for (const [key, view] of childViews) {
       if (!targetKeys.has(key)) {
-        view.update.destroy?.()
         view.node.remove()
         childViews.delete(key)
       }
@@ -905,7 +822,7 @@ function activityGroupView(node, decide, uiContext = null) {
       const row = rows[0]
       if (!childViews.has(key)) {
         const part = el('article', `${row.kind} activity-node${mode === 'peek' ? ' peek-enter' : ''}`)
-        const update = disclosure(part, decide, true, promoteToFull)
+        const update = disclosure(part, promoteToFull)
         childViews.set(key, { node: part, update })
       }
       const { node: part, update } = childViews.get(key)
@@ -917,19 +834,20 @@ function activityGroupView(node, decide, uiContext = null) {
   }
 
   function applyOpen() {
-    const defaultCollapsed = uiContext?.isActivityCollapsed ? uiContext.isActivityCollapsed() : true
     const mode = manual === true ? 'full'
       : manual === false ? 'collapsed'
-      : !defaultCollapsed ? 'full'
       : autoPeek ? 'peek'
       : 'collapsed'
     const showDetail = mode !== 'collapsed'
-    node.dataset.view = mode
-    head.setAttribute('aria-expanded', String(mode === 'full'))
-    detail.inert = !showDetail
-    node.classList.toggle('open', showDetail)
-    treeMeta.hidden = mode !== 'full' || !expandedMetaText
-    if (!treeMeta.hidden) treeMeta.textContent = expandedMetaText
+    if (node.dataset.view !== mode) {
+      node.dataset.view = mode
+      head.setAttribute('aria-expanded', String(mode === 'full'))
+      detail.inert = !showDetail
+      node.classList.toggle('open', showDetail)
+    }
+    const hideMeta = mode !== 'full' || !expandedMetaText
+    if (treeMeta.hidden !== hideMeta) treeMeta.hidden = hideMeta
+    if (!hideMeta && treeMeta.textContent !== expandedMetaText) treeMeta.textContent = expandedMetaText
     if (showDetail) renderChildren(mode)
   }
 
@@ -944,22 +862,20 @@ function activityGroupView(node, decide, uiContext = null) {
     const allRows = subItems.flat().filter(r => !(r.kind === 'thinking' && !r.text && !r.live))
     if (!allRows.length) {
       node.hidden = true
-      stopLiveTick()
+      clearGroupFoldTimer()
       return
     }
     node.hidden = false
     const thinkings = allRows.filter(r => r.kind === 'thinking')
     const tools = allRows.filter(r => r.kind === 'tool')
-    const pendingApproval = tools.find(r => r.state === 'approval')
-    const activeTool = [...tools].reverse().find(r => active(r.state))
-    const liveThinking = [...thinkings].reverse().find(r => r.live)
+    const pendingApproval = tools.some(r => r.state === 'approval')
+    const activeTool = tools.some(r => active(r.state))
+    const liveThinking = thinkings.some(r => r.live)
     const failCount = tools.filter(r => r.state === 'failed').length
     const reviewCount = tools.filter(r => r.state === 'review').length
     const pausedCount = tools.filter(r => r.state === 'paused').length
     const interruptedCount = tools.filter(r => r.state === 'interrupted').length
 
-    // Running stays active while thinking/tools execute; once prose streams with no active tool/thinking,
-    // settle cleanly into the compact elapsed header so the user focuses on the answer!
     let state = 'done'
     if (pendingApproval) state = 'approval'
     else if (activeTool || liveThinking || (!hasFollowingAnswer && answerLive)) state = 'running'
@@ -967,42 +883,18 @@ function activityGroupView(node, decide, uiContext = null) {
     else if (failCount) state = 'failed'
     else if (pausedCount) state = 'paused'
     else if (interruptedCount) state = 'interrupted'
-    node.dataset.state = state
+    if (node.dataset.state !== state) node.dataset.state = state
     title.classList.toggle('bui-shimmer-text', state === 'running')
 
-    if (!initialized) {
-      initialized = true
-      if (state === 'running' || state === 'approval') {
-        sawLive = true
-        liveStartMs = Date.now()
-      }
-    } else if (state === 'running' || state === 'approval') {
-      sawLive = true
-      if (!liveStartMs) liveStartMs = Date.now()
-    } else if (liveStartMs && !measuredMs) {
-      measuredMs = Math.max(1000, Date.now() - liveStartMs)
-    }
+    if (state === 'running') liveStartMs ||= Date.now()
+    else if (liveStartMs && !measuredMs) measuredMs = Date.now() - liveStartMs
 
-    if (state === 'running') {
-      if (!liveTickTimer) {
-        liveTickTimer = setInterval(() => {
-          if (node.dataset.state !== 'running') { stopLiveTick(); return }
-          const sec = Math.floor((Date.now() - liveStartMs) / 1000)
-          title.textContent = sec >= 1 ? `已思考 ${sec} 秒` : '正在思考'
-        }, 1000)
-      }
-    } else {
-      stopLiveTick()
-    }
-
-    const defaultCollapsed = uiContext?.isActivityCollapsed ? uiContext.isActivityCollapsed() : true
+    // The decision card owns the pending action. Keep the full trace one click away.
     if (manual === undefined) {
-      if (!defaultCollapsed) {
+      if (pendingApproval) {
         clearGroupFoldTimer()
         autoPeek = false
-      } else if (!sawLive) {
-        autoPeek = false
-      } else if (activeTool || liveThinking || pendingApproval) {
+      } else if (activeTool || liveThinking) {
         clearGroupFoldTimer()
         autoPeek = true
       } else if (autoPeek && !groupFoldTimer) {
@@ -1025,43 +917,25 @@ function activityGroupView(node, decide, uiContext = null) {
       ? [`共 ${tools.length} 次工具调用`, summarizeTools(tools), dur].filter(Boolean).join(' · ')
       : ''
 
-    let titleText = ''
-    let metaText = ''
-    if (state === 'approval') {
-      if (pendingApproval.name === 'ask_user') {
-        titleText = '思考中：等待你的回复'
-        metaText = toolTarget(pendingApproval).slice(0, 48)
-      } else {
-        const renderer = toolRenderer(pendingApproval.name)
-        const rawTarget = toolTarget(pendingApproval)
-        const shortTgt = rawTarget.includes('\\') || rawTarget.includes('/') ? rawTarget.split(/[\\/]/).pop() || rawTarget : rawTarget
-        titleText = `等待确认：${renderer.label || pendingApproval.name}`
-        metaText = shortTgt
-      }
-    } else if (state === 'running') {
-      const elapsedSec = liveStartMs ? Math.floor((Date.now() - liveStartMs) / 1000) : 0
-      titleText = elapsedSec >= 1 ? `已思考 ${elapsedSec} 秒` : '正在思考'
-      metaText = ''
-    } else {
-      const secText = formatThinkSeconds(effectiveMs)
-      if (state === 'failed') titleText = secText ? `思考了 ${secText}（${failCount} 项未完成）` : `完成思考（${failCount} 项未完成）`
-      else if (state === 'review') titleText = secText ? `思考了 ${secText}（${reviewCount} 项待核实）` : `完成思考（${reviewCount} 项待核实）`
-      else if (state === 'paused') titleText = '已暂停思考'
-      else if (state === 'interrupted') titleText = '已中断思考'
-      else titleText = secText ? `思考了 ${secText}` : '思考完成'
-      metaText = ''
+    let titleText
+    if (state === 'approval') titleText = '操作记录'
+    else if (state === 'running') titleText = activeTool ? '正在处理' : '正在思考'
+    else if (state === 'failed') titleText = failCount + ' 项操作未完成'
+    else if (state === 'review') titleText = reviewCount + ' 项操作待核实'
+    else if (state === 'paused') titleText = '已暂停'
+    else if (state === 'interrupted') titleText = '已中断'
+    else if (tools.length) titleText = '操作记录 · ' + tools.length + ' 项'
+    else {
+      const seconds = formatThinkSeconds(effectiveMs)
+      titleText = seconds ? '思考了 ' + seconds : '思考完成'
     }
 
-    title.textContent = titleText
-    meta.textContent = metaText
-    head.title = [titleText, expandedMetaText].filter(Boolean).join(' · ')
+    if (title.textContent !== titleText) title.textContent = titleText
+    const tip = [titleText, expandedMetaText].filter(Boolean).join(' · ')
+    if (head.title !== tip) head.title = tip
     applyOpen()
   }
-  update.destroy = () => {
-    clearGroupFoldTimer()
-    stopLiveTick()
-    for (const view of childViews.values()) view.update.destroy?.()
-  }
+  update.destroy = clearGroupFoldTimer
   return update
 }
 
@@ -1099,12 +973,12 @@ function taskView(card, open) {
     if (sig !== toolSig) {
       toolSig = sig
       tools.replaceChildren(...card.tools.map(t => {
-        const tag = el('span', '', t.name + ' · ' + (phase[t.state] || t.state))
+        const tag = el('span', '', (toolRenderer(t.name).label || t.name) + ' · ' + (phase[t.state] || t.state))
         tag.classList.toggle('active', active(t.state))
         return tag
       }))
     }
-    date.textContent = (card.scheduledAt ? '预定 · ' : '') + new Date(card.scheduledAt || card.time).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+    date.textContent = (card.scheduledAt ? '定时 · ' : '') + new Date(card.scheduledAt || card.time).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
     jump.setAttribute('aria-label', '进入任务 ' + card.title)
   }
   return { node, update }
@@ -1112,7 +986,7 @@ function taskView(card, open) {
 
 // Keep keyed disclosures across stream updates and page changes. An explicit
 // scroll anchor prevents growth at the other end from moving the reader.
-export function transcript(root, scroll, decide, uiContext = null) {
+export function transcript(root, scroll, uiContext = null) {
   const older = $('#older'), newer = $('#newer')
   const views = new Map()
   let session, timeline = new Timeline()
@@ -1123,6 +997,14 @@ export function transcript(root, scroll, decide, uiContext = null) {
     const entries = []
     for (const rows of items) {
       const kind = rows[0].kind
+      if (kind === 'tool' && rows[0].name === 'ask_user') {
+        if (rows[0].state === 'approval') continue
+        const details = answeredQuestion(rows[0])
+        if (details) {
+          entries.push({ kind: 'exchange', key: details })
+          continue
+        }
+      }
       if (kind === 'tool' || kind === 'thinking') {
         const prev = entries.at(-1)
         if (prev?.kind === 'assistant' && !prev.textRows) prev.activity.push(rows)
@@ -1155,43 +1037,35 @@ export function transcript(root, scroll, decide, uiContext = null) {
     let lastTime = 0
     for (const entry of entries) {
       if (!views.has(entry.key)) {
-        if (entry.kind === 'task') {
+        if (entry.kind === 'exchange') {
+          views.set(entry.key, exchangeView(entry.key))
+        } else if (entry.kind === 'task') {
           views.set(entry.key, taskView(entry.key, uiContext.openTask))
-        } else if (entry.kind === 'assistant') {
-          const node = el('article', 'text')
-          const update = messageView(node, { kind: 'text' }, host, uiContext, decide)
-          views.set(entry.key, { node, update, destroy: update.destroy })
         } else {
-          const row = entry.key
-          const node = el('article', row.kind)
-          const update = messageView(node, row, host, uiContext, decide)
+          const node = el('article', entry.kind === 'assistant' ? 'text' : entry.kind)
+          const update = messageView(node, entry.key, host, uiContext)
           views.set(entry.key, { node, update, destroy: update.destroy })
         }
       }
       const { node, update } = views.get(entry.key)
       if (node !== next) root.insertBefore(node, next)
       else next = next.nextSibling
+      if (entry.kind === 'exchange') continue
       if (entry.kind === 'task') {
         update()
-      } else if (entry.kind === 'assistant') {
-        const hasText = Boolean(entry.textRows?.[0]?.text)
-        const hasAct = entry.activity.some(r => !(r[0].kind === 'thinking' && !r[0].text && !r[0].live))
-        node.hidden = !hasText && !hasAct
-        const rawTime = entry.textRows?.[0]?.time || entry.activity[0]?.[0]?.time
-        const time = rawTime ? new Date(rawTime).getTime() : 0
-        node.firstChild.hidden = !time || (lastTime && time - lastTime < 300000)
-        if (time) lastTime = time
-        update(entry.textRows, entry.activity)
-      } else {
-        const row = entry.key
-        const time = new Date(row.time).getTime()
-        node.firstChild.hidden = !time || (lastTime && time - lastTime < 300000)
-        if (time) lastTime = time
-        update(entry.rows)
+        continue
       }
+      const assistant = entry.kind === 'assistant'
+      const rows = assistant ? entry.textRows : entry.rows
+      const rawTime = rows?.[0]?.time || entry.key.time || 0
+      const time = typeof rawTime === 'number' ? rawTime : Date.parse(rawTime)
+      const hideTime = !time || Boolean(lastTime && time - lastTime < 300000)
+      if (node.firstChild.hidden !== hideTime) node.firstChild.hidden = hideTime
+      if (time) lastTime = time
+      update(rows, entry.activity)
     }
-    older.hidden = timeline.start === 0
-    newer.hidden = timeline.end === timeline.items.length
+    older.toggleAttribute('hidden', timeline.start === 0)
+    newer.toggleAttribute('hidden', timeline.end === timeline.items.length)
   }
 
   function page(up) {

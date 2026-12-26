@@ -32,7 +32,9 @@
 
 ### Conversations and scheduled work
 
-The timeline brings together chat history, topic recall, background task cards and scheduled runs. Open a task to see its progress, review tool requests or add instructions. One-time and recurring schedules run while the server is online, even with the browser closed.
+Start in the main conversation. Use the history drawer (`Ctrl/Cmd+K`) to find another chat. The assistant's avatar shows when it is working, waiting for an answer or asking for approval. Open it to revisit topics, edit the assistant's profile or create a task. Choose **手动开始** for a task you will start with a message, or **定时执行** for a one-time or recurring schedule. Schedules run while the server is online, even with the browser closed.
+
+On a phone, short conversations sit just above the composer. Tap a message to copy it. When the assistant asks a question, choose an option or type your answer. Confirmed answers remain in the conversation and its Markdown export. Your unsent message stays separate. See the [chat guide](docs/web-chat.md) for shortcuts, permissions and memory controls.
 
 ### Interactive answers
 
@@ -50,7 +52,7 @@ Long-term memory lives in Markdown. After a turn, XGbot can capture preferences 
 
 ### Approvals and access
 
-Choose `default` or `strict` for each session. Review gated tool calls in the chat, reply to `ask_user` prompts and manage built-in and MCP connectors in the assistant panel. XGbot protects credential paths, screens shell commands and marks remote content as untrusted. Use `/audit` and `/audit/verify` to inspect and verify the hash-chained audit ledger.
+Review operations in the chat. Under **设置 → 操作权限**, choose when the assistant should ask for confirmation, manage rules and control access to local commands if the server offers them. The **连接** tab appears only for configured external apps. XGbot protects credential paths, screens shell commands and marks remote content as untrusted. Use `/audit` and `/audit/verify` to inspect and verify the hash-chained audit ledger.
 
 ---
 
@@ -96,9 +98,9 @@ New-Item -ItemType Directory -Force .xgbot | Out-Null
 Copy-Item config.example.toml .xgbot/config.toml
 ```
 
-To connect external MCP servers, copy [`mcp.example.toml`](mcp.example.toml) to `.xgbot/mcp.toml`, edit the trusted server definitions, pass `--mcp-config .xgbot/mcp.toml` and enable each connector in the assistant panel.
+Select a provider with `model_provider` and set the reasoning level with `thinking` in [`.xgbot/config.toml`](config.example.toml). Restart the server to use the updated configuration. The web chat has no model picker or credential editor. The existing `/providers` endpoints remain available to API clients.
 
-> Providers can also be switched, edited, or hot-reloaded at runtime from Settings → 模型配置 or via `/providers` endpoints across Anthropic Messages, OpenAI Responses, and OpenAI Completions streaming APIs. Plaintext keys are never exposed to the Web UI.
+To connect external MCP servers, copy [`mcp.example.toml`](mcp.example.toml) to `.xgbot/mcp.toml`, edit the trusted server definitions and pass `--mcp-config .xgbot/mcp.toml`. In the assistant panel, **连接** grants or revokes access for this workspace. Configure remote credentials and verify the service separately.
 
 ### 2. Build & Run
 
@@ -120,7 +122,7 @@ go build -o xgbot.exe ./cmd/xgbot
 .\xgbot.exe --port 3000
 ```
 
-Open the [workbench](http://127.0.0.1:3000/). Add `--enable-web-tools` to use DeepSeek web search and fetch with a configured key. To exercise approvals and interactive cards offline, run the [browser suite](#verification--testing) with its local model fixture.
+Open the [main chat](http://127.0.0.1:3000/). Add `--enable-web-tools` to use DeepSeek web search and fetch with a configured key. To exercise approvals and interactive cards offline, run the [browser suite](#verification--testing) with its local model fixture.
 
 #### Frontend development
 
@@ -232,7 +234,7 @@ If the response is lost, repeat the POST with the same key and body to retrieve 
 
 ## Verification & Testing
 
-The v2.1.0 test run passed 201 top-level Go tests (271 including subtests), 55 JavaScript tests, 25 browser checks and the three additional browser suites below. The browser tests use a local model fixture and require no provider API keys. Install dependencies first. Go's race detector requires a supported platform and a C compiler.
+The browser tests use a local model fixture and require no provider API keys. Install dependencies first. Go's race detector requires a supported platform and a C compiler. See the [performance report](docs/performance.md) for the Journal, message isolation and browser benchmarks.
 
 ```powershell
 # 1. Go static analysis & race-checked unit/integration tests
@@ -243,7 +245,7 @@ go test -race -count=1 ./...
 # 2. Native ES module frontend unit tests
 node --test web/*.test.mjs web/ui/*.test.mjs
 
-# 3. Full browser E2E & performance benchmark suite (25 checks: OpenBlocks, CSP, layout, memory, HITL, export)
+# 3. Browser E2E and performance checks for OpenBlocks, CSP, layout, memory, HITL, export and streaming
 go build -o xgbot.exe ./cmd/xgbot
 $env:CHROME_PATH = "C:\Program Files\Google\Chrome\Application\chrome.exe"
 uv run --with playwright python tests/browser/intelligent_ui_e2e_perf.py --bin .\xgbot.exe
@@ -252,6 +254,9 @@ uv run --with playwright python tests/browser/intelligent_ui_e2e_perf.py --bin .
 uv run --with playwright python tests/browser/intelligent_ui_e2e_perf.py --bin .\xgbot.exe --timeline-only
 uv run --with playwright python tests/browser/intelligent_ui_e2e_perf.py --bin .\xgbot.exe --schedule-only
 uv run --with playwright python tests/browser/intelligent_ui_e2e_perf.py --bin .\xgbot.exe --bot-only
+
+# 5. Measure chat streaming, chart startup and removal from a long memory list
+uv run --with playwright python tests/browser/intelligent_ui_e2e_perf.py --bin .\xgbot.exe --chat-bench --out-json chat-bench.json
 ```
 
 ---

@@ -1,24 +1,23 @@
 import { Conversation, canReconcile, canResume, readEvents, userText, active } from './events.mjs'
-import { $, el, button, icon } from './dom.mjs'
+import { $, el, button, icon, dissolve, erase, keyedList, motionAllowed, reveal, setText, toggleDrawer } from './dom.mjs'
 import { mountWorkspace } from './workspace.mjs'
 import { TaskFeed, taskLabels } from './timeline.mjs'
-import { toast, dismissToast, formatError, transcript, showRecovery, usageLabel, guardLabel } from './view.mjs'
+import { toast, dismissToast, formatError, transcript, showRecovery, usageLabel, guardLabel, buildWaveDots } from './view.mjs'
 import { createHitlDock, openReconcileModal } from './hitl.mjs'
-import { createSettingsModal, normalizePermMode, permissionModeMeta } from './settings.mjs'
+import { createSettingsModal, normalizePermMode } from './settings.mjs'
 import { createUIStateStore } from './ui/state.mjs'
 import { warmupOpenBlocksPool } from './ui/openblocks_pool.mjs'
 import * as openblocks from './vendor/openblocks/web.mjs'
 
 const input = $('#prompt'), send = $('#send'), scroll = $('#scroll'), dialog = $('dialog')
+const shell = $('#composerShell'), island = $('#islandState'), portrait = $('#portrait')
+const statusEl = $('#status'), statusDetail = el('span')
+statusEl.append(buildWaveDots(), statusDetail)
+const states = {
+  idle: '', asking: '等待回复', checking: '等待确认', paused: '正在暂停',
+  writing: '正在回答', working: '正在处理', thinking: '正在思考',
+}
 
-let collapseActivity = (() => {
-  try { return localStorage.getItem('xgbot.collapseActivity') !== 'false' }
-  catch { return true }
-})()
-let enableUiPref = (() => {
-  try { return localStorage.getItem('xgbot.enableUi') !== 'false' }
-  catch { return true }
-})()
 let advancedUiPref = (() => {
   try { return localStorage.getItem('xgbot.advancedUi') !== 'false' }
   catch { return true }
@@ -33,10 +32,10 @@ const pending = new Map()
 const feed = new TaskFeed()
 const drafts = new Map()
 let board, topicIndex = { topics: [], pending: 0 }, selectedTopic, draftKey, refreshSeq = 0
-let sessions = [], health = {}, providerState = null, level
-let current, pinned = true, creating = false, lastSessionsSig = ''
-let frame, waitingSince, activePopover = null
-let attachments = [] // { id, name, kind: 'text'|'image', size, text?, previewUrl? }
+let sessions = [], health = {}
+let current, pinned = true, creating = false
+let frame, activePopover = null
+let attachments = []
 
 const mainChat = () => !!board && current?.id === board.chatSessionId
 const focusedTask = () => board?.tasks.find(t => t.sessionId === current?.id)
@@ -71,43 +70,23 @@ async function request(url, body, key, method, keepalive = false) {
 
 for (const node of document.querySelectorAll('[data-icon]')) {
   node.prepend(icon(node.dataset.icon))
-  if (node.ariaLabel && !node.dataset.tip && !node.title) node.title = node.ariaLabel
-}
-
-function buildSegmented(items, currentValue, onChange) {
-  const wrap = el('div', 'buiSegmented')
-  for (const item of items) {
-    const b = button(item.label, () => onChange(item.id), 'buiSegItem' + (item.id === currentValue ? ' active' : ''))
-    b.type = 'button'
-    wrap.append(b)
-  }
-  return wrap
-}
-
-function buildSwitch(checked, onToggle, label) {
-  const btn = el('button', 'buiSwitch')
-  btn.type = 'button'
-  btn.setAttribute('role', 'switch')
-  btn.setAttribute('aria-checked', String(checked))
-  btn.setAttribute('aria-label', label)
-  const thumb = el('span', 'buiSwitchThumb')
-  thumb.append(el('i'))
-  btn.append(thumb)
-  btn.onclick = () => onToggle(!checked)
-  return btn
+  if (node.ariaLabel && !node.title) node.title = node.ariaLabel
 }
 
 function modal(name, ...nodes) {
   closePopovers()
   dialog.classList.remove('settingsModal')
+  $('#settingsBack').hidden = true
   $('dialog h2').textContent = name
   $('#dialogBody').replaceChildren(...nodes)
   dialog.showModal()
 }
-$('dialog .icon').onclick = () => dialog.close()
+$('#closeDialog').onclick = () => dialog.close()
 dialog.onclose = () => {
   if (!dialog.open) {
+    if (dialog.contains($('#toast'))) dismissToast()
     dialog.classList.remove('settingsModal')
+    $('#settingsBack').hidden = true
     $('#dialogBody').replaceChildren()
   }
 }
@@ -122,15 +101,16 @@ function closePopovers() {
   const { panel, trigger } = activePopover
   activePopover = null
   trigger?.setAttribute('aria-expanded', 'false')
-  if (panel) {
-    panel.dataset.state = 'exiting'
-    setTimeout(() => {
-      if (panel.dataset.state === 'exiting') {
-        panel.hidden = true
-        delete panel.dataset.state
-      }
-    }, 150)
+  if (panel.contains(document.activeElement)) trigger.focus({ preventScroll: true })
+  panel.inert = true
+  panel.dataset.state = 'exiting'
+  const finish = () => {
+    if (panel.dataset.state !== 'exiting') return
+    panel.hidden = true
+    delete panel.dataset.state
   }
+  if (motionAllowed()) Promise.allSettled(panel.getAnimations().map(a => a.finished)).then(finish)
+  else finish()
 }
 
 function togglePopover(panel, trigger) {
@@ -141,6 +121,7 @@ function togglePopover(panel, trigger) {
   }
   closePopovers()
   panel.dataset.placement = 'bottom'
+  panel.inert = false
   panel.hidden = false
   panel.dataset.state = 'entering'
   trigger?.setAttribute('aria-expanded', 'true')
@@ -208,18 +189,18 @@ function askFromUi(text) {
   $('#composer').requestSubmit()
 }
 
-const render = transcript($('#messages'), scroll, decide, {
+const render = transcript($('#messages'), scroll, {
   openblocks,
   onDraft: fillDraftFromUi,
   onAsk: askFromUi,
   onDocument: (title, text) => workspace.preview(title, text),
   openTask: id => openSession(id),
-  isActivityCollapsed: () => collapseActivity,
   isAdvancedUiEnabled: () => advancedUiPref,
 })
 
 const hitl = createHitlDock({
   decide,
+  updateSend,
   onReconcile: s => openReconcileModal(s, {
     modal,
     dialog,
@@ -228,55 +209,40 @@ const hitl = createHitlDock({
   }),
 })
 
-function syncProviderSnapshot(snap) {
-  if (!snap) return
-  providerState = snap
-  health.provider = snap.activeProvider
-  health.model = snap.activeModel
-  health.api = snap.activeApi
-  health.base_url = snap.activeBaseUrl
-  health.active_provider_id = snap.activeId
-  controls()
-  request('/health').then(h => {
-    health = h
-    controls()
-  }).catch(() => {})
-}
-
-async function setPermissionMode(nextId, onDone) {
-  const canonical = normalizePermMode(nextId)
-  permissionMode = canonical
-  try { localStorage.setItem('xgbot.permissionMode', canonical) } catch { /* ignore */ }
+async function setPermissionMode(nextId) {
+  let canonical = normalizePermMode(nextId)
   const s = current
   if (s?.id) {
-    try {
-      const res = await request(path(s) + '/permission-mode', { permissionMode: canonical }, undefined, 'PUT')
-      s.permissionMode = normalizePermMode(res.permissionMode || canonical)
-    } catch (e) {
-      toast(e.message)
-      return
-    }
+    const res = await request(path(s) + '/permission-mode', { permissionMode: canonical }, undefined, 'PUT')
+    canonical = normalizePermMode(res.permissionMode || canonical)
+    s.permissionMode = canonical
   }
+  permissionMode = canonical
+  try { localStorage.setItem('xgbot.permissionMode', canonical) } catch { /* ignore */ }
   controls()
-  onDone?.()
-  toast(`确认偏好已切换为「${permissionModeMeta(canonical).label}」`)
+  return canonical
+}
+
+function focusHistory() {
+  const target = matchMedia('(pointer: coarse)').matches ? $('#sidebar .fold') : $('#historySearch')
+  target.focus({ preventScroll: true })
 }
 
 function sidebar(open) {
   if (open && smallScreen.matches) workspace.profile(false)
-  document.body.classList.toggle('drawer', open)
+  toggleDrawer('drawer', open)
+  if (!open && $('#sidebar').contains(document.activeElement)) $('#chatToggle').focus({ preventScroll: true })
   $('#sidebar').inert = !open
   $('#chatToggle').setAttribute('aria-expanded', String(open))
   if (open) {
     dismissToast()
-    $('#historySearch').focus()
+    sessionList()
+    focusHistory()
   }
 }
 
-let openSettings
 const workspace = mountWorkspace({
   modal,
-  openSettings: tab => openSettings(tab),
   closePopovers,
   sidebar,
   sessionBucket,
@@ -290,58 +256,43 @@ const workspace = mountWorkspace({
   },
   state: () => ({
     current,
-    health,
     board,
     topicIndex,
     pending,
     cards: feed.cards,
-    permission: permissionModeMeta(current?.permissionMode || permissionMode),
   }),
-  buildSegmented,
 })
 
-openSettings = createSettingsModal({
+const openSettings = createSettingsModal({
   dialog,
   request,
   workspace,
-  buildSegmented,
-  buildSwitch,
   getState: () => ({
     current,
     health,
-    providerState,
     permissionMode,
-    level,
-    collapseActivity,
-    enableUiPref,
     advancedUiPref,
   }),
   onPermissionChange: setPermissionMode,
-  onProvidersChanged: syncProviderSnapshot,
-  onPrefsChange: patch => {
-    if ('level' in patch) level = patch.level
-    if ('collapseActivity' in patch) {
-      collapseActivity = patch.collapseActivity
-      try { localStorage.setItem('xgbot.collapseActivity', String(collapseActivity)) } catch {}
-      render.sync(current, pinned)
-    }
-    if ('enableUiPref' in patch) {
-      enableUiPref = patch.enableUiPref
-      try { localStorage.setItem('xgbot.enableUi', String(enableUiPref)) } catch {}
-    }
-    if ('advancedUiPref' in patch) {
-      advancedUiPref = patch.advancedUiPref
-      try { localStorage.setItem('xgbot.advancedUi', String(advancedUiPref)) } catch {}
-      paint()
-    }
+  onChartsChange: enabled => {
+    advancedUiPref = enabled
+    try { localStorage.setItem('xgbot.advancedUi', String(enabled)) }
+    catch { toast('这个选择只在本次打开的页面生效') }
+    paint()
   },
 })
 
 $('#shade').onclick = () => { sidebar(false); workspace.profile(false) }
 $('#sidebar .fold').onclick = () => sidebar(false)
 $('#chatToggle').onclick = () => sidebar($('#sidebar').inert)
-$('#historySearch').oninput = () => sessionList($('#sessions'))
-smallScreen.onchange = () => sidebar(false)
+$('#historySearch').oninput = sessionList
+$('#historySearch').onkeydown = e => {
+  if (e.key === 'Enter' && !e.isComposing) $('#sessions .session')?.click()
+}
+smallScreen.onchange = () => {
+  sidebar(false)
+  if (smallScreen.matches && stagedTurn) bottom()
+}
 
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
@@ -352,7 +303,7 @@ document.addEventListener('keydown', e => {
       return
     }
     if (dialog.open) return
-    if (!$('#sidebar').inert) sidebar(false)
+    if (!$('#sidebar').inert && !$('#profile').contains(document.activeElement)) sidebar(false)
     else workspace.profile(false)
   }
   if ((e.ctrlKey || e.metaKey) && !dialog.open && e.key === ',') {
@@ -363,7 +314,9 @@ document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'k' && !dialog.open) {
     e.preventDefault()
     closePopovers()
-    $('#search').click()
+    sidebar(true)
+    $('#historySearch').focus()
+    $('#historySearch').select()
   }
   if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 's' && !dialog.open) {
     e.preventDefault()
@@ -372,23 +325,41 @@ document.addEventListener('keydown', e => {
   }
 })
 
-function confirmDeleteSession(item) {
+function confirmDeleteSession(item, row) {
   const name = nameOf(item)
   const box = el('div', 'confirmDelete')
   box.append(el('p', '', `确定永久删除会话「${name}」及其执行记录？此操作不可撤销。`))
   const actions = el('div', 'actions')
   actions.append(
     button('取消', () => dialog.close()),
-    button('删除会话', async () => {
+    button('删除会话', async e => {
+      const confirm = e.currentTarget
+      confirm.disabled = true
+      confirm.ariaBusy = 'true'
+      const remove = row.querySelector('.sessionDel')
+      remove.disabled = true
       try {
         await request('/sessions/' + encodeURIComponent(item.id), undefined, undefined, 'DELETE')
+        if (box.isConnected) dialog.close()
+        sessions = sessions.filter(s => s.id !== item.id)
         drafts.delete(item.id)
         pending.delete(item.id)
-        dialog.close()
-        if (current?.id === item.id) start()
-        await refresh()
+        await erase(row)
+        if (current?.id === item.id) {
+          input.value = ''
+          clearAttachments()
+          start()
+        } else {
+          sessionList()
+          if (!$('#sidebar').inert && document.activeElement === document.body) focusHistory()
+        }
         toast('会话已删除')
-      } catch (e) { toast(e.message) }
+        refresh()
+      } catch (e) {
+        remove.disabled = confirm.disabled = false
+        confirm.ariaBusy = 'false'
+        toast(e.message)
+      }
     }, 'danger'),
   )
   box.append(actions)
@@ -405,58 +376,53 @@ function sessionBucket(modified) {
   return '更早'
 }
 
-function sessionList(root, query = '', allowDelete = root.id === 'sessions') {
-  const isSidebar = root.id === 'sessions'
-  if (isSidebar) {
-    query = $('#historySearch').value.trim()
-    workspace.update()
-    const sig = query + '|' + sessions.map(s => `${s.id}:${s.modified}:${nameOf(s)}:${pending.has(s.id) ? 1 : 0}`).join('|') + '||' + (current?.id || '')
-    if (sig === lastSessionsSig) return
-    lastSessionsSig = sig
-  }
-  root.replaceChildren()
-  const filtered = sessions.filter(item =>
-    [nameOf(item), userText(item.firstMessage || '')].some(text => text.toLowerCase().includes(query.toLowerCase())))
-  let activeBucket = ''
-  for (const item of filtered) {
-    if (isSidebar && !query) {
-      const bucket = sessionBucket(item.modified)
-      if (bucket !== activeBucket) {
-        activeBucket = bucket
-        root.append(el('div', 'sessionGroupLabel', bucket))
+const drawSessions = keyedList($('#sessions'))
+function sessionList() {
+  workspace.update()
+  $('#newChat').toggleAttribute('hidden', mainChat())
+  if ($('#sidebar').inert) return
+  const query = $('#historySearch').value.trim().toLowerCase()
+  drawSessions(place => {
+    let group = '', found = false
+    for (const item of sessions) {
+      const name = nameOf(item)
+      const preview = query && item.firstMessage !== '(no messages)' ? userText(item.firstMessage || '') : ''
+      if (query && !name.toLowerCase().includes(query) && !preview.toLowerCase().includes(query)) continue
+      found = true
+      if (!query) {
+        const bucket = sessionBucket(item.modified)
+        if (group !== bucket) {
+          group = bucket
+          place('day/' + bucket, [], () => el('div', 'sessionGroupLabel', bucket))
+        }
       }
+      const selected = item.id === current?.id, running = pending.has(item.id)
+      const main = item.id === board?.chatSessionId
+      const snippet = preview !== name ? preview.slice(0, 120) : ''
+      place(item.id, [name, snippet, running, selected, main], () => {
+        const b = button('', () => {
+          if (smallScreen.matches) sidebar(false)
+          openSession(item.id)
+        }, 'session')
+        b.append(el('span', '', name))
+        if (running) b.append(el('small', 'runningTag', '进行中'))
+        if (snippet) b.append(el('span', 'snippet', snippet))
+        b.classList.toggle('selected', selected)
+        b.title = name
+        if (main) return b
+        const row = el('div', 'sessionRow')
+        const del = button('', () => confirmDeleteSession(item, row), 'icon sessionDel', 'trash')
+        del.ariaLabel = del.title = '删除会话'
+        row.append(b, del)
+        return row
+      })
     }
-    const name = nameOf(item)
-    const b = button('', () => {
-      closePopovers()
-      if (dialog.open) dialog.close()
-      openSession(item.id)
-    }, 'session')
-    const time = new Date(item.modified)
-    const days = Math.floor((Date.now() - time) / 86400000)
-    const label = days > 0 ? days + ' 天' : time.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-    b.append(el('span', '', name), el('small', pending.has(item.id) ? 'runningTag' : '', pending.has(item.id) ? '运行中' : label))
-    if (!isSidebar && item.firstMessage && item.firstMessage !== '(no messages)') {
-      const snippet = userText(item.firstMessage)
-      if (snippet && snippet !== name) b.append(el('span', 'snippet', snippet.slice(0, 120)))
-    }
-    b.classList.toggle('selected', item.id === current?.id)
-    b.title = name
-    if (allowDelete && item.id !== board?.chatSessionId) {
-      const row = el('div', 'sessionRow')
-      const del = button('', e => { e.stopPropagation(); confirmDeleteSession(item) }, 'icon sessionDel', 'trash')
-      del.ariaLabel = del.title = '删除会话'
-      row.append(b, del)
-      root.append(row)
-    } else {
-      root.append(b)
-    }
-  }
-  if (!filtered.length) {
-    const empty = el('div', 'empty', query ? '没有匹配的会话' : '无近期聊天')
-    empty.prepend(icon(query ? 'search' : 'chat'))
-    root.append(empty)
-  }
+    if (!found) place('empty', [!!query], () => {
+      const empty = el('div', 'empty', query ? '没有匹配的会话' : '无近期聊天')
+      empty.prepend(icon(query ? 'search' : 'chat'))
+      return empty
+    })
+  })
 }
 
 let topicSeq = 0
@@ -489,7 +455,7 @@ async function refresh(withTopics = false) {
       })
     const [list, timeline, schedules, bot] = await Promise.all([
       request('/sessions'), fetchTimeline(),
-      request('/schedules').catch(e => { toast('预定任务刷新失败，' + e.message); return null }),
+      request('/schedules').catch(e => { toast('定时任务刷新失败，' + e.message); return null }),
       request('/bot').catch(e => { toast('助手资料加载失败，' + e.message); return null }),
     ])
     if (withTopics) await refreshTopics()
@@ -512,8 +478,7 @@ async function refresh(withTopics = false) {
       pending.set(s.id, s)
       sync(s)
     }
-    lastSessionsSig = ''
-    sessionList($('#sessions'))
+    sessionList()
     paint()
   } catch (e) { toast(e.message) }
 }
@@ -522,30 +487,24 @@ document.addEventListener('visibilitychange', () => {
   if (board && !document.hidden) refresh(true)
 })
 
-$('#account').onclick = () => togglePopover($('#accountMenu'), $('#account'))
+$('#account').onclick = e => {
+  if (togglePopover($('#accountMenu'), $('#account'))) {
+    $('#exportMenu').hidden = !workspace.canExport()
+    if (!e.detail) $('#accountMenu button:not([hidden])').focus()
+  }
+}
+$('#accountMenu').onkeydown = e => {
+  if (e.key === 'Tab') return closePopovers()
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return
+  e.preventDefault()
+  const items = [...e.currentTarget.querySelectorAll('button:not([hidden])')]
+  const index = items.indexOf(document.activeElement)
+  const next = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1
+    : (index + (e.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length
+  items[next].focus()
+}
 $('#settings').onclick = () => { closePopovers(); openSettings('general') }
 $('#menuMemory').onclick = () => { closePopovers(); openSettings('memory') }
-$('#search').onclick = () => {
-  const search = el('input')
-  search.placeholder = '搜索聊天标题或首条消息'
-  search.type = 'search'
-  const list = el('div', 'searchResultsList')
-  const box = el('div', 'searchBox')
-  const label = el('div', 'searchLabel')
-  box.append(icon('search'), search)
-  search.oninput = () => {
-    const query = search.value.trim()
-    label.textContent = query ? '匹配的聊天' : '最近访问'
-    sessionList(list, query, false)
-  }
-  search.onkeydown = e => {
-    if (e.key === 'Enter' && !e.isComposing) list.querySelector('button')?.click()
-  }
-  search.oninput()
-  modal('搜索会话', box, label, list)
-  search.focus()
-}
-
 for (const btn of document.querySelectorAll('.suggestItem')) {
   btn.onclick = () => {
     const prompt = btn.dataset.prompt
@@ -556,7 +515,6 @@ for (const btn of document.querySelectorAll('.suggestItem')) {
   }
 }
 
-// Minimal file & image attachment chips
 function renderAttachments() {
   const bar = $('#attachments')
   if (!bar) return
@@ -564,18 +522,10 @@ function renderAttachments() {
   bar.hidden = attachments.length === 0
   for (const att of attachments) {
     const chip = el('div', 'attachChip')
-    if (att.kind === 'image' && att.previewUrl) {
-      const img = el('img', 'attachThumb')
-      img.src = att.previewUrl
-      img.alt = att.name
-      chip.append(img)
-    } else {
-      chip.append(icon('file'))
-    }
-    chip.append(el('span', 'attachName', att.name))
+    chip.append(icon('file'), el('span', 'attachName', att.name))
     const rm = button('', () => {
-      if (att.previewUrl) URL.revokeObjectURL(att.previewUrl)
-      attachments = attachments.filter(a => a.id !== att.id)
+      dissolve(rm)
+      attachments = attachments.filter(a => a !== att)
       renderAttachments()
       controls()
     }, 'icon attachRemove', 'x')
@@ -587,49 +537,34 @@ function renderAttachments() {
 }
 
 function clearAttachments() {
-  for (const att of attachments) {
-    if (att.previewUrl) URL.revokeObjectURL(att.previewUrl)
-  }
   attachments = []
   renderAttachments()
 }
 
 function composeOutgoingMessage(rawText) {
-  const parts = []
-  for (const att of attachments) {
-    if (att.kind === 'text') {
-      parts.push(`[附件: ${att.name}]\n\`\`\`\n${att.text}\n\`\`\``)
-    } else {
-      parts.push(`[图片附件: ${att.name} (${Math.max(1, Math.round(att.size / 1024))} KB)]`)
-    }
-  }
+  const parts = attachments.map(att => `[附件: ${att.name}]\n\`\`\`\n${att.text}\n\`\`\``)
   if (rawText) parts.push(rawText)
   return parts.join('\n\n')
 }
 
 $('#attach').onclick = () => $('#file').click()
 $('#file').onchange = async e => {
+  const owner = attachments
   const files = [...(e.target.files || [])]
   e.target.value = ''
   if (!files.length) return
-  for (const file of files.slice(0, 6)) {
-    if (file.type.startsWith('image/')) {
-      if (file.size > 10 * 1024 * 1024) { toast(`图片「${file.name}」超过 10 MB 限制`); continue }
-      attachments.push({
-        id: crypto.randomUUID(),
-        name: file.name,
-        kind: 'image',
-        size: file.size,
-        previewUrl: URL.createObjectURL(file),
-      })
-    } else {
-      if (file.size > 200 * 1024) { toast(`文件「${file.name}」超过 200 KB 限制`); continue }
-      try {
-        const text = await file.text()
-        if (text.includes('\0')) { toast(`「${file.name}」不是可读文本文件`); continue }
-        attachments.push({ id: crypto.randomUUID(), name: file.name, kind: 'text', size: file.size, text })
-      } catch { toast(`无法读取「${file.name}」`) }
-    }
+  const limit = 6 - owner.length
+  if (files.length > limit) toast('每条消息最多添加 6 个文本文件')
+  for (const file of files.slice(0, limit)) {
+    if (file.type.startsWith('image/')) { toast('目前只能添加文本文件'); continue }
+    if (file.size > 200 * 1024) { toast(`文件「${file.name}」超过 200 KB 限制`); continue }
+    try {
+      const data = await file.arrayBuffer()
+      if (owner !== attachments) return
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(data)
+      if (text.includes('\0')) { toast(`「${file.name}」不是可读文本文件`); continue }
+      attachments.push({ name: file.name, text })
+    } catch { toast(`无法读取「${file.name}」，请添加 UTF-8 文本文件`) }
   }
   renderAttachments()
   controls()
@@ -666,6 +601,7 @@ function updateStageSpacer() {
   sp.style.height = needed + 'px'
 }
 function stageLatestTurn() {
+  if (smallScreen.matches) return bottom()
   const users = $('#messages')?.querySelectorAll(':scope > article.user')
   const userEl = users?.length ? users[users.length - 1] : null
   if (!userEl) return bottom()
@@ -690,18 +626,14 @@ function syncScrollNav() {
   const btn = $('#bottom')
   if (!atBottom) {
     setBottomDir('down')
-    btn.hidden = false
+    btn.toggleAttribute('hidden', false)
   } else {
     const lastAns = render.lastAnswerNode()
     const scrollRect = scroll.getBoundingClientRect()
     const ansRect = lastAns ? lastAns.getBoundingClientRect() : null
     const topOffscreen = Boolean(ansRect && ansRect.top < scrollRect.top + 72 && effectiveScrollHeight > scroll.clientHeight + 80)
-    if (topOffscreen) {
-      setBottomDir('up')
-      btn.hidden = false
-    } else {
-      btn.hidden = true
-    }
+    if (topOffscreen) setBottomDir('up')
+    btn.toggleAttribute('hidden', !topOffscreen)
   }
 }
 
@@ -735,6 +667,15 @@ $('#messages').onclick = e => {
   if (e.target.closest('.line[aria-expanded=true], .activity-head[aria-expanded=true], summary')) {
     requestAnimationFrame(syncScrollNav)
   }
+  // Reveal the existing copy action at the tap, even within a screenful of text.
+  if (!smallScreen.matches || !getSelection()?.isCollapsed ||
+      e.target.closest('a,button,summary,input,textarea,select,label,pre,.xg-ob-root')) return
+  const wrap = e.target.closest('.messageWrap')
+  const copy = wrap?.closest('article')?.querySelector('.meta button')
+  if (!copy) return
+  const y = Math.max(scroll.getBoundingClientRect().top + 6, e.clientY - 56)
+  copy.parentElement.style.top = y - wrap.getBoundingClientRect().top + 'px'
+  copy.focus({ preventScroll: true })
 }
 scroll.onscroll = () => {
   render.onScroll()
@@ -757,54 +698,70 @@ const pinObserver = new ResizeObserver(() => {
 pinObserver.observe($('#chat'))
 pinObserver.observe(scroll)
 
-function controls() {
-  const { busy, loading, chat, stopping } = current
-  const hasPayload = Boolean(input.value.trim() || attachments.length)
+function updateSend() {
+  const { busy, sending } = current
+  const answer = hitl.reply?.field
+  const hasPayload = answer ? !!answer.value.trim() : !!(input.value.trim() || attachments.length)
   const showStop = busy && !hasPayload
   const action = showStop ? 'stop' : 'up'
   if (!send.firstChild.classList.contains(action)) send.replaceChildren(icon(action))
-  send.ariaLabel = send.title = showStop ? '停止生成' : busy ? '补充指令' : '发送消息'
+  const label = showStop ? '停止生成' : answer ? '发送回答' : busy ? '补充指令' : '发送消息'
+  if (send.title !== label) send.ariaLabel = send.title = label
+  const disabled = input.disabled || !!answer?.disabled || (!showStop && (sending || !hasPayload))
+  if (send.disabled !== disabled) send.disabled = disabled
+}
+
+const pendingApprovals = chat => chat.rows.filter(r => r.kind === 'tool' && r.state === 'approval')
+
+function controls(approvals = pendingApprovals(current.chat)) {
+  const { busy, loading, chat, stopping } = current
   const correcting = !busy && chat.run?.endReason === 'loop_guard' && canResume(chat.run)
   const isBlocked = !busy && blocked(chat) && !correcting
-  input.disabled = !!(loading || current.unavailable || creating || stopping || isBlocked)
-  $('#attach').disabled = input.disabled
-  send.disabled = !!(loading || current.unavailable || creating || stopping || (!showStop && (current.sending || !hasPayload || isBlocked)))
-  $('#resume').disabled = !!current.sending
-  const pendingAsk = chat.rows.some(r => r.kind === 'tool' && r.state === 'approval' && r.name === 'ask_user')
-  input.placeholder = correcting ? '输入新指令，回车继续当前任务'
-    : pendingAsk ? '可在上方卡片中直接选择或回复'
-    : isBlocked ? (chat.run?.needsReview?.length ? '有工具结果待核实，请先点击上方「核实并继续」'
+  input.toggleAttribute('disabled', !!(loading || current.unavailable || creating || stopping || isBlocked))
+  $('#attach').toggleAttribute('disabled', input.disabled)
+  updateSend()
+  $('#resume').toggleAttribute('disabled', !!current.sending)
+  const placeholder = correcting ? '输入新指令，回车继续当前任务'
+    : isBlocked ? (chat.run?.needsReview?.length ? '核实后可以继续聊天'
       : chat.run?.status === 'incomplete' ? '回答已截断，请点击上方「继续生成」或「重新生成这一步」'
       : '当前任务已中断，请点击上方按钮继续')
-    : busy ? '补充指令，回车自动排队…' : '消息'
-  $('#composerShell')?.classList.toggle('is-streaming', Boolean(busy && !chat.rows.some(r => r.kind === 'tool' && r.state === 'approval')))
+    : busy ? '补充指令，回车自动排队…' : '想聊点什么？'
+  if (input.placeholder !== placeholder) input.placeholder = placeholder
+  shell.classList.toggle('is-streaming', Boolean(busy && !approvals.length && !stopping && !chat.run?.retry))
   workspace.update()
 }
 
+const autoSize = CSS.supports('field-sizing', 'content')
 input.oninput = () => {
-  input.style.height = 'auto'
-  if (input.value) input.style.height = input.scrollHeight + 'px'
-  controls()
+  if (current.enableUi && !current.busy && input.value) warmupOpenBlocksPool()
+  if (!autoSize) {
+    input.style.height = 'auto'
+    if (input.value) input.style.height = input.scrollHeight + 'px'
+  }
+  updateSend()
 }
-input.onkeydown = e => {
+$('#composer').onkeydown = e => {
+  if (e.target.tagName !== 'TEXTAREA') return
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
     e.preventDefault()
+    if (hitl.reply && !e.target.value.trim()) return
     $('#composer').requestSubmit()
   }
 }
 
-function taskContext() {
-  const task = focusedTask()
+function taskContext(task) {
   const topic = mainChat() && selectedTopic
-  $('#new').hidden = mainChat()
-  $('#scopeBar').hidden = !task && !topic
-  $('#scopeKind').textContent = task ? '任务' : '主题'
-  $('#scopeName').textContent = task?.title || topic?.title || ''
-  $('#showBrief').hidden = !task?.topicId
-  $('#clearScope').disabled = !!topic && current.busy
+  $('#new').toggleAttribute('hidden', mainChat())
+  $('#scopeBar').toggleAttribute('hidden', !task && !topic)
+  if (task || topic) {
+    setText($('#scopeKind'), task ? '任务' : '主题')
+    setText($('#scopeName'), task?.title || topic?.title || '')
+    $('#showBrief').toggleAttribute('hidden', !task?.topicId)
+    $('#clearScope').toggleAttribute('disabled', !!(topic && current.busy))
+  }
   const siblings = [...feed.cards.values()].filter(c => (c.live || c.status === 'review') && c.id !== task?.id)
   const strip = $('#parallel')
-  strip.hidden = !siblings.length || (!task && !mainChat())
+  strip.toggleAttribute('hidden', !siblings.length || (!task && !mainChat()))
   const sig = siblings.map(c => [c.id, c.status, c.step, c.title].join(':')).join('|')
   if (sig !== strip.dataset.sig) {
     strip.dataset.sig = sig
@@ -833,66 +790,59 @@ function paint() {
   const merged = feed.merge(mainChat() ? rows : [], board?.tasks || [], pending)
   const visible = mainChat() ? merged : rows
   render.sync(current, pinned, visible)
-  taskContext()
-  showRecovery(chat)
-  hitl.render(current)
   const task = focusedTask()
+  taskContext(task)
+  showRecovery(chat)
+  const approvals = pendingApprovals(chat)
+  hitl.render(current, approvals)
   const blank = !busy && !loading && !visible.length && !chat.error && !run
   const isEmpty = blank && !task
-  $('#taskStart').hidden = !blank || !task
-  $('#taskStart h2').textContent = task?.title || ''
+  $('#taskStart').toggleAttribute('hidden', !blank || !task)
+  if (blank && task) setText($('#taskStart h2'), task.title)
   $('main')?.classList.toggle('is-empty', isEmpty)
-  $('#welcome').hidden = !isEmpty
-  $('#welcomeSuggestions').hidden = !isEmpty
-  const waiting = loading || stopping || run?.pauseRequested || run?.retry || (busy && !chat.blocks.some(r => r.live)
-    && !Array.from(chat.calls.values()).some(r => active(r.state)))
-  if (waiting && !waitingSince) waitingSince = Date.now()
-  if (!waiting) waitingSince = null
-  $('#status').hidden = !waiting
-  if (waiting) updateStatus()
-  const notice = $('#notice')
-  notice.hidden = !!(busy || (!chat.error && !blocked(chat) && !canResume(run)))
+  $('#welcome').toggleAttribute('hidden', !isEmpty)
+  const live = busy && chat.blocks.find(r => r.live)
+  const running = busy && !live && Array.from(chat.calls.values()).some(r => active(r.state))
+  const waiting = !approvals.length && (loading || stopping || run?.pauseRequested || run?.retry || (busy && !live && !running))
+  const mood = stopping ? 'paused' : !busy ? 'idle'
+    : approvals.length ? (approvals[0].name === 'ask_user' ? 'asking' : 'checking')
+    : run?.retry || run?.pauseRequested ? 'paused'
+    : live?.kind === 'text' ? 'writing' : running ? 'working' : 'thinking'
+  if (portrait.dataset.mood !== mood) portrait.dataset.mood = mood
+  setText(island, stopping ? '正在停止' : run?.retry && busy ? '等待重试' : states[mood])
+  statusEl.toggleAttribute('hidden', !waiting)
+  if (waiting) {
+    const retry = run?.retry
+    setText(statusDetail, loading ? '正在载入聊天'
+      : run?.pauseRequested ? '正在等待已启动的操作完成'
+      : retry ? `请求失败${retry.status ? ` (HTTP ${retry.status})` : ''}，等待第 ${retry.attempt} 次重试` : '')
+  }
+  showNotice(chat, busy)
+  controls(approvals)
+  syncScrollNav()
+}
+
+function showNotice(chat, busy) {
+  const { run } = chat
+  const hide = !!busy || canReconcile(run) || (!chat.error && !blocked(chat) && !canResume(run))
+  $('#notice').toggleAttribute('hidden', hide)
+  if (hide) return
   const review = run?.needsReview?.length
   const truncated = run?.status === 'incomplete'
   const partial = run?.status === 'failed' && run.stopReason === 'error'
     && chat.outputs.some(o => o.turn === run.turn && o.step === run.step && o.attempt === run.attempt && o.status === 'failed')
-  const reason = review ? '工具结果待核实，请先核实外部副作用后再恢复继续。'
+  const reason = review ? '上次操作的结果还不确定，请先核实。'
     : truncated ? '回答已达到输出上限。可以接着写，或用相同输入重新生成这一步。'
     : run?.status === 'paused' ? pauseLabel(run)
     : run?.status === 'aborted' ? '已停止生成' : '任务中断'
   const cleanError = formatError(chat.error)
-  $('#notice div').textContent = review ? reason : partial
+  setText($('#notice div'), review ? reason : partial
     ? '中断前的回答已单独保留。继续时会使用原输入重新生成这一步。' + (cleanError ? ' ' + cleanError : '')
-    : (cleanError || reason)
-  $('#resume').hidden = !canResume(run)
-  $('#resume').lastChild.textContent = truncated ? '继续生成' : partial ? '重新生成这一步' : '从断点继续'
-  $('#reconcile').hidden = !canReconcile(run)
-  $('#regenerate').hidden = !truncated || !canResume(run)
-  controls()
-  syncScrollNav()
+    : (cleanError || reason))
+  $('#resume').toggleAttribute('hidden', !canResume(run))
+  setText($('#resume').lastChild, truncated ? '继续生成' : partial ? '重新生成这一步' : '从断点继续')
+  $('#regenerate').toggleAttribute('hidden', !truncated || !canResume(run))
 }
-
-function updateStatus() {
-  if (!waitingSince) return
-  const seconds = Math.floor((Date.now() - waitingSince) / 1000)
-  const retry = current.chat.run?.retry
-  const retryLabel = retry
-    ? `模型请求失败${retry.status ? ` (HTTP ${retry.status})` : ''}，等待第 ${retry.attempt} 次重试`
-    : ''
-  const label = current.loading ? '正在载入会话' : current.stopping ? '正在停止'
-    : current.chat.run?.pauseRequested ? '正在等待已启动的操作完成'
-    : retry ? retryLabel : '正在思考'
-  const statusEl = $('#status')
-  if (!statusEl.querySelector('.bui-wave-dots')) {
-    const dots = el('span', 'bui-wave-dots')
-    dots.setAttribute('aria-hidden', 'true')
-    for (let i = 0; i < 9; i++) dots.append(el('i'))
-    statusEl.replaceChildren(dots, el('span', 'bui-shimmer-text'), el('small', 'statusTime'))
-  }
-  statusEl.querySelector('.bui-shimmer-text').textContent = label
-  statusEl.querySelector('.statusTime').textContent = seconds ? `${seconds}s` : ''
-}
-setInterval(updateStatus, 1000)
 
 function schedule() {
   if (!frame) frame = requestAnimationFrame(() => { frame = 0; paint() })
@@ -904,26 +854,25 @@ function draftFor(id) {
 
 function select(s) {
   dismissToast()
-  waitingSince = null
-  if (current && !current.id && !creating && s.id) drafts.set(null, input.value)
-  if (current?.id) {
-    if (input.value) drafts.set(draftKey, input.value)
-    else drafts.delete(draftKey)
+  // Text and files share one owner, including when a topic uses the main session.
+  if (current && (current.id || (!creating && s.id)) && (input.value || attachments.length)) {
+    drafts.set(draftKey, { text: input.value, attachments })
   }
   closePopovers()
   if (dialog.open) dialog.close()
   if (smallScreen.matches) sidebar(false)
   if (current !== s) current?.uiStore?.flush()
   current = s
-  hitl.reset()
   $('h1').textContent = s.title
   document.title = s.title + ' · ' + ($('#portraitName')?.textContent || 'XGbot')
-  $('#welcome time').textContent = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
   draftKey = draftFor(s.id)
-  input.value = drafts.get(draftKey) || ''
-  if (!s.id) drafts.delete(null)
+  const draft = drafts.get(draftKey)
+  drafts.delete(draftKey)
+  input.value = draft?.text || ''
+  attachments = draft?.attachments || []
+  renderAttachments()
   input.oninput()
-  sessionList($('#sessions'))
+  sessionList()
   paint()
   bottom()
   history.replaceState(null, '', s.id ? '#session/' + encodeURIComponent(s.id) : location.pathname)
@@ -937,12 +886,8 @@ async function sync(s) {
     s.chat = Conversation.restore(data, s.chat)
     s.enableUi = Boolean(data.enableUi)
     s.uiStore ??= uiStoreFor(data)
-    s.enableWebTools = Boolean(data.enableWebTools)
     s.permissionMode = data.permissionMode || ''
     s.busy = !s.chat.ended
-    s.level = data.thinkingLevel
-    s.model = data.model.id
-    s.confirm = data.confirm_tools
     s.unavailable = false
     s.loading = false
     s.stopping = false
@@ -1022,8 +967,10 @@ async function decide(row, decision, opts = null) {
   const payload = { approval_id, tool_call_id: row.id, decision }
   if (opts?.updatedArgs) payload.updated_args = opts.updatedArgs
   if (opts?.reason) payload.reason = opts.reason
-  try { await request(path(s) + '/confirm', payload) }
-  catch (e) {
+  try {
+    await request(path(s) + '/confirm', payload)
+    return true
+  } catch (e) {
     if (row.approvalId !== approval_id) return
     row.pending = false
     if (s === current) { toast(e.message); schedule() }
@@ -1038,6 +985,9 @@ async function stop(s) {
 }
 
 async function run(s, message, action, resolutions) {
+  if (s.enableUi) warmupOpenBlocksPool()
+  const from = message && motionAllowed() && $('main').classList.contains('is-empty')
+    ? shell.getBoundingClientRect().top : null
   pending.set(s.id, s)
   s.started = Date.now()
   const topicId = board?.chatSessionId === s.id ? selectedTopic?.id : undefined
@@ -1050,9 +1000,14 @@ async function run(s, message, action, resolutions) {
   s.chat.ended = false
   s.chat.error = ''
   paint()
+  if (from !== null) reveal(shell, `translateY(${from - shell.getBoundingClientRect().top}px)`, 340)
+  if (message && motionAllowed()) {
+    const bubble = $('#messages > .user:last-child .messageWrap')
+    if (bubble) reveal(bubble, 'translateY(10px) scale(.96)', 230)
+  }
   if (message) stageLatestTurn()
   else bottom()
-  sessionList($('#sessions'))
+  sessionList()
   try {
     const body = message
       ? await request(path(s) + '/prompt', { message, topicId }, crypto.randomUUID())
@@ -1100,7 +1055,7 @@ async function enqueue(kind, message) {
     })
     s.submission = null
     s.chat.queued(receipt, message)
-    if (s === current) {
+    if (s === current && composeOutgoingMessage(input.value.trim()) === message) {
       input.value = ''
       clearAttachments()
       input.oninput()
@@ -1119,18 +1074,12 @@ $('#resume').onclick = async () => {
   const s = current
   const cursor = s.chat.run
   if (s.busy || s.sending || !canResume(cursor)) return
-  if (cursor.endReason === 'loop_guard' && input.value.trim()) {
+  if (cursor.endReason === 'loop_guard' && (input.value.trim() || attachments.length)) {
     const msg = composeOutgoingMessage(input.value.trim())
     if (!await enqueue('steer', msg) || s !== current || s.chat.run !== cursor) return
   }
   run(current, null, cursor.status === 'incomplete' ? 'continue' : undefined)
 }
-$('#reconcile').onclick = () => openReconcileModal(current, {
-  modal,
-  dialog,
-  getCurrent: () => current,
-  onSubmit: (sess, resolutions) => run(sess, null, undefined, resolutions),
-})
 $('#regenerate').onclick = () => {
   if (!current.busy && current.chat.run?.status === 'incomplete' && canResume(current.chat.run)) {
     run(current, null, 'regenerate')
@@ -1141,6 +1090,8 @@ $('#composer').onsubmit = async e => {
   e.preventDefault()
   if (send.disabled) return
   let s = current
+  const reply = hitl.reply
+  if (reply) return reply.field.value.trim() ? reply.submit() : stop(s)
   const message = composeOutgoingMessage(input.value.trim())
   if (s.busy && !message) return stop(s)
   if (s.chat.run?.endReason === 'loop_guard') return $('#resume').click()
@@ -1158,9 +1109,8 @@ $('#composer').onsubmit = async e => {
       const name = [...message.split('\n')[0]].slice(0, 32).join('')
       const data = await request('/sessions', {
         name,
-        thinkingLevel: level,
         permissionMode,
-        enableUi: enableUiPref,
+        enableUi: true,
         enableWebTools: health.web_tools_ready !== false,
       })
       if (current !== s) return refresh()
@@ -1168,13 +1118,9 @@ $('#composer').onsubmit = async e => {
         ...newChat(),
         id: data.id,
         title: name,
-        model: data.model,
-        level: data.thinkingLevel,
         permissionMode: data.permissionMode || permissionMode,
-        confirm: data.confirm_tools || [],
         enableUi: Boolean(data.enableUi),
         uiStore: uiStoreFor(data),
-        enableWebTools: Boolean(data.enableWebTools),
       }
       select(s)
     } catch (e) { toast(e.message); return }
@@ -1191,21 +1137,14 @@ async function init() {
   current.loading = true
   controls()
   try {
-    const [h, prov] = await Promise.all([request('/health'), request('/providers').catch(() => null)])
-    health = h
-    if (prov) providerState = prov
-    workspace.reloadConnectorsAndRules()
-    level = health.thinking_level
+    health = await request('/health')
+    $('#menuMemory').hidden = health.memory_enabled === false
+    workspace.loadApps()
     workspace.connection(true)
     controls()
     await refresh(true)
     if (board) document.body.classList.add('timelineReady')
     else { current.loading = false; controls() }
-    if (enableUiPref) {
-      const kick = () => warmupOpenBlocksPool()
-      if (typeof requestIdleCallback === 'function') requestIdleCallback(kick, { timeout: 600 })
-      else setTimeout(kick, 120)
-    }
   } catch {
     current.loading = false
     controls()

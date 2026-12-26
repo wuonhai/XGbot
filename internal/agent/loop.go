@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -85,18 +86,18 @@ func RunLoop(ctx context.Context, cfg LoopConfig, prompts []ai.Message, emit fun
 	}
 	safeEmit := makeSafeEmit(emit)
 
-	history := cloneMessages(cfg.Messages)
+	history := ai.CloneMessages(cfg.Messages)
 	newMessages := make([]ai.Message, 0, len(prompts)+4)
 
 	safeEmit(Event{Type: EventAgentStart})
 	safeEmit(Event{Type: EventTurnStart})
 
 	for _, prompt := range prompts {
-		cp := cloneMessage(prompt)
+		cp := prompt.Clone()
 		history = append(history, cp)
 		newMessages = append(newMessages, cp)
-		startCopy := cloneMessage(cp)
-		endCopy := cloneMessage(cp)
+		startCopy := cp.Clone()
+		endCopy := cp.Clone()
 		safeEmit(Event{Type: EventMessageStart, Message: &startCopy})
 		safeEmit(Event{Type: EventMessageEnd, Message: &endCopy})
 	}
@@ -129,7 +130,7 @@ func ContinueLoop(ctx context.Context, cfg LoopConfig, emit func(Event)) ([]ai.M
 	}
 	safeEmit := makeSafeEmit(emit)
 
-	history := cloneMessages(cfg.Messages)
+	history := ai.CloneMessages(cfg.Messages)
 	newMessages := make([]ai.Message, 0, 4)
 
 	safeEmit(Event{Type: EventAgentStart})
@@ -187,11 +188,11 @@ func runLoop(
 		}
 
 		if input != nil {
-			id, original := input.ID, cloneMessage(input.Message)
+			id, original := input.ID, input.Message.Clone()
 			input.commit = sync.OnceFunc(func() {
 				*history = append(*history, original)
 				*newMessages = append(*newMessages, original)
-				start, end := cloneMessage(original), cloneMessage(original)
+				start, end := original.Clone(), original.Clone()
 				emit(Event{Type: EventMessageStart, Message: &start, InboxID: id})
 				emit(Event{Type: EventMessageEnd, Message: &end, InboxID: id})
 			})
@@ -205,8 +206,9 @@ func runLoop(
 		if err != nil {
 			return err
 		}
-		*history = append(*history, cloneMessage(assistantMsg))
-		*newMessages = append(*newMessages, cloneMessage(assistantMsg))
+		recorded := assistantMsg.Clone()
+		*history = append(*history, recorded)
+		*newMessages = append(*newMessages, recorded)
 
 		// Never execute tool calls or claim more input after a failed or truncated response.
 		stop := assistantMsg.StopReason == ai.StopReasonError ||
@@ -219,18 +221,18 @@ func runLoop(
 			var results []ai.Message
 			results, terminate = executeToolBatch(ctx, toolCalls, cfg, emit)
 			for _, tr := range results {
-				cp := cloneMessage(tr)
+				cp := tr.Clone()
 				*history = append(*history, cp)
 				*newMessages = append(*newMessages, cp)
 				turnToolResults = append(turnToolResults, cp)
 			}
 		}
 
-		endMsg := cloneMessage(assistantMsg)
+		endMsg := assistantMsg.Clone()
 		emit(Event{
 			Type:        EventTurnEnd,
 			Message:     &endMsg,
-			ToolResults: cloneMessages(turnToolResults),
+			ToolResults: ai.CloneMessages(turnToolResults),
 		})
 		if stop || terminate || ctx.Err() != nil || (cfg.MaxTurns > 0 && step >= cfg.MaxTurns) {
 			break
@@ -242,7 +244,7 @@ func runLoop(
 		}
 	}
 
-	emit(Event{Type: EventAgentEnd, Messages: cloneMessages(*newMessages)})
+	emit(Event{Type: EventAgentEnd, Messages: ai.CloneMessages(*newMessages)})
 	return nil
 }
 
@@ -255,17 +257,17 @@ func streamAssistantResponse(
 ) (ai.Message, error) {
 	if ctx.Err() != nil {
 		msg := abortedAssistantMessage(cfg, nil, ctx.Err())
-		startCopy := cloneMessage(msg)
-		endCopy := cloneMessage(msg)
+		startCopy := msg.Clone()
+		endCopy := msg.Clone()
 		emit(Event{Type: EventMessageStart, Message: &startCopy})
 		emit(Event{Type: EventMessageEnd, Message: &endCopy})
 		return msg, nil
 	}
 
 	sysPrompt := cfg.SystemPrompt
-	reqMsgs := cloneMessages(history)
+	reqMsgs := ai.CloneMessages(history)
 	if input := InputFromContext(ctx); input != nil {
-		reqMsgs = append(reqMsgs, cloneMessage(input.Message))
+		reqMsgs = append(reqMsgs, input.Message.Clone())
 	}
 	if cfg.TransformContext != nil {
 		txSys, txMsgs, err := cfg.TransformContext(ctx, sysPrompt, reqMsgs)
@@ -281,7 +283,7 @@ func streamAssistantResponse(
 		toolDecls[i] = ai.Tool{
 			Name:        t.Name(),
 			Description: t.Description(),
-			Parameters:  cloneMap(t.Parameters()),
+			Parameters:  ai.CloneMap(t.Parameters()),
 		}
 	}
 
@@ -306,7 +308,7 @@ func streamAssistantResponse(
 		Reasoning:      cfg.ThinkingLevel,
 		CacheRetention: cfg.CacheRetention,
 		ToolChoice:     cfg.ToolChoice,
-		Headers:        cloneStringMap(cfg.Headers),
+		Headers:        maps.Clone(cfg.Headers),
 		SSEIdleTimeout: cfg.SSEIdleTimeout,
 		MaxRetries:     cfg.MaxRetries,
 		OnRetryWait:    cfg.OnRetryWait,
@@ -316,8 +318,8 @@ func streamAssistantResponse(
 
 	if ctx.Err() != nil {
 		msg := abortedAssistantMessage(cfg, nil, ctx.Err())
-		startCopy := cloneMessage(msg)
-		endCopy := cloneMessage(msg)
+		startCopy := msg.Clone()
+		endCopy := msg.Clone()
 		emit(Event{Type: EventMessageStart, Message: &startCopy})
 		emit(Event{Type: EventMessageEnd, Message: &endCopy})
 		return msg, nil
@@ -329,8 +331,8 @@ func streamAssistantResponse(
 	es := streamFn(streamCtx, cfg.Model, llmCtx, opts)
 	if es == nil {
 		msg := errorAssistantMessage(cfg, "stream function returned nil event stream")
-		startCopy := cloneMessage(msg)
-		endCopy := cloneMessage(msg)
+		startCopy := msg.Clone()
+		endCopy := msg.Clone()
 		emit(Event{Type: EventMessageStart, Message: &startCopy})
 		emit(Event{Type: EventMessageEnd, Message: &endCopy})
 		return msg, nil
@@ -360,10 +362,10 @@ readLoop:
 			case ai.EventStart:
 				started = true
 				if ev.Partial != nil {
-					cp := cloneMessage(*ev.Partial)
+					cp := ev.Partial.Clone()
 					normalizeAssistantDefaults(&cp, cfg)
 					lastPartial = &cp
-					emitCopy := cloneMessage(cp)
+					emitCopy := cp.Clone()
 					emit(Event{Type: EventMessageStart, Message: &emitCopy})
 				}
 			case ai.EventTextStart, ai.EventTextDelta, ai.EventTextEnd,
@@ -385,10 +387,10 @@ readLoop:
 					}
 				}
 				if ev.Partial != nil {
-					cp := cloneMessage(*ev.Partial)
+					cp := ev.Partial.Clone()
 					normalizeAssistantDefaults(&cp, cfg)
 					lastPartial = &cp
-					emitCopy := cloneMessage(cp)
+					emitCopy := cp.Clone()
 					if !started {
 						started = true
 						emit(Event{Type: EventMessageStart, Message: &emitCopy})
@@ -396,15 +398,9 @@ readLoop:
 						emit(Event{Type: EventMessageUpdate, Message: &emitCopy})
 					}
 				}
-			case ai.EventDone:
+			case ai.EventDone, ai.EventError:
 				if ev.Message != nil {
-					cp := cloneMessage(*ev.Message)
-					finalMsg = &cp
-				}
-				break readLoop
-			case ai.EventError:
-				if ev.Message != nil {
-					cp := cloneMessage(*ev.Message)
+					cp := ev.Message.Clone()
 					finalMsg = &cp
 				}
 				break readLoop
@@ -420,7 +416,7 @@ readLoop:
 		select {
 		case ev, ok := <-es.Events():
 			if ok && (ev.Type == ai.EventError || ev.Type == ai.EventDone) && ev.Message != nil {
-				cp := cloneMessage(*ev.Message)
+				cp := ev.Message.Clone()
 				finalMsg = &cp
 			}
 		default:
@@ -439,10 +435,10 @@ readLoop:
 	normalizeAssistantDefaults(&result, cfg)
 
 	if !started {
-		startCopy := cloneMessage(result)
+		startCopy := result.Clone()
 		emit(Event{Type: EventMessageStart, Message: &startCopy})
 	}
-	endCopy := cloneMessage(result)
+	endCopy := result.Clone()
 	emit(Event{Type: EventMessageEnd, Message: &endCopy})
 	return result, nil
 }
@@ -500,8 +496,8 @@ func executeToolBatch(
 		if out.terminate {
 			terminate = true
 		}
-		startCopy := cloneMessage(out.message)
-		endCopy := cloneMessage(out.message)
+		startCopy := out.message.Clone()
+		endCopy := out.message.Clone()
 		emit(Event{Type: EventMessageStart, Message: &startCopy})
 		emit(Event{Type: EventMessageEnd, Message: &endCopy})
 	}
@@ -515,7 +511,7 @@ func executeSingleToolCall(
 	cfg LoopConfig,
 	emit func(Event),
 ) toolBatchOutcome {
-	execArgs := cloneMap(tc.Arguments)
+	execArgs := ai.CloneMap(tc.Arguments)
 	if execArgs == nil {
 		execArgs = map[string]any{}
 	}
@@ -524,7 +520,7 @@ func executeSingleToolCall(
 		Type:       EventToolExecutionStart,
 		ToolCallID: tc.ID,
 		ToolName:   tc.Name,
-		Args:       cloneMap(execArgs),
+		Args:       ai.CloneMap(execArgs),
 	})
 
 	finish := func(res ToolResult, durationMs int64, terminate bool) toolBatchOutcome {
@@ -542,7 +538,7 @@ func executeSingleToolCall(
 		})
 		msg := ai.Message{
 			Role:              "toolResult",
-			Content:           cloneContentBlocks(res.Content),
+			Content:           ai.CloneContent(res.Content),
 			Timestamp:         nowMillis(),
 			DurationMs:        durationMs,
 			ToolCallID:        tc.ID,
@@ -568,7 +564,7 @@ func executeSingleToolCall(
 
 	terminate := false
 	if cfg.BeforeToolCall != nil {
-		beforeRes, beforeErr := cfg.BeforeToolCall(ctx, tc.ID, tc.Name, cloneMap(execArgs))
+		beforeRes, beforeErr := cfg.BeforeToolCall(ctx, tc.ID, tc.Name, ai.CloneMap(execArgs))
 		if ctx.Err() != nil {
 			return finish(abortedToolResult(ctx.Err()), 0, beforeRes.Terminate)
 		}
@@ -592,7 +588,7 @@ func executeSingleToolCall(
 			return finish(replay, 0, beforeRes.Terminate)
 		}
 		if beforeRes.UpdatedArgs != nil {
-			execArgs = cloneMap(beforeRes.UpdatedArgs)
+			execArgs = ai.CloneMap(beforeRes.UpdatedArgs)
 		}
 		if beforeRes.Terminate {
 			terminate = true
@@ -613,14 +609,14 @@ func executeSingleToolCall(
 			Type:          EventToolExecutionUpd,
 			ToolCallID:    tc.ID,
 			ToolName:      tc.Name,
-			Args:          cloneMap(execArgs),
+			Args:          ai.CloneMap(execArgs),
 			PartialResult: &cp,
 		})
 	}
 
 	// Measure strictly tool execution time (excluding BeforeToolCall and AfterToolCall hooks).
 	start := time.Now()
-	res, execErr := tool.Execute(ctx, tc.ID, cloneMap(execArgs), onUpdate)
+	res, execErr := tool.Execute(ctx, tc.ID, ai.CloneMap(execArgs), onUpdate)
 	durationMs := time.Since(start).Milliseconds()
 	updateClosed.Store(true)
 
@@ -640,12 +636,12 @@ func executeSingleToolCall(
 	}
 
 	if cfg.AfterToolCall != nil {
-		afterRes, afterErr := cfg.AfterToolCall(ctx, tc.ID, tc.Name, cloneMap(execArgs), cloneToolResult(res), durationMs)
+		afterRes, afterErr := cfg.AfterToolCall(ctx, tc.ID, tc.Name, ai.CloneMap(execArgs), cloneToolResult(res), durationMs)
 		if afterErr != nil {
 			res = TextToolResult(afterErr.Error(), true)
 		} else {
 			if afterRes.Content != nil {
-				res.Content = cloneContentBlocks(afterRes.Content)
+				res.Content = ai.CloneContent(afterRes.Content)
 			}
 			if afterRes.Details != nil {
 				res.Details = afterRes.Details
@@ -680,7 +676,7 @@ func abortedToolResult(err error) ToolResult {
 func abortedAssistantMessage(cfg LoopConfig, partial *ai.Message, err error) ai.Message {
 	var msg ai.Message
 	if partial != nil {
-		msg = cloneMessage(*partial)
+		msg = partial.Clone()
 	}
 	normalizeAssistantDefaults(&msg, cfg)
 	msg.StopReason = ai.StopReasonAborted
@@ -737,102 +733,11 @@ func nowMillis() int64 {
 
 // Deep-cloning helpers to guarantee race-free snapshots across goroutines and subscribers.
 
-func cloneMap(m map[string]any) map[string]any {
-	if m == nil {
-		return nil
-	}
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = cloneValue(v)
-	}
-	return out
-}
-
-func cloneSlice(s []any) []any {
-	if s == nil {
-		return nil
-	}
-	out := make([]any, len(s))
-	for i, v := range s {
-		out[i] = cloneValue(v)
-	}
-	return out
-}
-
-func cloneValue(v any) any {
-	switch tv := v.(type) {
-	case map[string]any:
-		return cloneMap(tv)
-	case []any:
-		return cloneSlice(tv)
-	default:
-		return v
-	}
-}
-
-func cloneStringMap(m map[string]string) map[string]string {
-	if m == nil {
-		return nil
-	}
-	out := make(map[string]string, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
-}
-
-func cloneContentBlocks(blocks []ai.ContentBlock) []ai.ContentBlock {
-	if blocks == nil {
-		return nil
-	}
-	out := make([]ai.ContentBlock, len(blocks))
-	for i, b := range blocks {
-		cp := b
-		if b.Arguments != nil {
-			cp.Arguments = cloneMap(b.Arguments)
-		}
-		out[i] = cp
-	}
-	return out
-}
-
-func cloneUsage(u *ai.Usage) *ai.Usage {
-	if u == nil {
-		return nil
-	}
-	cp := *u
-	if u.Cost.TotalFromProvider != nil {
-		b := *u.Cost.TotalFromProvider
-		cp.Cost.TotalFromProvider = &b
-	}
-	return &cp
-}
-
-func cloneMessage(m ai.Message) ai.Message {
-	cp := m
-	cp.Content = cloneContentBlocks(m.Content)
-	cp.Usage = cloneUsage(m.Usage)
-	cp.Details = cloneValue(m.Details)
-	cp.StructuredContent = cloneValue(m.StructuredContent)
-	return cp
-}
-
-func cloneMessages(msgs []ai.Message) []ai.Message {
-	if msgs == nil {
-		return nil
-	}
-	out := make([]ai.Message, len(msgs))
-	for i, m := range msgs {
-		out[i] = cloneMessage(m)
-	}
-	return out
-}
-
 func cloneToolResult(r ToolResult) ToolResult {
 	return ToolResult{
-		Content:           cloneContentBlocks(r.Content),
-		Details:           cloneValue(r.Details),
-		StructuredContent: cloneValue(r.StructuredContent),
+		Content:           ai.CloneContent(r.Content),
+		Details:           ai.CloneJSONValue(r.Details),
+		StructuredContent: ai.CloneJSONValue(r.StructuredContent),
 		IsError:           r.IsError,
 	}
 }
@@ -840,14 +745,14 @@ func cloneToolResult(r ToolResult) ToolResult {
 func cloneEvent(ev Event) Event {
 	cp := ev
 	if ev.Message != nil {
-		m := cloneMessage(*ev.Message)
+		m := ev.Message.Clone()
 		cp.Message = &m
 	}
 	if ev.Messages != nil {
-		cp.Messages = cloneMessages(ev.Messages)
+		cp.Messages = ai.CloneMessages(ev.Messages)
 	}
 	if ev.Args != nil {
-		cp.Args = cloneMap(ev.Args)
+		cp.Args = ai.CloneMap(ev.Args)
 	}
 	if ev.PartialResult != nil {
 		pr := cloneToolResult(*ev.PartialResult)
@@ -858,7 +763,7 @@ func cloneEvent(ev Event) Event {
 		cp.Result = &r
 	}
 	if ev.ToolResults != nil {
-		cp.ToolResults = cloneMessages(ev.ToolResults)
+		cp.ToolResults = ai.CloneMessages(ev.ToolResults)
 	}
 	return cp
 }

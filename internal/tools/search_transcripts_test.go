@@ -45,4 +45,6 @@ func TestSearchTranscriptsFindsCJKAndEnglishMatches(t *testing.T) {
 	if len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "sess-north-1") || !strings.Contains(res.Content[0].Text, "9%") {
 		t.Fatalf("expected match snippet with session id and 9%%, got %#v", res.Content)
 	}
+	cp := copiedDetails(t, res.Details).(map[string]any)
+	cp["hits"].(transcriptHits)[0].Snippet = "changed"
 }

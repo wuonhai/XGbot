@@ -347,11 +347,11 @@ func (f *FauxProvider) Stream(ctx context.Context, model Model, llmCtx Context, 
 				if len(argsRaw) == 0 || string(argsRaw) == "null" {
 					argsRaw = []byte("{}")
 				}
-				output.Content[idx].Arguments = cloneMap(block.Arguments)
+				output.Content[idx].Arguments = CloneMap(block.Arguments)
 				cp2 := output.Clone()
 				stream.Push(StreamEvent{Type: EventToolCallDelta, ContentIndex: idx, Delta: string(argsRaw), Partial: &cp2})
 				tcCopy := output.Content[idx]
-				tcCopy.Arguments = cloneMap(tcCopy.Arguments)
+				tcCopy.Arguments = CloneMap(tcCopy.Arguments)
 				cp3 := output.Clone()
 				stream.Push(StreamEvent{Type: EventToolCallEnd, ContentIndex: idx, ToolCall: &tcCopy, Partial: &cp3})
 

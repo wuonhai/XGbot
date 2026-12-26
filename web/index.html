@@ -2,9 +2,9 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <title>XGbot</title>
-  <meta name="theme-color" content="#fbfbfc">
+  <meta name="theme-color" content="#faf9f6">
   <link rel="icon" href="/ui/mark.svg">
   <link rel="stylesheet" href="/ui/style.css">
   <script type="module" src="/ui/app.mjs"></script>
@@ -14,28 +14,29 @@
 
   <aside id="sidebar" aria-label="会话侧栏" inert>
     <div class="bar">
-      <input id="historySearch" type="search" placeholder="搜索聊天" aria-label="筛选历史聊天">
+      <h2>聊天记录</h2>
       <button id="refresh" class="icon" aria-label="刷新会话" data-icon="refresh"></button>
       <button class="icon fold" aria-label="收起侧栏" data-icon="x"></button>
     </div>
+    <label class="historyQuery"><i data-icon="search"></i><input id="historySearch" type="search" placeholder="搜索聊天" aria-label="搜索聊天" aria-keyshortcuts="Control+k Meta+k"></label>
     <div id="sessions"></div>
     <button id="newChat" data-icon="chat">回到主聊天</button>
   </aside>
 
   <main>
     <header>
-      <button id="chatToggle" class="pill" data-icon="menu" aria-label="历史记录" aria-controls="sidebar" aria-expanded="false">历史</button>
+      <button id="chatToggle" class="pill" data-icon="panel" aria-label="历史记录" aria-controls="sidebar" aria-expanded="false">历史</button>
       <h1>新会话</h1>
-      <button id="portrait" aria-label="打开助手面板" aria-controls="profile" aria-expanded="false">
-        <img class="avatar" src="/ui/mark.svg" alt=""><span id="portraitName">XGbot</span><i data-icon="chevron"></i>
+      <button id="portrait" data-mood="idle" aria-label="助手面板" aria-controls="profile" aria-expanded="false" aria-describedby="islandState">
+        <span class="avatar" aria-hidden="true"><i class="eyes"></i></span><span id="portraitName">XGbot</span>
+        <span id="islandState" aria-live="polite"></span><i data-icon="chevron"></i>
       </button>
       <div class="headerRight">
         <button id="new" class="pill" aria-label="返回主聊天" data-icon="chat">主聊天</button>
         <div class="popoverAnchor">
           <button id="account" class="pill" aria-label="更多" aria-haspopup="menu" aria-expanded="false" data-icon="more"></button>
           <div id="accountMenu" class="buiPopover accountPopover" role="menu" hidden>
-            <button id="search" class="popRow" role="menuitem" data-icon="search">搜索聊天<kbd>Ctrl K</kbd></button>
-            <button id="menuMemory" class="popRow" role="menuitem" data-icon="memory">长期记忆</button>
+            <button id="menuMemory" class="popRow" role="menuitem" data-icon="memory">记忆</button>
             <button id="exportMenu" class="popRow" role="menuitem" data-icon="download">导出聊天</button>
             <div class="popDivider"></div>
             <button id="settings" class="popRow" role="menuitem" data-icon="settings">设置<kbd>Ctrl ,</kbd></button>
@@ -46,15 +47,6 @@
     <div id="offlineBanner" role="alert" hidden>服务连接已断开，请确认本地 xgbot 服务正在运行。</div>
     <div id="scroll">
       <div id="chat" class="column">
-        <section id="welcome" aria-label="新会话">
-          <time class="chatTime"></time>
-          <div class="intro">你好，我是 <strong id="greetingName">XGbot</strong>。<br>我可以陪你梳理项目、查找资料，也可以把想法整理成一份文档。</div>
-          <div id="welcomeSuggestions" class="welcomeSuggestions">
-            <button class="suggestItem" data-prompt="帮我梳理当前项目的目录结构与核心模块，画出它们之间的关系。">帮我梳理项目结构和核心模块</button>
-            <button class="suggestItem" data-prompt="帮我联网检索近期的行业动态，归纳主要趋势，并附上信息来源。">调研近期行业动态，附上来源</button>
-            <button class="suggestItem" data-prompt="帮我做一份交互式数据分析，用图表展示不同方案的关键差异。">用交互图表对比不同方案</button>
-          </div>
-        </section>
         <div id="taskStart" hidden><i data-icon="task"></i><h2></h2><p>在下方发送消息，开始这项任务。</p></div>
         <button type="button" id="older" class="page" hidden>加载更早的消息</button>
         <div id="messages"></div>
@@ -64,7 +56,6 @@
         <div id="notice" hidden>
           <div></div>
           <button type="button" id="resume" data-icon="play">从断点继续</button>
-          <button type="button" id="reconcile" data-icon="shield" hidden>核实副作用并继续</button>
           <button type="button" id="regenerate" hidden>重新生成这一步</button>
         </div>
         <div id="stageSpacer" aria-hidden="true"></div>
@@ -72,6 +63,33 @@
     </div>
 
     <footer>
+      <div class="intro">
+        <svg class="horizon" viewBox="0 0 240 88" aria-hidden="true">
+          <defs>
+            <linearGradient id="sun" x2="0" y2="1">
+              <stop stop-color="#f4be4a"/><stop offset="1" stop-color="#ff964a"/>
+            </linearGradient>
+            <filter id="liquid" filterUnits="userSpaceOnUse" x="40" y="0" width="160" height="87" color-interpolation-filters="sRGB">
+              <feGaussianBlur stdDeviation="3"/>
+              <feColorMatrix values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 18 -8"/>
+            </filter>
+          </defs>
+          <g class="sunrise" fill="url(#sun)">
+            <circle class="drop" cx="120" cy="44" r="13"/>
+            <circle class="drop" cx="120" cy="44" r="9"/>
+            <circle class="orb" cx="120" cy="44" r="31"/>
+          </g>
+          <g class="night">
+            <circle cx="133" cy="32" r="25" fill="var(--bg-canvas)"/>
+            <path fill="#f5ce85" d="M157 17q1 5 5 6-4 1-5 6-1-5-5-6 4-1 5-6M174 33l1 3 3 1-3 1-1 3-1-3-3-1 3-1z"/>
+          </g>
+          <path d="M15 63Q44 49 68 54T121 66Q148 76 183 69T221 69V82H15Z" fill="var(--bg-canvas)"/>
+          <path class="hill" d="M41 61Q70 55 99 62Q146 76 188 68Q154 82 98 68Q61 60 41 61Z"/>
+          <path class="ridge" d="M8 66Q46 46 80 56T141 70Q168 74 212 63M110 64Q138 62 164 52T232 56"/>
+          <path class="ridge birds" d="M71 26q6 -1 10 4q1 -6 8 -8m-37 14q4 0 6 3q1 -4 5 -5"/>
+        </svg>
+        <h2>你好，我是 <strong id="greetingName">XGbot</strong></h2>
+      </div>
       <button type="button" id="bottom" class="icon" data-icon="down" aria-label="回到最新消息" hidden></button>
       <div id="parallel" aria-label="并行任务" hidden></div>
       <div id="scopeBar" hidden>
@@ -81,53 +99,52 @@
       </div>
       <div id="hitlDock" class="hitlDock" hidden aria-live="polite"></div>
       <div class="composerShell" id="composerShell">
-        <svg class="bui-composer-loader" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-          <defs>
-            <linearGradient id="buiLoaderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-              <stop offset="0%" stop-color="#82bdfd"/>
-              <stop offset="50%" stop-color="#4686c9"/>
-              <stop offset="100%" stop-color="#c6e4ff"/>
-            </linearGradient>
-          </defs>
-          <rect class="bui-loader-glow" x="1" y="1" width="98" height="98" rx="12" ry="12" pathLength="100"/>
-          <rect class="bui-loader-ray" x="1" y="1" width="98" height="98" rx="12" ry="12" pathLength="100"/>
-        </svg>
+        <span class="flowTrace" aria-hidden="true"></span>
         <form id="composer">
           <div id="loopGuard" role="status" hidden></div>
           <div id="queued" hidden aria-live="polite"></div>
           <div id="attachments" class="attachments" hidden></div>
           <div class="inputLine">
-            <button type="button" id="attach" class="icon" aria-label="上传文件或图片" data-icon="plus"></button>
-            <input type="file" id="file" hidden multiple accept="image/*,text/*,.md,.txt,.json,.go,.mjs,.js,.ts,.py,.rs,.toml,.yaml,.yml,.sql,.csv,.log">
-            <textarea id="prompt" aria-label="消息" placeholder="消息" rows="1"></textarea>
+            <button type="button" id="attach" class="icon" aria-label="添加文本文件" data-icon="plus"></button>
+            <input type="file" id="file" hidden multiple accept="text/*,.md,.txt,.json,.go,.mjs,.js,.ts,.py,.rs,.toml,.yaml,.yml,.sql,.csv,.log">
+            <textarea id="prompt" aria-label="消息" placeholder="想聊点什么？" rows="1"></textarea>
             <button type="submit" id="send" class="icon btnPrimary" aria-label="发送消息" data-icon="up" disabled></button>
           </div>
         </form>
       </div>
+      <section id="welcome" aria-label="试试这些提问" hidden>
+        <button type="button" class="suggestItem" data-icon="folder" data-prompt="帮我梳理当前项目的目录结构与核心模块，说明它们之间的关系。">梳理项目</button>
+        <button type="button" class="suggestItem" data-icon="calendar" data-prompt="帮我安排一个轻松的周末。先问问我的地点、预算和偏好。">安排周末</button>
+        <button type="button" class="suggestItem" data-icon="blocks" data-prompt="帮我比较几个方案的成本、收益和风险。先问我有哪些方案，再用图表展示差异。">对比方案</button>
+      </section>
     </footer>
   </main>
 
   <aside id="profile" aria-label="助手面板" inert>
     <button class="icon" id="closeAgent" data-icon="x" aria-label="关闭助手面板"></button>
     <div class="profileHead">
-      <div class="face">
-        <img class="avatar" src="/ui/mark.svg" alt="">
-        <button class="icon" id="editAgent" data-icon="pencil" aria-label="编辑助手资料"></button>
-      </div>
+      <button class="face" id="editAgent" aria-label="编辑助手资料" title="编辑助手资料">
+        <span class="avatar" aria-hidden="true"><i class="eyes"></i></span>
+        <i data-icon="pencil"></i>
+      </button>
       <h2 id="profileName">XGbot</h2>
-      <span id="connection"><i data-icon="bolt"></i><span>连接中</span></span>
+      <span id="connection"><span>连接中</span></span>
     </div>
     <div id="profileTabs" role="tablist" aria-label="助手信息">
       <button role="tab" data-tab="tasks" data-icon="list">任务</button>
       <button role="tab" data-tab="topics" data-icon="chat">主题</button>
-      <button role="tab" data-tab="permissions" data-icon="shield">连接</button>
+      <button role="tab" data-tab="apps" data-icon="link" hidden>连接</button>
       <button role="tab" data-tab="identity" data-icon="fingerprint">助手</button>
     </div>
     <div id="profileContent" role="tabpanel"></div>
   </aside>
 
-  <dialog>
-    <div class="bar"><h2></h2><button aria-label="关闭" data-icon="x" class="icon"></button></div>
+  <dialog aria-labelledby="dialogTitle">
+    <div class="bar">
+      <button id="settingsBack" aria-label="返回设置" data-icon="arrowLeft" class="icon" hidden></button>
+      <h2 id="dialogTitle"></h2>
+      <button id="closeDialog" aria-label="关闭" data-icon="x" class="icon"></button>
+    </div>
     <div id="dialogBody"></div>
   </dialog>
   <div id="toast" role="status" hidden></div>

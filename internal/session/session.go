@@ -621,7 +621,7 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 		if ev.Message.Role == "assistant" {
 			win := s.agent.Model().ContextWindow
 			if isAssistantContextOverflow(*ev.Message, win) {
-				cp := *cloneMessage(ev.Message)
+				cp := ev.Message.Clone()
 				s.mu.Lock()
 				s.midLoop.lastOverflowError = &cp
 				s.mu.Unlock()
@@ -920,10 +920,7 @@ func (s *AgentSession) applyDiffGatedRuntimeReminders(msgs []ai.Message) []ai.Me
 	}
 	s.mu.Unlock()
 
-	out := make([]ai.Message, len(msgs))
-	for i := range msgs {
-		out[i] = *cloneMessage(&msgs[i])
-	}
+	out := ai.CloneMessages(msgs)
 	if len(sections) == 0 {
 		return out
 	}

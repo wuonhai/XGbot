@@ -180,7 +180,7 @@ func buildAnthropicPayload(model Model, llmCtx Context, opts *StreamOptions) map
 			"text": SanitizeSurrogates(llmCtx.SystemPrompt),
 		}
 		if cacheControl != nil {
-			sysBlock["cache_control"] = cloneMap(cacheControl)
+			sysBlock["cache_control"] = CloneMap(cacheControl)
 		}
 		payload["system"] = []map[string]any{sysBlock}
 	}
@@ -199,7 +199,7 @@ func buildAnthropicPayload(model Model, llmCtx Context, opts *StreamOptions) map
 				"input_schema": schema,
 			}
 			if cacheControl != nil && i == len(sortedTools)-1 {
-				td["cache_control"] = cloneMap(cacheControl)
+				td["cache_control"] = CloneMap(cacheControl)
 			}
 			toolDefs = append(toolDefs, td)
 		}
@@ -376,7 +376,7 @@ func convertAnthropicMessages(messages []Message, allowEmptySig bool, cacheContr
 			if !ok || len(blocks) == 0 {
 				continue
 			}
-			blocks[len(blocks)-1]["cache_control"] = cloneMap(cacheControl)
+			blocks[len(blocks)-1]["cache_control"] = CloneMap(cacheControl)
 			marked++
 		}
 	}
@@ -904,7 +904,7 @@ func (p *AnthropicProvider) consumeAnthropicSSE(
 					}
 				}
 				tcCopy := output.Content[idx]
-				tcCopy.Arguments = cloneMap(tcCopy.Arguments)
+				tcCopy.Arguments = CloneMap(tcCopy.Arguments)
 				cp := output.Clone()
 				stream.Push(StreamEvent{Type: EventToolCallEnd, ContentIndex: idx, ToolCall: &tcCopy, Partial: &cp})
 			}

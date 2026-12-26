@@ -9,6 +9,12 @@ export function registerToolRenderer(name, renderer) {
 }
 export const toolRenderer = name => renderers.get(name) ?? fallback
 
+export function answeredQuestion(row) {
+  const d = row.details
+  return row.kind === 'tool' && row.name === 'ask_user' && row.state === 'done' &&
+    d?.answered && d.question && d.answer ? d : null
+}
+
 export function canGroup(a, b) {
   return a?.kind === 'tool' && b?.kind === 'tool' && a.name === b.name
     && a.batch != null && a.batch === b.batch && !!toolRenderer(a.name).group
@@ -189,7 +195,7 @@ registerToolRenderer('search_transcripts', {
 })
 registerToolRenderer('memory_read', {
   icon: 'memory',
-  label: '查阅长期记忆',
+  label: '查阅记忆',
   describe: row => {
     const actMap = { list: '目录', read: '读取', search: '检索' }
     const act = actMap[row.args?.action] || row.args?.action || ''
@@ -197,11 +203,11 @@ registerToolRenderer('memory_read', {
     const summary = [act, target].filter(Boolean).join(' · ')
     return summary ? { summary } : undefined
   },
-  body: row => row.output && resultBlock(`长期记忆 · ${row.args?.slug || row.args?.query || '目录'}`, row.output),
+  body: row => row.output && resultBlock(`记忆 · ${row.args?.slug || row.args?.query || '目录'}`, row.output),
 })
 registerToolRenderer('memory_remember', {
   icon: 'memory',
-  label: '记录长期记忆',
+  label: '记录记忆',
   describe: row => {
     const stmt = row.args?.statement || ''
     return stmt ? { summary: stmt.slice(0, 48) } : undefined

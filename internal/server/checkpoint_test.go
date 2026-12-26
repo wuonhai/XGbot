@@ -14,6 +14,94 @@ import (
 	"github.com/wuonhai/XGbot/internal/store"
 )
 
+func TestJournalPreparedEnvironmentOwnership(t *testing.T) {
+	j := OpenJournalInMemory("prepared")
+	if _, err := j.Begin("test", RunBudget{}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	tools := []ai.Tool{{Name: "read", Parameters: map[string]any{"required": []string{"path"}}}}
+	for _, skill := range []string{"first", "second"} {
+		names := []string{skill}
+		if err := j.RecordPrepared("leaf", ai.Context{Tools: tools}, ai.ThinkingOff, nil, nil, nil, names...); err != nil {
+			t.Fatal(err)
+		}
+		names[0] = "changed"
+	}
+	tools[0].Parameters["required"].([]string)[0] = "changed"
+	env := j.h.environment
+	if env.Skills[0] != "second" || env.Tools[0].Parameters["required"].([]string)[0] != "path" {
+		t.Fatalf("stale or mutable environment: %+v", env)
+	}
+}
+
+func TestJournalMessageOwnership(t *testing.T) {
+	j := OpenJournalInMemory("ownership")
+	if _, err := j.Begin("test", RunBudget{}, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := func() map[string]any {
+		s, err := j.StepSnapshot(1, 1)
+		check(err)
+		return s
+	}
+	const id = json.Number("9007199254740993")
+	input := ai.Message{Role: "user", Content: []ai.ContentBlock{ai.TextBlock("original")}}
+	check(j.RecordPrepared("leaf", ai.Context{Messages: []ai.Message{input}}, ai.ThinkingOff, nil, nil, nil))
+	input.Content[0].Text = "provider edit"
+	args := map[string]any{"id": id}
+	answer := ai.Message{Role: "assistant", StopReason: ai.StopReasonToolUse, Content: []ai.ContentBlock{ai.ToolCallBlock("c", "read", args)}}
+	check(j.RecordAnswer(t.Context(), answer))
+	before := snapshot()["calls"].(map[string]*journalCall)["c"]
+	_, ok, err := j.RecordIntent("c", "read", args, true)
+	check(err)
+	if !ok {
+		t.Fatal("intent rejected")
+	}
+	if before.Started {
+		t.Error("an existing inspection snapshot changed when a tool started")
+	}
+	if saved, _ := j.SavedArgs("c"); saved["id"] != id {
+		t.Errorf("lost numeric ID precision: %v", saved["id"])
+	}
+	args["id"] = "tool edit"
+	result := ai.Message{Role: "toolResult", ToolCallID: "c", Details: map[string]any{"hits": []any{"saved"}}}
+	check(j.RecordResult(result, false))
+	result.Details.(map[string]any)["hits"].([]any)[0] = "caller edit"
+	assertStored := func(phase string) {
+		t.Helper()
+		s := snapshot()
+		msg := s["messages"].([]ai.Message)[0]
+		reply := s["answer"].(*ai.Message)
+		saved, _ := j.SavedArgs("c")
+		res, _ := j.SavedResult("c")
+		if msg.PlainText() != "original" || reply.Content[0].Arguments["id"] != id || saved["id"] != id ||
+			res.Details.(map[string]any)["hits"].([]any)[0] != "saved" {
+			t.Errorf("%s changed frozen messages: %s, %v, %v, %v", phase, msg.PlainText(), reply.Content[0].Arguments, saved, res.Details)
+		}
+	}
+	assertStored("caller")
+	s := snapshot()
+	s["messages"].([]ai.Message)[0].Content[0].Text = "inspection edit"
+	s["answer"].(*ai.Message).Content[0].Arguments["id"] = "inspection edit"
+	s["calls"].(map[string]*journalCall)["c"].Args["id"] = "inspection edit"
+	res, _ := j.SavedResult("c")
+	res.Details.(map[string]any)["hits"].([]any)[0] = "replay edit"
+	assertStored("inspection")
+	check(j.Finish(true, false))
+	act, err := j.Resume(ResumeRequest{Turn: 1, Step: 1, Attempt: 1}, nil)
+	check(err)
+	act.Recovery.Messages[0].Content[0].Text = "resume edit"
+	act.Recovery.Answer.Content[0].Arguments["id"] = "resume edit"
+	act.Recovery.Results["c"].Details.(map[string]any)["hits"].([]any)[0] = "resume edit"
+	assertStored("resume")
+}
+
 func TestJournalStreamingRecoveryAndAnswerScopes(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "xgbot.db")

@@ -514,3 +514,62 @@ func TestAgent_TransformContextFailureEmitsFailureLifecycleAndRecovers(t *testin
 		t.Fatalf("expected ErrorMessage=%q, got %q", wantErr.Error(), st.ErrorMessage)
 	}
 }
+
+func TestAgentIsolatesToolOptions(t *testing.T) {
+	args := map[string]any{"options": []string{"one", "two"}}
+	msg := ai.Message{Role: "assistant", Content: []ai.ContentBlock{ai.ToolCallBlock("ask", "ask_user", args)}}
+	a := New(AgentConfig{Messages: []ai.Message{msg}})
+	args["options"].([]string)[0] = "outside"
+	a.Messages()[0].Content[0].Arguments["options"].([]string)[1] = "inside"
+	options := a.Messages()[0].Content[0].Arguments["options"].([]string)
+	if options[0] != "one" || options[1] != "two" {
+		t.Fatalf("agent shared mutable tool options: %v", options)
+	}
+}
+
+func TestAgentHistoryCopiedAtRunBoundary(t *testing.T) {
+	m := ai.Message{Role: "toolResult", Content: []ai.ContentBlock{ai.TextBlock("saved")}, Details: map[string]any{"path": "notes"}}
+	a := New(AgentConfig{
+		Model: testModel(), Messages: slices.Repeat([]ai.Message{m}, 64),
+		TransformContext: func(_ context.Context, sys string, msgs []ai.Message) (string, []ai.Message, error) {
+			msgs[0].Details.(map[string]any)["path"] = "temporary"
+			return sys, msgs, nil
+		},
+		StreamFn: func(_ context.Context, _ ai.Model, in ai.Context, _ *ai.StreamOptions) *ai.EventStream {
+			in.Messages[0].Content[0].Text = "provider"
+			return staticStream(assistantTextMsg("done", ai.StopReasonStop))
+		},
+	})
+	// Constructing internal loop options should cost the same for a large history.
+	a.mu.Lock()
+	got := testing.AllocsPerRun(10, func() { _ = a.buildLoopConfigLocked() })
+	a.mu.Unlock()
+	if got > 8 {
+		t.Errorf("duplicated history while setting up the run: %.0f allocations", got)
+	}
+	if err := a.Prompt(t.Context(), userMsg("next")); err != nil {
+		t.Fatal(err)
+	}
+	saved := a.Messages()[0]
+	if saved.PlainText() != "saved" || saved.Details.(map[string]any)["path"] != "notes" {
+		t.Fatal("an input transform or provider changed agent history")
+	}
+}
+
+func BenchmarkAgentPrompt(b *testing.B) {
+	m := ai.Message{Role: "user", Content: []ai.ContentBlock{ai.TextBlock("summary")}}
+	a := New(AgentConfig{
+		Model: testModel(), Messages: slices.Repeat([]ai.Message{m}, 256),
+		StreamFn: func(context.Context, ai.Model, ai.Context, *ai.StreamOptions) *ai.EventStream {
+			return staticStream(assistantTextMsg("done", ai.StopReasonStop))
+		},
+	})
+	history := a.messages
+	b.ReportAllocs()
+	for b.Loop() {
+		a.messages = history
+		if err := a.Prompt(b.Context(), m); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

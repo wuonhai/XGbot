@@ -37,7 +37,7 @@ const (
 type ConnectorToolSpec struct {
 	Name        string          `json:"name"`
 	Label       string          `json:"label"`
-	Access      ConnectorAccess `json:"access"` // "read" | "write"
+	Access      ConnectorAccess `json:"access"` // "read" | "write" | "read_write"
 	Risk        string          `json:"risk"`   // "safe" | "high"
 	Outbound    bool            `json:"outbound,omitempty"`
 	Description string          `json:"description,omitempty"`
@@ -155,9 +155,12 @@ func summarizeConnectorAccess(tools []ConnectorToolSpec) (ConnectorAccess, strin
 	hasWrite := false
 	hasHigh := false
 	for _, t := range tools {
-		if t.Access == ConnectorAccessWrite {
+		switch t.Access {
+		case ConnectorAccessReadWrite:
+			hasRead, hasWrite = true, true
+		case ConnectorAccessWrite:
 			hasWrite = true
-		} else {
+		default:
 			hasRead = true
 		}
 		if t.Risk == "high" {

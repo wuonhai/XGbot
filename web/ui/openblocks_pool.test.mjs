@@ -86,6 +86,26 @@ test('pool pre-warms one standby worker, hands it off with zero extra spawn, and
   assert.equal(FakeWorker.instances[1].terminated, true)
 })
 
+test('idle expiry releases only the spare worker and the next draft can warm up again', async () => {
+  FakeWorker.instances = []
+  const pool = createOpenBlocksPool({ WorkerCtor: FakeWorker, standbyIdleMs: 8, replenishDelayMs: 200 })
+  pool.warmup()
+  const tr = pool.acquireTransport()
+  pool.warmup()
+  const [active, spare] = FakeWorker.instances
+  try {
+    await new Promise(r => setTimeout(r, 20))
+    assert.equal(active.terminated, false)
+    assert.equal(spare.terminated, true)
+    pool.warmup()
+    assert.equal(FakeWorker.instances.length, 3)
+    assert.equal(FakeWorker.instances[2].posted[0].type, 'warmup')
+  } finally {
+    tr.close()
+    pool.dispose()
+  }
+})
+
 test('optimized transport deduplicates identical render RPCs during trailing prose streaming without blocking inputs', async () => {
   FakeWorker.instances = []
   const pool = createOpenBlocksPool({

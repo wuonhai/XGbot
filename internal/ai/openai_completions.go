@@ -772,7 +772,7 @@ func (p *OpenAICompletionsProvider) consumeOpenAICompletionsSSE(
 				}
 			}
 			tcCopy := output.Content[idx]
-			tcCopy.Arguments = cloneMap(tcCopy.Arguments)
+			tcCopy.Arguments = CloneMap(tcCopy.Arguments)
 			cp := output.Clone()
 			stream.Push(StreamEvent{Type: EventToolCallEnd, ContentIndex: idx, ToolCall: &tcCopy, Partial: &cp})
 		}

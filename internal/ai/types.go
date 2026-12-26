@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
+	"slices"
 	"sync"
 )
 
@@ -225,51 +227,87 @@ func (m Message) ToolCalls() []ContentBlock {
 	return calls
 }
 
-// Clone returns a deep copy of the Message so concurrent readers never race on Content/Arguments/Usage.
+// Clone isolates the message's mutable wire data. Strings (including long
+// responses and base64 images) are immutable and safe to share.
 func (m Message) Clone() Message {
-	cp := m
-	if m.Content != nil {
-		cp.Content = make([]ContentBlock, len(m.Content))
-		for i, b := range m.Content {
-			bc := b
-			if b.Arguments != nil {
-				bc.Arguments = cloneMap(b.Arguments)
-			}
-			cp.Content[i] = bc
-		}
-	}
+	m.Content = CloneContent(m.Content)
 	if m.Usage != nil {
 		u := *m.Usage
-		if m.Usage.Cost.TotalFromProvider != nil {
-			v := *m.Usage.Cost.TotalFromProvider
+		if u.Cost.TotalFromProvider != nil {
+			v := *u.Cost.TotalFromProvider
 			u.Cost.TotalFromProvider = &v
 		}
-		cp.Usage = &u
+		m.Usage = &u
 	}
-	return cp
+	m.Details = CloneJSONValue(m.Details)
+	m.StructuredContent = CloneJSONValue(m.StructuredContent)
+	return m
 }
 
-func cloneMap(src map[string]any) map[string]any {
+// CloneMessages detaches a batch of messages for a new owner.
+func CloneMessages(msgs []Message) []Message {
+	if msgs == nil {
+		return nil
+	}
+	out := make([]Message, len(msgs))
+	for i, m := range msgs {
+		out[i] = m.Clone()
+	}
+	return out
+}
+
+// CloneContent copies the blocks and their tool arguments for a new owner.
+func CloneContent(src []ContentBlock) []ContentBlock {
+	out := slices.Clone(src)
+	for i := range out {
+		if out[i].Arguments != nil {
+			out[i].Arguments = CloneMap(out[i].Arguments)
+		}
+	}
+	return out
+}
+
+// CloneMap copies an argument or schema object, preserving a nil map.
+func CloneMap(src map[string]any) map[string]any {
 	if src == nil {
 		return nil
 	}
 	dst := make(map[string]any, len(src))
 	for k, v := range src {
-		dst[k] = cloneAny(v)
+		dst[k] = CloneJSONValue(v)
 	}
 	return dst
 }
 
-func cloneAny(v any) any {
-	switch tv := v.(type) {
+// CloneJSONValue preserves the concrete types of JSON values, including
+// 64-bit IDs. A tool with mutable typed data can implement CloneToolData
+// without making ai depend on tools. Other opaque values must be immutable.
+func CloneJSONValue(v any) any {
+	switch x := v.(type) {
 	case map[string]any:
-		return cloneMap(tv)
+		return CloneMap(x)
 	case []any:
-		cp := make([]any, len(tv))
-		for i, elem := range tv {
-			cp[i] = cloneAny(elem)
+		out := slices.Clone(x)
+		for i, item := range out {
+			out[i] = CloneJSONValue(item)
 		}
-		return cp
+		return out
+	case []map[string]any:
+		out := slices.Clone(x)
+		for i, item := range out {
+			out[i] = CloneMap(item)
+		}
+		return out
+	case map[string]string:
+		return maps.Clone(x)
+	case []string:
+		return slices.Clone(x)
+	case []byte:
+		return slices.Clone(x)
+	case json.RawMessage:
+		return slices.Clone(x)
+	case interface{ CloneToolData() any }:
+		return x.CloneToolData()
 	default:
 		return v
 	}

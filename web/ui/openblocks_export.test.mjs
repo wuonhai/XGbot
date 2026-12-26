@@ -17,13 +17,13 @@ test('slugifyTitle keeps CJK and ASCII characters while stripping unsafe path ch
 test('resolveSvgVars resolves theme CSS variables to concrete palette colors for standalone SVG/PNG export', () => {
   const raw = '<svg viewBox="0 0 200 100"><path stroke="var(--accent)" fill="none"/><text fill="var(--ink)">¥3200</text><line stroke="var(--line, #ccc)"/></svg>'
   const light = resolveSvgVars(raw, OPENBLOCKS_PALETTE)
-  assert.match(light, /stroke="#215e9c"/)
-  assert.match(light, /fill="#151517"/)
-  assert.match(light, /stroke="#e4e5e6"/)
+  assert.match(light, /stroke="#266a5c"/)
+  assert.match(light, /fill="#242420"/)
+  assert.match(light, /stroke="#e5e4df"/)
   assert.ok(!light.includes('var(--'))
 
   const dark = resolveSvgVars(raw, OPENBLOCKS_DARK_PALETTE)
-  assert.match(dark, /stroke="#67a7e6"/)
+  assert.match(dark, /stroke="#91d6bf"/)
   assert.match(dark, /fill="#f4f4f6"/)
 })
 

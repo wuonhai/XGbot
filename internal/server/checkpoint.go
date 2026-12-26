@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -24,12 +26,31 @@ func canonicalJSONEqual(a any, aPresent bool, b any, bPresent bool) bool {
 	if !aPresent {
 		return true
 	}
+	// Common tool arguments are flat JSON objects. Only take a positive
+	// match here. Decoded numbers, typed collections and nested values
+	// still go through the wire comparison below.
+	if x, ok := a.(map[string]any); ok {
+		if y, ok := b.(map[string]any); ok && (x == nil) == (y == nil) && maps.EqualFunc(x, y, sameScalar) {
+			return true
+		}
+	}
 	ba, err1 := json.Marshal(a)
 	bb, err2 := json.Marshal(b)
 	if err1 != nil || err2 != nil {
 		return false
 	}
 	return bytes.Equal(ba, bb)
+}
+
+func sameScalar(a, b any) bool {
+	switch x := a.(type) {
+	case nil, bool, string, int, int64, uint64:
+		return a == b
+	case float64:
+		y, ok := b.(float64)
+		return ok && x == y && !math.IsInf(x, 0) && math.Signbit(x) == math.Signbit(y)
+	}
+	return false
 }
 
 // InboxKind enumerates persistent inbox message types.
@@ -118,6 +139,19 @@ type preparedEnvironment struct {
 	Tools        []ai.Tool `json:"tools"`
 }
 
+func (p *preparedEnvironment) clone() *preparedEnvironment {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Skills = slices.Clone(p.Skills)
+	cp.Tools = slices.Clone(p.Tools)
+	for i := range cp.Tools {
+		cp.Tools[i].Parameters = ai.CloneMap(cp.Tools[i].Parameters)
+	}
+	return &cp
+}
+
 func (p *preparedEnvironment) validateTools(tools []agent.Tool) error {
 	current := make(map[string]agent.Tool, len(tools))
 	for _, tool := range tools {
@@ -166,6 +200,10 @@ type outputPatch struct {
 	Block int      `json:"block"`
 	Keep  int      `json:"keep"`
 	Tail  []string `json:"tail"`
+
+	// Live providers already produced the complete string. Replay only has
+	// the persisted suffix and must reconstruct it.
+	continued string
 }
 
 func computeOutputPatch(oldBlocks, newBlocks []string) *outputPatch {
@@ -176,19 +214,14 @@ func computeOutputPatch(oldBlocks, newBlocks []string) *outputPatch {
 	if block == len(oldBlocks) && block == len(newBlocks) {
 		return nil
 	}
-	keep := 0
+	patch := &outputPatch{Block: block, Tail: make([]string, len(newBlocks)-block)}
+	copy(patch.Tail, newBlocks[block:])
 	if block < len(oldBlocks) && block < len(newBlocks) && strings.HasPrefix(newBlocks[block], oldBlocks[block]) {
-		keep = len(oldBlocks[block])
+		patch.Keep = len(oldBlocks[block])
+		patch.continued = newBlocks[block]
+		patch.Tail[0] = patch.continued[patch.Keep:]
 	}
-	tail := make([]string, 0, len(newBlocks)-block)
-	for i := block; i < len(newBlocks); i++ {
-		if i == block {
-			tail = append(tail, newBlocks[i][keep:])
-		} else {
-			tail = append(tail, newBlocks[i])
-		}
-	}
-	return &outputPatch{Block: block, Keep: keep, Tail: tail}
+	return patch
 }
 
 type outputDraft struct {
@@ -198,14 +231,18 @@ type outputDraft struct {
 }
 
 func (d *outputDraft) apply(seq uint64, patch outputPatch) error {
-	if patch.Block > len(d.blocks) {
+	if patch.Block < 0 || patch.Block > len(d.blocks) || patch.Keep < 0 {
 		return errors.New("invalid stream suffix")
 	}
 	if patch.Keep > 0 {
 		if patch.Block >= len(d.blocks) || len(d.blocks[patch.Block]) != patch.Keep || len(patch.Tail) == 0 {
 			return errors.New("invalid stream suffix")
 		}
-		d.blocks[patch.Block] += patch.Tail[0]
+		if patch.continued != "" {
+			d.blocks[patch.Block] = patch.continued
+		} else {
+			d.blocks[patch.Block] += patch.Tail[0]
+		}
 		d.blocks = append(d.blocks[:patch.Block+1], patch.Tail[1:]...)
 	} else {
 		d.blocks = append(d.blocks[:patch.Block], patch.Tail...)
@@ -1490,6 +1527,27 @@ func (j *Journal) Turns() []map[string]any {
 	return turns
 }
 
+func snapshotMessage(msg *ai.Message) *ai.Message {
+	if msg == nil {
+		return nil
+	}
+	cp := msg.Clone()
+	return &cp
+}
+
+// A running call can change immediately after StepSnapshot releases the lock.
+func snapshotCalls(calls map[string]*journalCall) map[string]*journalCall {
+	out := make(map[string]*journalCall, len(calls))
+	for id, call := range calls {
+		cp := *call
+		cp.Args = ai.CloneMap(call.Args)
+		cp.Result = snapshotMessage(call.Result)
+		cp.Nested = ai.CloneJSONValue(call.Nested).([]any)
+		out[id] = &cp
+	}
+	return out
+}
+
 // StepSnapshot returns detailed inspection data for GET /sessions/{id}/turns/{turn}/steps/{step}.
 func (j *Journal) StepSnapshot(turn, step int) (map[string]any, error) {
 	j.mu.Lock()
@@ -1518,8 +1576,18 @@ func (j *Journal) StepSnapshot(turn, step int) (map[string]any, error) {
 				if st.inboxID != nil {
 					inboxVal = *st.inboxID
 				}
-				msgsCopy := make([]ai.Message, len(msgs))
-				copy(msgsCopy, msgs)
+				for i := range msgs {
+					msgs[i] = msgs[i].Clone()
+				}
+				failures := slices.Clone(st.failures)
+				for i := range failures {
+					failures[i].Message = failures[i].Message.Clone()
+				}
+				truncated := slices.Clone(st.truncatedAttempts)
+				for i := range truncated {
+					truncated[i].Answer = truncated[i].Answer.Clone()
+					truncated[i].Calls = snapshotCalls(truncated[i].Calls)
+				}
 				return map[string]any{
 					"turn":              turn,
 					"step":              step,
@@ -1527,15 +1595,15 @@ func (j *Journal) StepSnapshot(turn, step int) (map[string]any, error) {
 					"leaf":              st.leaf,
 					"model":             model,
 					"thinkingLevel":     thinking,
-					"messages":          msgsCopy,
-					"context":           st.contextReport,
-					"answer":            st.answer,
+					"messages":          msgs,
+					"context":           ai.CloneMap(st.contextReport),
+					"answer":            snapshotMessage(st.answer),
 					"loopGuard":         st.report,
-					"calls":             st.calls,
-					"failedAttempts":    st.failures,
-					"truncatedAttempts": st.truncatedAttempts,
+					"calls":             snapshotCalls(st.calls),
+					"failedAttempts":    failures,
+					"truncatedAttempts": truncated,
 					"outputs":           st.outputs(turn, step, t.status == StatusRunning && step == len(t.steps)),
-					"parallelTools":     st.parallelTools,
+					"parallelTools":     slices.Clone(st.parallelTools),
 					"inboxId":           inboxVal,
 					"status":            st.status(),
 					"stopReason":        stopVal,
@@ -1743,23 +1811,11 @@ func (j *Journal) resume(req ResumeRequest, tools []agent.Tool, disabledSkills [
 	}
 
 	st = j.h.currentStep()
-	msgsCopy := make([]ai.Message, len(j.h.messages))
-	copy(msgsCopy, j.h.messages)
 	results := make(map[string]ai.Message)
 	for id, c := range st.calls {
 		if c.Result != nil {
-			results[id] = *c.Result
+			results[id] = c.Result.Clone()
 		}
-	}
-	var ansCopy *ai.Message
-	if st.answer != nil {
-		cp := *st.answer
-		ansCopy = &cp
-	}
-	var contCopy *ai.Message
-	if st.continuation != nil {
-		cp := *st.continuation
-		contCopy = &cp
 	}
 	thinking := st.thinking
 	if thinking == "" && j.h.settings != nil {
@@ -1770,12 +1826,12 @@ func (j *Journal) resume(req ResumeRequest, tools []agent.Tool, disabledSkills [
 		Kind: StartResume,
 		Leaf: st.leaf,
 		Recovery: &StepRecovery{
-			environment:  j.h.environment,
+			environment:  j.h.environment.clone(),
 			Leaf:         st.leaf,
-			Messages:     msgsCopy,
+			Messages:     ai.CloneMessages(j.h.messages),
 			Thinking:     thinking,
-			Answer:       ansCopy,
-			Continuation: contCopy,
+			Answer:       snapshotMessage(st.answer),
+			Continuation: snapshotMessage(st.continuation),
 			Results:      results,
 			Regenerate:   isRegenerate,
 		},
@@ -1832,16 +1888,18 @@ func (j *Journal) RecordPrepared(
 			allMessages[inbox.index].Content = []ai.ContentBlock{ai.TextBlock("<system-reminder>\nThe user sent a new message while you were working:\n" + item.Message + "\n\nAddress the message above as you continue this turn.\n</system-reminder>")}
 		}
 	}
-	env := &preparedEnvironment{SystemPrompt: input.SystemPrompt, Tools: input.Tools, Skills: skills}
-	if prev := j.h.environment; prev != nil && prev.SystemPrompt == env.SystemPrompt && canonicalJSONEqual(prev.Tools, true, env.Tools, true) {
-		env = nil
+	var env *preparedEnvironment
+	if prev := j.h.environment; prev == nil || prev.SystemPrompt != input.SystemPrompt ||
+		!slices.Equal(prev.Skills, skills) || !canonicalJSONEqual(prev.Tools, prev.Tools != nil, input.Tools, input.Tools != nil) {
+		env = (&preparedEnvironment{SystemPrompt: input.SystemPrompt, Tools: input.Tools, Skills: skills}).clone()
 	}
 	keep := 0
 	for keep < len(j.h.messages) && keep < len(allMessages) && messagesEqual(j.h.messages[keep], allMessages[keep]) {
 		keep++
 	}
-	tail := make([]ai.Message, len(allMessages)-keep)
-	copy(tail, allMessages[keep:])
+	// Only the changed suffix crosses into the journal. The provider still
+	// owns its input and may transform it after the step is recorded.
+	tail := ai.CloneMessages(allMessages[keep:])
 	return j.appendRecordLocked(journalRecord{
 		Event:         "prepared",
 		Environment:   env,
@@ -1849,19 +1907,38 @@ func (j *Journal) RecordPrepared(
 		Keep:          keep,
 		Tail:          tail,
 		Thinking:      thinking,
-		ContextReport: contextReport,
+		ContextReport: ai.CloneMap(contextReport),
 		InboxID:       inboxID,
-		ParallelTools: parallelTools,
+		ParallelTools: slices.Clone(parallelTools),
 	}, true, inbox)
 }
 
+// Compare the fixed fields directly. Only open-ended tool payloads need JSON
+// comparison: a number decoded from the Journal can have a different Go type.
 func messagesEqual(a, b ai.Message) bool {
-	if a.Role != b.Role || a.Timestamp != b.Timestamp || a.ToolCallID != b.ToolCallID || len(a.Content) != len(b.Content) {
+	if a.Role != b.Role || a.Timestamp != b.Timestamp || a.ToolCallID != b.ToolCallID ||
+		a.API != b.API || a.Provider != b.Provider || a.Model != b.Model || a.ThinkingLevel != b.ThinkingLevel ||
+		a.StopReason != b.StopReason || a.ErrorMessage != b.ErrorMessage || a.ResponseModel != b.ResponseModel ||
+		a.DurationMs != b.DurationMs || a.ToolName != b.ToolName || a.IsError != b.IsError ||
+		(a.Content == nil) != (b.Content == nil) || len(a.Content) != len(b.Content) {
 		return false
 	}
-	ba, _ := json.Marshal(a)
-	bb, _ := json.Marshal(b)
-	return bytes.Equal(ba, bb)
+	if a.Usage != b.Usage && (a.Usage == nil || b.Usage == nil ||
+		(*a.Usage != *b.Usage && !canonicalJSONEqual(a.Usage, true, b.Usage, true))) {
+		return false
+	}
+	for i := range a.Content {
+		x, y := &a.Content[i], &b.Content[i]
+		if x.Type != y.Type || x.Text != y.Text || x.TextSignature != y.TextSignature ||
+			x.Thinking != y.Thinking || x.ThinkingSignature != y.ThinkingSignature || x.Redacted != y.Redacted ||
+			x.Data != y.Data || x.MimeType != y.MimeType || x.ID != y.ID || x.Name != y.Name ||
+			x.ThoughtSignature != y.ThoughtSignature ||
+			!canonicalJSONEqual(x.Arguments, len(x.Arguments) > 0, y.Arguments, len(y.Arguments) > 0) {
+			return false
+		}
+	}
+	return canonicalJSONEqual(a.Details, a.Details != nil, b.Details, b.Details != nil) &&
+		canonicalJSONEqual(a.StructuredContent, a.StructuredContent != nil, b.StructuredContent, b.StructuredContent != nil)
 }
 
 // ModelAllowed checks budget/pause/loop-guard gates before a step or model dispatch.
@@ -2008,10 +2085,9 @@ func (j *Journal) RecordAnswer(ctx context.Context, msg ai.Message) error {
 	if ctx.Err() != nil || j.h.aborted() || j.h.currentStep() == nil {
 		return nil
 	}
-	cp := msg
 	return j.appendLocked(journalRecord{
 		Event:     "answer",
-		AnswerMsg: &cp,
+		AnswerMsg: snapshotMessage(&msg),
 	}, true)
 }
 
@@ -2069,7 +2145,7 @@ func (j *Journal) RecordIntent(id, name string, args map[string]any, safe bool) 
 	if err := j.appendLocked(journalRecord{
 		Event: "intent",
 		ID:    id,
-		Args:  args,
+		Args:  ai.CloneMap(args),
 		Safe:  safe,
 	}, true); err != nil {
 		return "", false, err
@@ -2085,10 +2161,9 @@ func (j *Journal) RecordResult(msg ai.Message, terminate bool) error {
 	if st == nil || st.calls[msg.ToolCallID] == nil || st.calls[msg.ToolCallID].Result != nil {
 		return nil
 	}
-	cp := msg
 	return j.appendLocked(journalRecord{
 		Event:     "result",
-		ResultMsg: &cp,
+		ResultMsg: snapshotMessage(&msg),
 		Terminate: terminate,
 	}, true)
 }
@@ -2116,8 +2191,7 @@ func (j *Journal) SavedResult(toolCallID string) (*ai.Message, bool) {
 	if c == nil || c.Result == nil {
 		return nil, false
 	}
-	cp := *c.Result
-	return &cp, true
+	return snapshotMessage(c.Result), true
 }
 
 // SavedArgs returns previously approved/recorded arguments for toolCallID.
@@ -2132,7 +2206,7 @@ func (j *Journal) SavedArgs(toolCallID string) (map[string]any, bool) {
 	if c == nil || c.Args == nil {
 		return nil, false
 	}
-	return cloneArgsMap(c.Args), true
+	return ai.CloneMap(c.Args), true
 }
 
 // SkipToolResult returns a skip ToolResult if the batch was aborted or interrupted.

@@ -753,20 +753,8 @@ func isTurnStartEntry(entry SessionEntry) bool {
 
 func isContextCutCandidate(entry SessionEntry) bool {
 	switch entry.Type {
-	case EntryTypeCompaction:
-		return false
 	case EntryTypeMessage:
-		if entry.Message == nil {
-			return false
-		}
-		switch entry.Message.Role {
-		case "toolResult", "system":
-			return false
-		case "user", "assistant":
-			return true
-		default:
-			return len(entryToContextMessages(entry)) > 0
-		}
+		return entry.Message != nil && entry.Message.Role != "toolResult" && entry.Message.Role != "system"
 	case EntryTypeBranchSummary:
 		return entry.Summary != ""
 	default:
@@ -811,10 +799,11 @@ func FindCutPoint(entries []SessionEntry, startIdx, endIdx, keepRecentTokens int
 		accumulated := 0
 		selected := cutPoints[0]
 		for i := end - 1; i >= start; i-- {
-			entryTokens := 0
-			for _, m := range entryToContextMessages(entries[i]) {
-				entryTokens += EstimateMessageTokens(m)
+			m, ok := contextMessage(entries[i])
+			if !ok {
+				continue
 			}
+			entryTokens := EstimateMessageTokens(m)
 			if entryTokens == 0 {
 				continue
 			}
@@ -837,8 +826,7 @@ func FindCutPoint(entries []SessionEntry, startIdx, endIdx, keepRecentTokens int
 
 	// Include immediately preceding non-context metadata entries (model/thinking/label/session_info).
 	for cutIndex > start {
-		prev := entries[cutIndex-1]
-		if prev.Type == EntryTypeCompaction || len(entryToContextMessages(prev)) > 0 {
+		if _, ok := contextMessage(entries[cutIndex-1]); ok {
 			break
 		}
 		cutIndex--
@@ -902,7 +890,7 @@ func PruneOversizedToolResults(messages []ai.Message, thresholdChars, headChars,
 				prunedChars := utf8.RuneCountInString(prunedText)
 
 				if prunedChars < totalChars {
-					newMsg := *cloneMessage(&msg)
+					newMsg := msg.Clone()
 					newContent := make([]ai.ContentBlock, 0, 1+len(preservedNonText))
 					newContent = append(newContent, ai.TextBlock(prunedText))
 					newContent = append(newContent, preservedNonText...)
@@ -921,7 +909,7 @@ func PruneOversizedToolResults(messages []ai.Message, thresholdChars, headChars,
 				}
 			}
 		}
-		out = append(out, *cloneMessage(&msg))
+		out = append(out, msg.Clone())
 	}
 
 	return PruneToolResultsOutput{
@@ -1246,26 +1234,30 @@ func PrepareCompactionWithKeepRecent(pathEntries []SessionEntry, settings Compac
 		boundaryStart = 1
 	}
 
-	ctx := BuildSessionContext(pathEntries, leafID)
-	tokensBefore := EstimateSessionContextTokens(ctx.Messages)
-
 	cut := FindCutPoint(activeEntries, boundaryStart, len(activeEntries), keepRecentTokens)
 	if cut.FirstKeptEntryIndex < 0 || cut.FirstKeptEntryIndex >= len(activeEntries) {
 		return nil
 	}
 	firstKeptID := activeEntries[cut.FirstKeptEntryIndex].ID
 
+	// BuildContextEntries already detached these messages. Reuse them for
+	// token accounting and the summary instead of walking the branch again.
+	messages := make([]ai.Message, 0, len(activeEntries))
 	var msgsToSummarize []ai.Message
-	for i := boundaryStart; i < cut.FirstKeptEntryIndex; i++ {
-		if activeEntries[i].Type == EntryTypeCompaction {
+	for i, entry := range activeEntries {
+		if i > 0 && entry.Type == EntryTypeCompaction {
 			continue
 		}
-		for _, m := range entryToContextMessages(activeEntries[i]) {
-			if m.Role != "system" {
-				msgsToSummarize = append(msgsToSummarize, m)
-			}
+		m, ok := contextMessage(entry)
+		if !ok {
+			continue
+		}
+		messages = append(messages, m)
+		if i >= boundaryStart && i < cut.FirstKeptEntryIndex && m.Role != "system" {
+			msgsToSummarize = append(msgsToSummarize, m)
 		}
 	}
+	tokensBefore := EstimateSessionContextTokens(messages)
 	if len(msgsToSummarize) == 0 {
 		return nil
 	}

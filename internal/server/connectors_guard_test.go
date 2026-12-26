@@ -13,6 +13,33 @@ import (
 	"time"
 )
 
+func TestConnectorAccessSummary(t *testing.T) {
+	read := ConnectorToolSpec{Access: ConnectorAccessRead}
+	write := ConnectorToolSpec{Access: ConnectorAccessWrite}
+	both := ConnectorToolSpec{Access: ConnectorAccessReadWrite}
+	finance := defaultMCPGrantedTools(mcpEntry{Name: "finance", ID: "mcp_finance"})
+	for _, tc := range []struct {
+		name  string
+		tools []ConnectorToolSpec
+		want  ConnectorAccess
+		label string
+	}{
+		{"read", []ConnectorToolSpec{read}, ConnectorAccessRead, "只读"},
+		{"write", []ConnectorToolSpec{write}, ConnectorAccessWrite, "写入"},
+		{"separate", []ConnectorToolSpec{read, write}, ConnectorAccessReadWrite, "读写"},
+		{"combined", []ConnectorToolSpec{both}, ConnectorAccessReadWrite, "读写"},
+		{"mixed", []ConnectorToolSpec{both, read}, ConnectorAccessReadWrite, "读写"},
+		{"financial app", finance, ConnectorAccessReadWrite, "高危动作需确认"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, summary := summarizeConnectorAccess(tc.tools)
+			if got != tc.want || !strings.Contains(summary, tc.label) {
+				t.Errorf("got %q (%s), want %q including %q", got, summary, tc.want, tc.label)
+			}
+		})
+	}
+}
+
 func TestConnectorCapabilityIsolationAndTerminalOptIn(t *testing.T) {
 	cwd := t.TempDir()
 	cfg := DefaultServerConfig()

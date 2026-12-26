@@ -67,33 +67,33 @@ export function alignOpenBlocksTables(frameDoc) {
 
 // Sandboxed frames cannot inherit the host's paper and ink CSS variables.
 export const OPENBLOCKS_PALETTE = Object.freeze({
-  bg: '#fbfbfc',
+  bg: '#faf9f6',
   panel: '#ffffff',
-  ink: '#151517',
-  line: '#e4e5e6',
-  muted: '#64676b',
-  accent: '#215e9c',
-  pill: '#e7f2ff',
+  ink: '#242420',
+  line: '#e5e4df',
+  muted: '#676762',
+  accent: '#266a5c',
+  pill: '#edf5f1',
   good: '#15803d',
   warn: '#b45309',
   bad: '#b91c1c',
-  brand: '#17181b',
+  brand: '#292822',
   'on-brand': '#ffffff',
 })
 
 export const OPENBLOCKS_DARK_PALETTE = Object.freeze({
-  bg: '#1b1c1e',
-  panel: '#292a2e',
+  bg: '#1b1b1a',
+  panel: '#272726',
   ink: '#f4f4f6',
-  line: '#383a3f',
+  line: '#40403d',
   muted: '#bdc1c8',
-  accent: '#67a7e6',
-  pill: '#23384e',
+  accent: '#91d6bf',
+  pill: '#213c35',
   good: '#34d399',
   warn: '#fbbf24',
   bad: '#f87171',
   brand: '#f4f4f6',
-  'on-brand': '#1b1c1e',
+  'on-brand': '#1b1b1a',
 })
 
 export function paletteForTheme(theme) {

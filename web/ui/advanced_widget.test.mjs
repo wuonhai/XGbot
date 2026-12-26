@@ -51,7 +51,7 @@ test('assembleStandaloneWidgetHtml builds offline shareable HTML with theme toke
   assert.match(html, /<!doctype html>/i)
   assert.match(html, /<title>营收占比饼图<\/title>/)
   assert.match(html, /data-theme="dark"/)
-  assert.match(html, /--accent:\s*#67a7e6/)
+  assert.match(html, /--accent:\s*#91d6bf/)
   assert.match(html, /\.c-blue\b/)
   assert.match(html, /window\.xgbot\s*=/)
   assert.match(html, /Pie Chart/)

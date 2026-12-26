@@ -12,6 +12,46 @@ import (
 	"github.com/wuonhai/XGbot/internal/ai"
 )
 
+func TestCompactionCutReadsWithoutCopyingMessages(t *testing.T) {
+	sm := InMemory(t.TempDir())
+	for range 96 {
+		if _, err := sm.AppendMessage(userMsg("a short paragraph")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries := sm.GetBranch()
+	if got := testing.AllocsPerRun(20, func() {
+		FindCutPoint(entries, 0, len(entries), 8192)
+	}); got > 16 {
+		t.Fatalf("read-only cut point selection took %.0f allocations", got)
+	}
+	prep := PrepareCompactionWithKeepRecent(entries, DefaultCompactionSettings(), 3)
+	if prep == nil || len(prep.MessagesToSummarize) == 0 {
+		t.Fatal("missing summary input")
+	}
+	prep.MessagesToSummarize[0].Content[0].Text = "changed"
+	if entries[0].Message.PlainText() != "a short paragraph" {
+		t.Fatal("summary input changed the caller's history")
+	}
+}
+
+func BenchmarkPrepareCompaction(b *testing.B) {
+	sm := InMemory(b.TempDir())
+	for range 256 {
+		if _, err := sm.AppendMessage(userMsg("a short paragraph")); err != nil {
+			b.Fatal(err)
+		}
+	}
+	entries := sm.GetBranch()
+	settings := DefaultCompactionSettings()
+	b.ReportAllocs()
+	for b.Loop() {
+		if PrepareCompactionWithKeepRecent(entries, settings, 128) == nil {
+			b.Fatal("missing summary input")
+		}
+	}
+}
+
 func TestCompactionSettings_EffectiveBudget(t *testing.T) {
 	s := DefaultCompactionSettings()
 

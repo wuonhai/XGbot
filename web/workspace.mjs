@@ -1,6 +1,7 @@
-import { $, button, el, icon } from './dom.mjs'
+import { $, button, el, erase, icon, motionAllowed, reveal, dissolve, setText, toggleDrawer } from './dom.mjs'
 import { markdown, toast } from './view.mjs'
 import { taskLabels } from './timeline.mjs'
+import { answeredQuestion } from './tools.mjs'
 
 function load(key, fallback) {
   try { return JSON.parse(localStorage.getItem('xgbot.' + key)) ?? fallback }
@@ -47,6 +48,10 @@ const timeOf = ts => new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit',
 
 function schedules({ modal, state, request, refresh, go }) {
   const zoneName = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+  function dailyTime(cron) {
+    const match = cron?.match(/^(\d+) (\d+) \* \* \*$/)
+    if (match) return match[2].padStart(2, '0') + ':' + match[1].padStart(2, '0')
+  }
   let entries = [], timer
   function sync(jobs) {
     const tasks = state().board?.tasks || []
@@ -92,30 +97,35 @@ function schedules({ modal, state, request, refresh, go }) {
     if (r.nextAt <= Date.now() && current && !['completed', 'aborted', 'history'].includes(current)) return '等待上一轮 · ' + taskLabels[current]
     return '下次 ' + stamp(r.nextAt)
   }
-  function edit(job) {
+  function editor(job, row) {
     const { board } = state()
-    if (!board) return toast('请先连接时间线')
     const form = el('form', 'localForm scheduleForm')
     const title = field('reminderTitle', '任务名称', job?.title || '')
+    title.placeholder = '例如，每周整理一次账单'
     title.maxLength = 200
     const prompt = el('textarea')
     prompt.id = 'schedulePrompt'
     prompt.ariaLabel = '执行指令'
     prompt.placeholder = '告诉助手要做什么，留空时使用任务名称'
     prompt.value = job?.prompt || ''
-    const daily = job?.cron?.match(/^(\d+) (\d+) \* \* \*$/)
-    const kind = option('scheduleKind', '频率', [['once', '仅一次'], ['daily', '每天'], ['cron', '自定义 Cron']],
+    const daily = dailyTime(job?.cron)
+    const kind = option('scheduleKind', '频率', [['once', '仅一次'], ['daily', '每天'], ['cron', '自定义']],
       daily ? 'daily' : job?.cron ? 'cron' : 'once')
     const fallback = Date.now() + 3600000
     const when = field('reminderTime', '执行时间', dateTime(new Date(job?.at || fallback)), 'datetime-local')
     when.step = '1'
-    const time = field('dailyTime', '每天执行时间', daily ? daily[2].padStart(2, '0') + ':' + daily[1].padStart(2, '0')
-      : dateTime(new Date(fallback)).slice(11, 16), 'time')
+    const time = field('dailyTime', '每天执行时间', daily || dateTime(new Date(fallback)).slice(11, 16), 'time')
     const cron = field('cronExpression', 'Cron 表达式', job?.cron || '0 9 * * MON-FRI')
     const zone = field('scheduleZone', '时区', job?.timezone || zoneName)
     const policy = option('misfire', '错过执行时', [['latest', '只补最近一次'], ['skip', '跳过错过的任务']], job?.misfire || 'latest')
     const grid = el('div', 'scheduleGrid')
-    grid.append(line('频率', kind), line('本地时间', when), line('执行时间', time), line('分 时 日 月 星期', cron), line('时区', zone), line('错过执行时', policy))
+    grid.append(line('频率', kind), line('本地时间', when), line('执行时间', time), line('Cron 表达式', cron))
+    const details = el('details', 'scheduleDetails')
+    const more = el('summary', '', '更多安排')
+    more.append(icon('chevron'))
+    details.append(more, line('时区', zone), line('错过执行时', policy))
+    if (job && (job.misfire === 'skip' || (job.cron && job.timezone !== zoneName))) details.open = true
+    zone.oninvalid = () => { details.open = true }
     kind.onchange = () => {
       for (const [node, visible] of [[when, kind.value === 'once'], [time, kind.value === 'daily'], [cron, kind.value === 'cron'], [zone, kind.value !== 'once']]) {
         node.disabled = !visible
@@ -125,7 +135,7 @@ function schedules({ modal, state, request, refresh, go }) {
     kind.onchange()
     const warning = el('small', 'taskError')
     warning.setAttribute('role', 'alert')
-    const saveButton = action('saveReminder', job ? '保存修改' : '创建预定任务')
+    const saveButton = action('saveReminder', job ? '保存修改' : '设定时间')
     const actions = el('div', 'scheduleActions')
     const path = '/schedules' + (job ? '/' + encodeURIComponent(job.id) : '')
     let key, previous
@@ -136,14 +146,24 @@ function schedules({ modal, state, request, refresh, go }) {
       previous = signature
       warning.textContent = ''
       for (const b of actions.children) b.disabled = true
+      const removing = method === 'DELETE' && actions.querySelector('#removeReminder')
+      if (removing) removing.ariaBusy = 'true'
       try {
         await request(path, body, method === 'POST' ? key : undefined, method)
+        if (removing) {
+          if (form.isConnected) $('dialog').close()
+          await erase(row)
+          toast('计划已删除，已执行的任务仍会保留')
+        }
         await refresh()
         if (form.isConnected) $('dialog').close()
       } catch (err) {
         warning.textContent = err.status === 400 ? '请检查时间、时区和五段 Cron 表达式。单次任务需要选择未来时间。' :
           err.status === 409 ? '任务正在派发或已更改，请刷新后重试。' : err.message
-      } finally { for (const b of actions.children) b.disabled = false }
+      } finally {
+        if (removing) removing.ariaBusy = 'false'
+        for (const b of actions.children) b.disabled = false
+      }
     }
     form.onsubmit = e => {
       e.preventDefault()
@@ -157,8 +177,8 @@ function schedules({ modal, state, request, refresh, go }) {
       else body.cron = kind.value === 'daily' ? [m, h, '*', '*', '*'].join(' ') : cron.value.trim()
       change(job ? 'PUT' : 'POST', body)
     }
-    form.append(line('任务名称', title), line('执行指令', prompt), grid,
-      el('p', 'hint', '由 XGbot 服务自动执行，关闭页面后仍会运行。每次生成独立任务，需要审批时会等待确认。'), warning)
+    form.append(line('任务名称', title), line('要做什么', prompt), grid, details,
+      el('p', 'hint', '到点后我会开始新的任务。可以关掉网页，请保持服务运行。'), warning)
     if (job) {
       const last = board.tasks.find(t => t.id === job.lastTaskId)
       if (last) {
@@ -181,33 +201,37 @@ function schedules({ modal, state, request, refresh, go }) {
     }
     actions.append(saveButton)
     form.append(actions)
-    modal(job ? '编辑预定任务' : '预定任务', form)
-    title.focus()
+    return { form, title }
   }
   function render(group) {
     for (const r of entries) {
-      const caption = r.cron ? r.cron + ' · ' + r.timezone : '单次 · ' + stamp(r.at)
-      const node = item('calendar', r.title, caption, status(r), () => edit(r))
+      const daily = dailyTime(r.cron)
+      const zone = r.timezone && r.timezone !== zoneName ? ' · ' + r.timezone : ''
+      const caption = r.cron ? (daily ? '每天 ' + daily : '自定义周期') + zone : '单次 · ' + stamp(r.at)
+      const node = item('calendar', r.title, caption, status(r), () => {
+        const { form, title } = editor(r, node)
+        modal('编辑定时任务', form)
+        title.focus()
+      })
       node.classList.add('reminder')
       group.append(node)
     }
-    group.append(action('reminders', '新建预定任务', () => edit(), 'allTasks'))
   }
-  return { sync, render, count: () => entries.filter(r => r.enabled).length }
+  return { sync, render, editor, hasEntries: () => entries.length > 0 }
 }
 
 export function mountWorkspace({
-  modal, openSettings, closePopovers, sidebar, sessionBucket,
-  openSession, openTopic, state, buildSegmented, request, refresh,
+  modal, closePopovers, sidebar, sessionBucket,
+  openSession, openTopic, state, request, refresh,
 }) {
   const dialog = $('dialog')
-  const tabs = [...document.querySelectorAll('#profileTabs button')]
+  const allTabs = [...document.querySelectorAll('#profileTabs button')]
+  let tabs = allTabs.filter(t => !t.hidden)
   const content = $('#profileContent')
   const wide = matchMedia('(min-width: 1080px)')
   const mobile = matchMedia('(max-width: 760px)')
   let tab = 'tasks', prev, agentName = load('agentName', 'XGbot')
   let bot = null, savingBot = false
-  let connectors = [], rules = [], connVer = 0, savingConn = false
   const schedule = schedules({ modal, state, request, refresh, go })
   const collapsed = new Set()
 
@@ -230,9 +254,10 @@ export function mountWorkspace({
 
   function newTask(topic) {
     const { board, topicIndex } = state()
-    if (!board) return toast('请先连接时间线')
-    const form = el('form', 'localForm')
+    if (!board) return toast('暂时无法创建任务，请稍后再试')
+    const form = el('form', 'localForm manualForm')
     const title = field('taskTitle', '任务名称', topic?.title || '')
+    title.placeholder = '给任务起个名字'
     title.maxLength = 120
     const source = el('select')
     source.ariaLabel = '关联主题'
@@ -242,13 +267,15 @@ export function mountWorkspace({
     const extract = el('input')
     extract.type = 'checkbox'
     const option = el('label', 'repeat')
-    option.append(extract, '先用模型整理最近的聊天')
-    option.hidden = !topicIndex.pending
-    const help = el('small', 'hint', '只引用一个主题的相关片段。创建后，发送第一条消息开始执行。')
+    option.append(extract, '先整理最近的聊天')
+    const help = el('small', 'hint', '创建后，发一条消息就可以开始了。')
     const submit = action('saveTask', '创建任务')
     const warning = el('small', 'taskError')
     warning.setAttribute('role', 'alert')
-    form.append(title, source, option, help, warning, submit)
+    form.append(title)
+    if (topicIndex.topics.length) form.append(source)
+    if (topicIndex.pending) form.append(option)
+    form.append(help, warning, submit)
     let key, previous
     form.onsubmit = async e => {
       e.preventDefault()
@@ -273,7 +300,31 @@ export function mountWorkspace({
         submit.textContent = '重试创建'
       }
     }
-    modal('新建任务', form)
+    if (topic) modal('从主题创建任务', form)
+    else {
+      const modes = el('div', 'taskModes')
+      const manual = action('manualTask', '手动开始', () => choose(false), 'mode')
+      const timed = action('reminders', '定时执行', () => choose(true), 'mode')
+      manual.prepend(icon('chat'))
+      timed.prepend(icon('calendar'))
+      modes.append(manual, timed)
+      let active = { form, title }, scheduled
+      function choose(useTime) {
+        if (active.form.querySelector('button:disabled')) return
+        if (useTime) scheduled ??= schedule.editor()
+        const target = useTime ? scheduled : { form, title }
+        if (target.form === active.form) return
+        target.title.value = active.title.value
+        active.form.replaceWith(target.form)
+        active = target
+        manual.ariaPressed = String(!useTime)
+        timed.ariaPressed = String(useTime)
+        reveal(active.form)
+      }
+      manual.ariaPressed = 'true'
+      timed.ariaPressed = 'false'
+      modal('新建任务', modes, form)
+    }
     title.focus()
     if (topic) title.select()
   }
@@ -310,8 +361,13 @@ export function mountWorkspace({
   }
 
   let extracting = false, query = ''
+  function emptyPanel(glyph, title, description) {
+    const box = el('div', 'empty panelEmpty')
+    box.append(icon(glyph), el('strong', '', title), el('p', '', description))
+    content.append(box)
+  }
   function topics(index) {
-    const extract = action('extractTopics', extracting ? '正在整理主题…' : index.pending ? '整理最近聊天 · ' + index.pending + ' 段' : '暂无待整理的聊天', async () => {
+    const extract = action('extractTopics', extracting ? '正在整理…' : '整理最近的聊天', async () => {
       extracting = true
       update()
       try {
@@ -325,7 +381,17 @@ export function mountWorkspace({
         update()
       }
     }, 'panelButton')
-    extract.disabled = extracting || !index.pending
+    if (index.pending || extracting) {
+      extract.disabled = extracting
+      extract.prepend(icon(extracting ? 'refresh' : 'notes'))
+      content.append(extract)
+    }
+    if (!index.topics.length) {
+      emptyPanel('chat', '还没有主题', index.pending
+        ? '整理后，你可以接着聊，也可以把一个主题变成任务。'
+        : '聊过几轮后，就可以在这里把相关的对话整理到一起。')
+      return
+    }
     const search = field('topicSearch', '搜索主题', query, 'search')
     const list = el('div')
     search.oninput = () => {
@@ -336,10 +402,10 @@ export function mountWorkspace({
         n.classList.add('topicItem')
         list.append(n)
       }
-      if (!list.children.length) list.append(el('p', 'empty', query ? '没有匹配的主题' : '聊天整理后，主题会出现在这里。'))
+      if (!list.children.length) list.append(el('p', 'empty', '没有匹配的主题'))
     }
     search.oninput()
-    content.append(extract, el('p', 'hint', '自动使用快模型归纳聊天，可按主题继续聊或创建任务。'), search, list)
+    content.append(search, list)
   }
 
   function tasks({ board, current, cards }) {
@@ -347,10 +413,10 @@ export function mountWorkspace({
     add.prepend(icon('plus'))
     add.disabled = !board
     content.append(add)
-    if (board && current.id !== board.chatSessionId) content.append(item('chat', '主聊天', '回到时间线', '', () => go(board.chatSessionId)))
-    schedule.render(section('预定任务 · ' + schedule.count(), 'scheduled'))
+    if (board && current.id !== board.chatSessionId) content.append(item('chat', '回到主聊天', '', '', () => go(board.chatSessionId)))
+    if (schedule.hasEntries()) schedule.render(section('定时任务', 'scheduled'))
     if (!board?.tasks.length) {
-      section('我的任务').append(el('p', 'empty', '还没有任务。可以从主题创建，也可以直接新建。'))
+      emptyPanel('task', '还没有任务', '可以随时开始，也可以约个时间让我来做。')
     }
     const groups = new Map()
     for (const t of board?.tasks || []) {
@@ -365,124 +431,82 @@ export function mountWorkspace({
     }
   }
 
-  async function reloadConnectorsAndRules() {
-    try {
-      const [cRes, rRes] = await Promise.all([
-        request('/connectors').catch(() => null),
-        request('/rules').catch(() => null),
-      ])
-      if (cRes?.connectors) connectors = cRes.connectors
-      if (rRes?.rules) rules = rRes.rules
-      connVer++
-      update()
-    } catch { /* ignore when offline */ }
+  // The grant returned by the server is authoritative. Enabling an app does not
+  // sign in to an account or check the remote server's availability.
+  const apps = el('div', 'appsList')
+  const appTab = $('#profileTabs [data-tab=apps]')
+  async function loadApps() {
+    let data
+    try { data = await request('/connectors') }
+    catch { return }
+    const external = data.connectors.filter(c => c.category === 'plugin')
+    appTab.hidden = !external.length
+    tabs = allTabs.filter(t => !t.hidden)
+    syncTabs()
+    apps.replaceChildren(...external.map(appCard))
   }
 
-  function renderConnectorsAndRules(permission) {
-    const guardSec = section('流畅安全保护', 'guardSummary')
-    guardSec.append(
-      el('p', 'hint', '常规操作与连接器已授权的安全能力默认流畅放行；仅破坏性命令、高危外部动作及读取敏感数据后的对外发送会提醒你确认。'),
-      item('shield', permission.label, '点击在设置中调整确认偏好', '', () => openSettings('general')),
-    )
-
-    const enabledCount = connectors.filter(c => c.enabled).length
-    const connSec = section(`已连接应用 · ${enabledCount}/${connectors.length}`, 'connectorsList')
-    if (!connectors.length) {
-      connSec.append(el('p', 'empty', '正在加载已连接应用…'))
-      reloadConnectorsAndRules()
-    } else {
-      connSec.append(el('p', 'hint', '能力边界由每个连接器按当前连接身份返回的权限自动隔离，未启用的连接器对应工具不会暴露给模型。'))
-      for (const c of connectors) {
-        const card = el('div', 'connectorCard')
-        const head = el('div', 'connectorHead')
-        const toggle = el('input')
-        toggle.type = 'checkbox'
-        toggle.setAttribute('role', 'switch')
-        toggle.ariaLabel = c.name
-        toggle.dataset.connector = c.id
-        toggle.checked = Boolean(c.enabled)
-        toggle.disabled = savingConn
-        toggle.onchange = async () => {
-          savingConn = true
-          update()
-          try {
-            const res = await request('/connectors/' + encodeURIComponent(c.id), { enabled: toggle.checked }, undefined, 'PUT')
-            if (res?.connectors) connectors = res.connectors
-            connVer++
-            toast(toggle.checked ? `已开启「${c.name}」` : `已关闭「${c.name}」`)
-          } catch (err) {
-            toast(err.message)
-          } finally {
-            savingConn = false
-            update()
-          }
-        }
-        head.append(el('strong', '', c.name), toggle)
-        const meta = el('div', 'connectorMeta')
-        meta.append(el('span', 'connectorBadge ' + (c.enabled ? 'ok' : ''), c.capability_summary || (c.enabled ? '已启用' : '已关闭')))
-        if (c.identity?.account_label) meta.append(el('span', 'connectorBadge', c.identity.account_label))
-        if (c.sensitivity === 'financial') meta.append(el('span', 'connectorBadge sensitive', '财务数据防泄露保护'))
-        else if (c.sensitivity === 'sensitive') meta.append(el('span', 'connectorBadge sensitive', '敏感数据防泄露保护'))
-        card.append(head, el('p', 'connectorDesc', c.description || ''), meta)
-        connSec.append(card)
-      }
-    }
-
-    const ruleSec = section(`我的规则 · ${rules.length}`, 'customRules')
-    ruleSec.append(el('p', 'hint', '用自然语言补充长期偏好；规则冲突时，「先问我」始终优先。'))
-    const form = el('form', 'ruleForm')
-    const actSel = el('select')
-    actSel.id = 'customRuleAction'
-    actSel.add(new Option('先问我（优先）', 'ask_first'))
-    actSel.add(new Option('自动允许', 'allow'))
-    const ruleInput = field('customRuleInput', '例如：修改重要文件前先问我…', '')
-    const addBtn = action('addCustomRule', '添加规则', null, 'secondaryBtn')
-    form.onsubmit = async e => {
-      e.preventDefault()
-      const text = ruleInput.value.trim()
-      if (!text) return
+  function appCard(app) {
+    const card = el('div', 'connectorCard')
+    const badge = el('span', 'appIcon')
+    const kind = app.sensitivity === 'financial' ? 'bank'
+      : /mail|邮箱|邮件/i.test(app.name) ? 'mail'
+      : /calendar|日程|日历/i.test(app.name) ? 'calendar'
+      : /drive|file|cloud|文件|云盘/i.test(app.name) ? 'cloud'
+      : /note|文档|笔记/i.test(app.name) ? 'notes' : 'apps'
+    badge.append(icon(kind))
+    const info = el('div', 'appInfo')
+    const status = el('small')
+    const name = el('div')
+    name.append(el('strong', '', app.name))
+    info.append(name, status)
+    const action = button('', async () => {
+      action.disabled = true
+      action.ariaBusy = 'true'
       try {
-        const res = await request('/rules', { action: actSel.value, text })
-        if (res?.rules) rules = res.rules
-        ruleInput.value = ''
-        connVer++
-        toast('规则已保存')
-        update()
+        const { connectors } = await request('/connectors/' + encodeURIComponent(app.id), { enabled: !app.enabled }, undefined, 'PUT')
+        const saved = connectors.find(c => c.id === app.id)
+        if (!saved || saved.enabled === app.enabled) throw Error('连接状态未更新，请重试')
+        app = saved
+        sync()
+        if (app.enabled) reveal(badge, 'scale(.75) rotate(-12deg)')
+        else dissolve(action)
       } catch (err) { toast(err.message) }
+      finally { action.disabled = false; action.ariaBusy = 'false' }
+    }, 'appAction')
+    action.dataset.connector = app.id
+    function sync() {
+      const label = app.enabled ? '断开' : '连接'
+      action.textContent = label
+      action.ariaLabel = label + ' ' + app.name
+      card.classList.toggle('connected', app.enabled)
+      const identity = app.identity
+      const access = !identity?.granted_tools?.length ? '暂无授权' :
+        ({ read: '只读', write: '可写入', read_write: '可读写' })[identity.access]
+      status.textContent = app.enabled ? ['已连接', access].filter(Boolean).join(' · ')
+        : access && access !== '暂无授权' ? '连接后' + access : '未连接'
     }
-    form.append(actSel, ruleInput, addBtn)
-    ruleSec.append(form)
-    if (!rules.length) {
-      ruleSec.append(el('p', 'empty', '暂未添加自定义规则，默认按流畅白名单与高危红线运行。'))
-    } else {
-      for (const r of rules) {
-        const row = el('div', 'ruleItem')
-        const main = el('div', 'ruleItemMain')
-        main.append(
-          el('span', 'connectorBadge ' + (r.action === 'ask_first' ? 'sensitive' : 'ok'), r.action === 'ask_first' ? '先问我' : '自动允许'),
-          el('span', 'ruleItemText', r.text),
-        )
-        const del = button('删除', async () => {
-          try {
-            const res = await request('/rules/' + encodeURIComponent(r.id), undefined, undefined, 'DELETE')
-            if (res?.rules) rules = res.rules
-            connVer++
-            update()
-          } catch (err) { toast(err.message) }
-        }, 'ruleDelBtn')
-        row.append(main, del)
-        ruleSec.append(row)
-      }
+    sync()
+    card.append(badge, info, action)
+    const account = app.identity?.account_label
+    if (account && account !== '已连接账号') info.append(el('small', '', account))
+    const sensitive = app.sensitivity === 'financial' ? '财务数据' : app.sensitivity === 'sensitive' ? '敏感数据' : ''
+    if (sensitive) {
+      const tag = el('span', 'sensitive')
+      tag.append(icon('shield'), sensitive)
+      name.append(tag)
     }
+    return card
   }
 
   function update() {
     const snap = state()
-    const { current, health, permission, board, topicIndex, cards } = snap
+    const { current, board, topicIndex, cards } = snap
     if (!current || $('#profile').inert) return
     const activity = tab === 'tasks' && [...cards.values()].map(c => c.status + c.step).join('|')
-    const deps = [tab, current, current.busy, current.model,
-      permission, health.model, health.provider, board, topicIndex, activity, extracting, agentName, bot, savingBot, connVer, savingConn]
+    const deps = tab === 'tasks' ? [tab, current, board, activity]
+      : tab === 'topics' ? [tab, topicIndex, extracting]
+      : tab === 'identity' ? [tab, bot?.profile?.revision] : [tab]
     if (prev && deps.every((v, i) => v === prev[i])) return
     prev = deps
     const focus = document.activeElement?.id === 'topicSearch'
@@ -491,44 +515,43 @@ export function mountWorkspace({
     if (tab === 'tasks') tasks(snap)
     if (tab === 'topics') topics(topicIndex)
     if (focus) $('#topicSearch')?.focus()
-    if (tab === 'permissions') renderConnectorsAndRules(permission)
+    if (tab === 'apps') {
+      content.append(el('h3', 'panelTitle', '允许助手使用这些应用'), apps)
+      if (apps.querySelector('.sensitive')) content.append(el('p', 'hint', '对外发送敏感或财务数据前，我会先问你。'))
+      content.append(el('p', 'hint', '断开只会收回助手的使用权限。'))
+    }
     if (tab === 'identity') {
       const p = bot?.profile
-      const identity = section('助手资料')
-      identity.append(item('agent', agentName, p?.role || '设置角色与职责', '编辑资料', editAgent))
-      if (p) {
-        for (const [label, value] of [['长期需求', p.requirements], ['话术偏好', p.tone]]) {
-          const text = el('button', 'botNote')
-          text.append(el('small', '', label), el('span', '', value || '点击添加'))
-          text.onclick = editAgent
-          identity.append(text)
-        }
+      if (!p) return content.append(el('p', 'hint', '暂时无法读取助手资料'))
+      for (const [glyph, label, value, id] of [
+        ['agent', '角色与职责', p.role || '希望我帮你处理哪些事？', 'botRole'],
+        ['list', '做事习惯', p.requirements || '比如安排日程时留出通勤时间', 'botRequirements'],
+        ['chat', '说话风格', p.tone || '比如先说结论，再列依据', 'botTone'],
+      ]) {
+        content.append(item(glyph, label, value, '', () => editAgent(id)))
       }
-      const enabledConn = connectors.filter(c => c.enabled).length
-      section('能力与连接').append(
-        item('shield', `已启用 ${enabledConn} 个连接器`, '管理连接器权限与规则', '', () => choose(tabs.find(t => t.dataset.tab === 'permissions'))),
-      )
-      section('模型与记忆').append(
-        item('atom', current.model || health.model || '默认模型', health.provider || '', '管理模型配置', () => openSettings('models')),
-        item('memory', '长期记忆', '查看与维护长期记忆', '', () => openSettings('memory')),
-      )
+    }
+  }
+
+  function syncTabs() {
+    $('#profileTabs').style.setProperty('--tab-count', String(tabs.length))
+    $('#profileTabs').style.setProperty('--index', String(Math.max(0, tabs.findIndex(t => t.dataset.tab === tab))))
+    for (const t of tabs) {
+      const selected = t.dataset.tab === tab
+      t.setAttribute('aria-selected', String(selected))
+      t.tabIndex = selected ? 0 : -1
     }
   }
 
   function choose(btn) {
-    if (!btn) btn = tabs[0]
-    if (!btn) return
+    const changed = tab !== btn.dataset.tab
     tab = btn.dataset.tab
-    $('#profileTabs').style.setProperty('--tab-count', String(tabs.length))
-    $('#profileTabs').style.setProperty('--index', String(Math.max(0, tabs.indexOf(btn))))
-    for (const t of tabs) {
-      t.setAttribute('aria-selected', String(t === btn))
-      t.tabIndex = t === btn ? 0 : -1
-    }
+    syncTabs()
     content.scrollTop = 0
     update()
+    if (changed) reveal(content)
   }
-  for (const b of tabs) {
+  for (const b of allTabs) {
     b.onclick = () => choose(b)
     b.onkeydown = e => {
       if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return
@@ -543,24 +566,23 @@ export function mountWorkspace({
   function profile(open, persist = true) {
     if (open && mobile.matches) sidebar(false)
     if (wide.matches && persist) save('profileOpen', open)
+    if (!open && $('#profile').contains(document.activeElement)) $('#portrait').focus({ preventScroll: true })
     $('#profile').inert = !open
-    document.body.classList.toggle('showProfile', open)
+    toggleDrawer('showProfile', open)
     $('#portrait').setAttribute('aria-expanded', String(open))
     if (open && tab !== 'tasks') choose(tabs[0])
     update()
+    if (open && persist) $('#closeAgent').focus({ preventScroll: true })
   }
   function narrowClose() { if (!wide.matches) profile(false) }
-  $('#portrait').onclick = () => {
-    if (!$('#profile').inert && tab !== 'tasks') choose(tabs[0])
-    else profile($('#profile').inert)
-  }
+  $('#portrait').onclick = () => profile($('#profile').inert)
   $('#closeAgent').onclick = () => profile(false)
   wide.onchange = () => profile(wide.matches && load('profileOpen', false), false)
   wide.onchange()
   choose(tabs[0])
 
   function displayName() {
-    for (const id of ['#profileName', '#portraitName', '#greetingName']) $(id).textContent = agentName
+    for (const id of ['#profileName', '#portraitName', '#greetingName']) setText($(id), agentName)
   }
   displayName()
 
@@ -592,7 +614,7 @@ export function mountWorkspace({
     }
   }
 
-  function editAgent() {
+  function editAgent(focus) {
     if (!bot?.profile) return toast('助手资料暂不可用，请刷新后重试。')
     const p = bot.profile
     const form = el('form', 'localForm scheduleForm')
@@ -610,8 +632,8 @@ export function mountWorkspace({
     const name = entry('agentName', '助手名称', agentName, 24, '例如 小星')
     name.required = true
     const role = entry('botRole', '角色与职责', p.role, 120, '例如 负责跟进项目的个人助理')
-    const requirements = entry('botRequirements', '长期需求', p.requirements, 4000, '每次处理任务都需要遵守的要求', true)
-    const tone = entry('botTone', '话术偏好', p.tone, 1000, '例如 先说结论，再列依据', true)
+    const requirements = entry('botRequirements', '做事习惯', p.requirements, 4000, '例如，安排日程时给我留出通勤时间', true)
+    const tone = entry('botTone', '说话风格', p.tone, 1000, '例如，先说结论，再列依据', true)
     const warning = el('small', 'taskError')
     warning.setAttribute('role', 'alert')
     const submit = action('saveAgent', '保存')
@@ -631,9 +653,10 @@ export function mountWorkspace({
       submit.disabled = false
     }
     modal('编辑助手资料', form)
-    name.select()
+    if (focus) form.querySelector('#' + focus).focus()
+    else name.select()
   }
-  $('#editAgent').onclick = editAgent
+  $('#editAgent').onclick = () => editAgent()
 
   function preview(title, text) {
     const body = el('div', 'markdown docPreview')
@@ -645,43 +668,67 @@ export function mountWorkspace({
     modal(title, body, button('下载 Markdown', () => download(title, text), 'secondaryBtn', 'download'), copy)
   }
 
-  function transcriptText() {
-    return state().current.chat.rows.filter(r => (r.kind === 'user' || r.kind === 'text') && r.text)
-      .map(r => '## ' + (r.kind === 'user' ? '我' : agentName) + '\n\n' + r.text).join('\n\n')
-  }
+  const canExportRow = row => ((row.kind === 'user' || row.kind === 'text') && row.text) || answeredQuestion(row)
+  const canExport = () => state().current.chat.rows.some(canExportRow)
   $('#exportMenu').onclick = () => {
     closePopovers()
-    const text = transcriptText()
+    const entry = (name, text) => '## ' + name + '\n\n' + text
+    const text = state().current.chat.rows.filter(canExportRow).map(r => {
+      const response = answeredQuestion(r)
+      return response ? entry(agentName, response.question) + '\n\n' + entry('我', response.answer)
+        : entry(r.kind === 'user' ? '我' : agentName, r.text)
+    }).join('\n\n')
     if (!text) return toast('当前没有可导出的对话')
     download(state().current.title, text)
   }
 
   const systemDark = matchMedia('(prefers-color-scheme: dark)')
   let theme = load('theme', 'light')
+  const effectiveTheme = () => theme === 'system' ? (systemDark.matches ? 'dark' : 'light') : theme
   function applyTheme() {
-    document.documentElement.dataset.theme = theme === 'system' ? (systemDark.matches ? 'dark' : 'light') : theme
+    const root = document.documentElement
+    root.dataset.theme = effectiveTheme()
+    $('meta[name="theme-color"]').content = getComputedStyle(root).getPropertyValue('--bg-canvas').trim()
   }
   systemDark.onchange = applyTheme
   applyTheme()
 
   function appearance() {
-    const row = el('div', 'settingsRow')
-    row.append(el('strong', '', '外观'), buildSegmented([
-      { id: 'light', label: '浅色' }, { id: 'dark', label: '深色' }, { id: 'system', label: '跟随系统' },
-    ], theme, next => {
-      theme = next
-      save('theme', next)
-      applyTheme()
-      row.replaceWith(appearance())
-    }))
+    const row = el('section', 'settingsRow appearance')
+    const choices = el('div', 'buiSegmented')
+    choices.setAttribute('role', 'group')
+    choices.ariaLabel = '外观'
+    for (const [id, label, glyph] of [['light', '浅色', 'sun'], ['dark', '深色', 'moon'], ['system', '跟随系统', 'monitor']]) {
+      const pick = button('', () => {
+        if (theme === id) return
+        theme = id
+        save('theme', id)
+        for (const other of choices.children) other.ariaPressed = String(other === pick)
+        document.activeViewTransition?.skipTransition()
+        if (document.startViewTransition && motionAllowed() && effectiveTheme() !== document.documentElement.dataset.theme) {
+          // Cancelled snapshots reject ready, but still apply the requested theme.
+          document.startViewTransition(applyTheme).ready.catch(() => {})
+        } else applyTheme()
+      }, 'buiSegItem')
+      pick.dataset.theme = id
+      pick.ariaPressed = String(theme === id)
+      const scene = el('span', 'themeScene')
+      scene.setAttribute('aria-hidden', 'true')
+      scene.append(el('i'), icon('check'))
+      const caption = el('span', 'themeLabel', label)
+      caption.prepend(icon(glyph))
+      pick.append(scene, caption)
+      choices.append(pick)
+    }
+    row.append(el('h3', '', '外观'), choices)
     return row
   }
 
   function connection(online) {
     document.body.classList.toggle('online', online)
-    $('#offlineBanner').hidden = online
-    $('#connection span').textContent = online ? '已连接' : '连接断开'
+    $('#offlineBanner').toggleAttribute('hidden', online)
+    setText($('#connection span'), online ? '在线' : '离线')
   }
 
-  return { update, profile, appearance, connection, preview, showBrief, syncSchedules: schedule.sync, syncBot, reloadConnectorsAndRules }
+  return { update, profile, appearance, connection, preview, showBrief, syncSchedules: schedule.sync, syncBot, loadApps, canExport }
 }

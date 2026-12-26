@@ -442,15 +442,7 @@ func cloneArgsMap(src map[string]any) map[string]any {
 	if src == nil {
 		return map[string]any{}
 	}
-	b, err := json.Marshal(src)
-	if err != nil {
-		return map[string]any{}
-	}
-	var out map[string]any
-	if err := json.Unmarshal(b, &out); err != nil || out == nil {
-		return map[string]any{}
-	}
-	return out
+	return ai.CloneMap(src)
 }
 
 // textFromBlocks extracts concatenated text from content blocks.

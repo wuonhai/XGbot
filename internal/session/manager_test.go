@@ -342,3 +342,122 @@ func TestSessionManager_ConcurrentAccessRaceFree(t *testing.T) {
 		t.Fatalf("expected 40 entries, got %d", got)
 	}
 }
+
+func TestSessionMessageIsolation(t *testing.T) {
+	sm := InMemory(t.TempDir())
+	m := ai.Message{Role: "assistant", Content: []ai.ContentBlock{ai.ToolCallBlock("x", "read", map[string]any{"files": []any{"before"}})}, Details: map[string]any{"n": 123}}
+	id, err := sm.AppendMessage(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutate := func(m ai.Message) {
+		m.Content[0].Arguments["files"].([]any)[0] = "after"
+		m.Details.(map[string]any)["n"] = 456
+	}
+	mutate(m)
+	entry, _ := sm.GetEntry(id)
+	if entry.Message.Content[0].Arguments["files"].([]any)[0] != "before" {
+		t.Error("AppendMessage retained a caller-owned argument")
+	}
+	mutate(*entry.Message)
+	mutate(sm.BuildContext()[0])
+	got, _ := sm.GetEntry(id)
+	if got.Message.Content[0].Arguments["files"].([]any)[0] != "before" || got.Message.Details.(map[string]any)["n"] != 123 {
+		t.Error("a snapshot changed session history")
+	}
+}
+
+func TestSessionSummaryDetailsIsolation(t *testing.T) {
+	sm := InMemory(t.TempDir())
+	details := map[string]any{"readFiles": []string{"before"}}
+	id, err := sm.AppendCompaction("summary", "", 10, details)
+	if err != nil {
+		t.Fatal(err)
+	}
+	details["readFiles"].([]string)[0] = "changed"
+	first, _ := sm.GetEntry(id)
+	if first.Details.(map[string]any)["readFiles"].([]string)[0] != "before" {
+		t.Error("summary retained caller-owned details")
+	}
+	first.Details.(map[string]any)["readFiles"] = []string{"snapshot"}
+	second, _ := sm.GetEntry(id)
+	if second.Details.(map[string]any)["readFiles"].([]string)[0] != "before" {
+		t.Error("summary snapshot changed session details")
+	}
+}
+
+func BenchmarkSessionContext(b *testing.B) {
+	for _, mode := range []string{"Chat", "Tools"} {
+		b.Run(mode, func(b *testing.B) {
+			sm := InMemory(b.TempDir())
+			for i := range 256 {
+				msg := userMsg("summarize this document")
+				if i%2 == 1 {
+					msg = assistantMsg("answer")
+				}
+				if mode == "Tools" && i%4 == 1 {
+					msg.Content = []ai.ContentBlock{ai.ToolCallBlock("x", "read", map[string]any{"path": "README.md", "limit": 64})}
+				}
+				if mode == "Tools" && i%4 == 2 {
+					msg.Role = "toolResult"
+					msg.ToolCallID = "x"
+					msg.Details = map[string]any{"hits": []any{map[string]any{"file": "README.md"}}}
+				}
+				if _, err := sm.AppendMessage(msg); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if len(sm.BuildContext()) != 256 {
+					b.Fatal("incomplete context")
+				}
+			}
+		})
+	}
+}
+
+// Reading a branch needs a detached message snapshot, not an intermediate
+// deep copy of every entry before the messages are copied again.
+func TestSessionContextSnapshotBudget(t *testing.T) {
+	sm := InMemory(t.TempDir())
+	const n = 96
+	for i := range n {
+		msg := userMsg("hello")
+		if i%2 == 1 {
+			msg = assistantMsg("answer")
+		}
+		if _, err := sm.AppendMessage(msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := testing.AllocsPerRun(20, func() {
+		if len(sm.BuildContext()) != n {
+			t.Fatal("incomplete history")
+		}
+	})
+	if got > n+16 {
+		t.Fatalf("building %d plain messages took %.0f allocations", n, got)
+	}
+}
+
+func TestSessionContextBranchSelection(t *testing.T) {
+	msg := func(id, parent string) SessionEntry {
+		m := userMsg(id)
+		return SessionEntry{ID: id, ParentID: strPtr(parent), Type: EntryTypeMessage, Message: &m}
+	}
+	entries := []SessionEntry{msg("one", ""), msg("two", "one"), msg("other", "one"), msg("last", "two")}
+	if got := BuildContextEntries(entries, "missing"); got != nil {
+		t.Error("unknown leaf selected a different branch")
+	}
+	entries[0].ParentID = strPtr("two") // cycle in an imported branch
+	context := BuildSessionContext(entries, "last")
+	if len(context.Messages) != 3 || context.Messages[0].PlainText() != "one" || context.Messages[2].PlainText() != "last" {
+		t.Fatalf("wrong branch: %+v", context)
+	}
+	got := BuildContextEntries(entries, "last")
+	got[0].Message.Content[0].Text = "edit"
+	if entries[0].Message.PlainText() != "one" {
+		t.Fatal("public context returned a borrowed message")
+	}
+}

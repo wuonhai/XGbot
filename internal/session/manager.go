@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -365,30 +366,16 @@ func (e SessionEntry) ParentIDValue() string {
 	return derefStr(e.ParentID)
 }
 
-func cloneMessage(m *ai.Message) *ai.Message {
-	if m == nil {
-		return nil
-	}
-	cp := *m
-	if m.Content != nil {
-		cp.Content = make([]ai.ContentBlock, len(m.Content))
-		copy(cp.Content, m.Content)
-	}
-	if m.Usage != nil {
-		u := *m.Usage
-		cp.Usage = &u
-	}
-	return &cp
-}
-
 func cloneEntry(e SessionEntry) SessionEntry {
 	cp := e
+	cp.Details = ai.CloneJSONValue(e.Details)
 	if e.ParentID != nil {
 		s := *e.ParentID
 		cp.ParentID = &s
 	}
 	if e.Message != nil {
-		cp.Message = cloneMessage(e.Message)
+		m := e.Message.Clone()
+		cp.Message = &m
 	}
 	if e.Label != nil {
 		s := *e.Label
@@ -558,7 +545,7 @@ func SessionConvertToLLM(messages []ai.Message) []ai.Message {
 	for _, msg := range messages {
 		switch msg.Role {
 		case "user", "assistant", "toolResult", "system":
-			out = append(out, *cloneMessage(&msg))
+			out = append(out, msg.Clone())
 		case "compactionSummary":
 			summary := msg.PlainText()
 			if dm, ok := msg.Details.(map[string]any); ok {
@@ -593,7 +580,7 @@ func SessionConvertToLLM(messages []ai.Message) []ai.Message {
 			})
 		case "custom":
 			if len(msg.Content) > 0 {
-				cp := *cloneMessage(&msg)
+				cp := msg.Clone()
 				cp.Role = "user"
 				if cp.Timestamp == 0 {
 					cp.Timestamp = nowMillis()
@@ -605,27 +592,22 @@ func SessionConvertToLLM(messages []ai.Message) []ai.Message {
 	return out
 }
 
-func entryToContextMessages(entry SessionEntry) []ai.Message {
+// contextMessage borrows message data for read-only work. Clone it before
+// returning it to a caller unless the entry is already a detached snapshot.
+func contextMessage(entry SessionEntry) (ai.Message, bool) {
 	switch entry.Type {
 	case EntryTypeMessage:
-		if entry.Message == nil {
-			return nil
+		if entry.Message != nil {
+			return *entry.Message, true
 		}
-		return []ai.Message{*cloneMessage(entry.Message)}
 	case EntryTypeCompaction:
-		return []ai.Message{
-			CreateCompactionSummaryMessage(entry.Summary, entry.TokensBefore, isoToMillis(entry.Timestamp)),
-		}
+		return CreateCompactionSummaryMessage(entry.Summary, entry.TokensBefore, isoToMillis(entry.Timestamp)), true
 	case EntryTypeBranchSummary:
-		if entry.Summary == "" {
-			return nil
+		if entry.Summary != "" {
+			return CreateBranchSummaryMessage(entry.Summary, entry.FromID, isoToMillis(entry.Timestamp)), true
 		}
-		return []ai.Message{
-			CreateBranchSummaryMessage(entry.Summary, entry.FromID, isoToMillis(entry.Timestamp)),
-		}
-	default:
-		return nil
 	}
+	return ai.Message{}, false
 }
 
 func isValidEntryType(t string) bool {
@@ -694,134 +676,114 @@ func ParseSessionEntries(content string) (*SessionHeader, []SessionEntry) {
 	return header, entries
 }
 
-func buildPath(entries []SessionEntry, leafID string) []SessionEntry {
+// branchPath borrows entries for a single read. The session manager holds
+// its read lock and supplies the existing index. Standalone callers build one.
+func branchPath(entries []SessionEntry, leafID string, byID map[string]int) []*SessionEntry {
 	if len(entries) == 0 {
 		return nil
 	}
-	byID := make(map[string]int, len(entries))
-	for i := range entries {
-		byID[entries[i].ID] = i
+	if byID == nil {
+		byID = make(map[string]int, len(entries))
+		for i := range entries {
+			byID[entries[i].ID] = i
+		}
 	}
-
-	var curIdx int
+	idx := len(entries) - 1
 	if leafID != "" {
-		idx, ok := byID[leafID]
-		if !ok {
+		var ok bool
+		if idx, ok = byID[leafID]; !ok {
 			return nil
 		}
-		curIdx = idx
-	} else {
-		curIdx = len(entries) - 1
 	}
-
-	var rev []SessionEntry
-	visited := make(map[string]struct{})
-	for {
-		cur := entries[curIdx]
-		if _, seen := visited[cur.ID]; seen {
+	path := make([]*SessionEntry, 0, len(entries))
+	seen := make([]bool, len(entries))
+	for !seen[idx] {
+		seen[idx] = true
+		entry := &entries[idx]
+		path = append(path, entry)
+		parent := entry.ParentIDValue()
+		next, ok := byID[parent]
+		if parent == "" || !ok {
 			break
 		}
-		visited[cur.ID] = struct{}{}
-		rev = append(rev, cur)
-		pid := cur.ParentIDValue()
-		if pid == "" {
-			break
-		}
-		nextIdx, ok := byID[pid]
-		if !ok {
-			break
-		}
-		curIdx = nextIdx
+		idx = next
 	}
-
-	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-		rev[i], rev[j] = rev[j], rev[i]
-	}
-	return rev
+	slices.Reverse(path)
+	return path
 }
 
-// BuildContextEntries returns the compaction-aware active entry slice ending at leafID (or latest entry if empty).
+// Keep the newest summary, its retained history, and subsequent entries.
+// The full path remains available for model and thinking-level changes.
+func activePath(path []*SessionEntry) []*SessionEntry {
+	i := len(path) - 1
+	for i >= 0 && path[i].Type != EntryTypeCompaction {
+		i--
+	}
+	if i < 0 {
+		return path
+	}
+	summary := path[i]
+	out := make([]*SessionEntry, 0, len(path))
+	out = append(out, summary)
+	keep := false
+	for _, entry := range path[:i] {
+		keep = keep || entry.ID == summary.FirstKeptEntryID
+		if keep && !(entry.Type == EntryTypeMessage && entry.Message != nil && entry.Message.Role == "system") {
+			out = append(out, entry)
+		}
+	}
+	return append(out, path[i+1:]...)
+}
+
+// BuildContextEntries returns a detached snapshot of the active branch.
 func BuildContextEntries(entries []SessionEntry, leafID string) []SessionEntry {
-	path := buildPath(entries, leafID)
-	if len(path) == 0 {
+	return snapshotEntries(activePath(branchPath(entries, leafID, nil)))
+}
+
+func snapshotEntries(active []*SessionEntry) []SessionEntry {
+	if len(active) == 0 {
 		return nil
 	}
-
-	latestCompIdx := -1
-	for i := range path {
-		if path[i].Type == EntryTypeCompaction {
-			latestCompIdx = i
-		}
+	out := make([]SessionEntry, len(active))
+	for i, entry := range active {
+		out[i] = cloneEntry(*entry)
 	}
-	if latestCompIdx < 0 {
-		out := make([]SessionEntry, len(path))
-		for i := range path {
-			out[i] = cloneEntry(path[i])
-		}
-		return out
-	}
-
-	comp := path[latestCompIdx]
-	firstKeptID := comp.FirstKeptEntryID
-
-	result := make([]SessionEntry, 0, len(path))
-	result = append(result, cloneEntry(comp))
-
-	foundFirstKept := false
-	for i := 0; i < latestCompIdx; i++ {
-		if path[i].ID == firstKeptID {
-			foundFirstKept = true
-		}
-		if foundFirstKept {
-			if path[i].Type == EntryTypeMessage && path[i].Message != nil && path[i].Message.Role == "system" {
-				continue
-			}
-			result = append(result, cloneEntry(path[i]))
-		}
-	}
-	for i := latestCompIdx + 1; i < len(path); i++ {
-		result = append(result, cloneEntry(path[i]))
-	}
-	return result
+	return out
 }
 
-// BuildSessionContext walks the branch ending at leafID (or latest entry if empty) and builds SessionContext.
+// BuildSessionContext walks the branch ending at leafID (or latest entry if empty).
 func BuildSessionContext(entries []SessionEntry, leafID string) SessionContext {
-	path := buildPath(entries, leafID)
-	thinkingLevel := ai.ThinkingOff
-	var model *ModelRef
+	return snapshotContext(branchPath(entries, leafID, nil))
+}
 
-	for i := range path {
-		switch path[i].Type {
+func snapshotContext(path []*SessionEntry) SessionContext {
+	ctx := SessionContext{ThinkingLevel: ai.ThinkingOff}
+	var model ModelRef
+	for _, entry := range path {
+		switch entry.Type {
 		case EntryTypeThinkingLevelChange:
-			thinkingLevel = path[i].ThinkingLevel
+			ctx.ThinkingLevel = entry.ThinkingLevel
 		case EntryTypeModelChange:
-			model = &ModelRef{Provider: path[i].Provider, ModelID: path[i].ModelID}
+			model = ModelRef{Provider: entry.Provider, ModelID: entry.ModelID}
+			ctx.Model = &model
 		case EntryTypeMessage:
-			if path[i].Message != nil && path[i].Message.Role == "assistant" {
-				if path[i].Message.Provider != "" || path[i].Message.Model != "" {
-					model = &ModelRef{Provider: path[i].Message.Provider, ModelID: path[i].Message.Model}
-				}
+			if m := entry.Message; m != nil && m.Role == "assistant" && (m.Provider != "" || m.Model != "") {
+				model = ModelRef{Provider: m.Provider, ModelID: m.Model}
+				ctx.Model = &model
 			}
 		}
 	}
-
-	ctxEntries := BuildContextEntries(entries, leafID)
-	messages := make([]ai.Message, 0, len(ctxEntries))
-	for idx, entry := range ctxEntries {
-		// Only the newest compaction at index 0 emits a compaction summary;
-		// older compaction entries retained in the kept range are skipped.
-		if entry.Type == EntryTypeCompaction && idx > 0 {
+	active := activePath(path)
+	ctx.Messages = make([]ai.Message, 0, len(active))
+	for i, entry := range active {
+		if i > 0 && entry.Type == EntryTypeCompaction {
 			continue
 		}
-		messages = append(messages, entryToContextMessages(entry)...)
+		if msg, ok := contextMessage(*entry); ok {
+			ctx.Messages = append(ctx.Messages, msg.Clone())
+		}
 	}
-
-	return SessionContext{
-		Messages:      messages,
-		ThinkingLevel: thinkingLevel,
-		Model:         model,
-	}
+	return ctx
 }
 
 func extractMessageText(msg *ai.Message) string {
@@ -1513,7 +1475,7 @@ func (sm *SessionManager) AppendMessage(message ai.Message) (string, error) {
 }
 
 func (sm *SessionManager) messageEntryLocked(message ai.Message) SessionEntry {
-	msgCopy := cloneMessage(&message)
+	msgCopy := message.Clone()
 	if msgCopy.Timestamp == 0 {
 		msgCopy.Timestamp = nowMillis()
 	}
@@ -1525,7 +1487,7 @@ func (sm *SessionManager) messageEntryLocked(message ai.Message) SessionEntry {
 		ID:        generateShortID(sm.byID),
 		ParentID:  strPtr(sm.leafID),
 		Timestamp: nowISO(),
-		Message:   msgCopy,
+		Message:   &msgCopy,
 	}
 }
 
@@ -1541,7 +1503,7 @@ func (sm *SessionManager) AppendCompaction(summary, firstKeptEntryID string, tok
 		Summary:          summary,
 		FirstKeptEntryID: firstKeptEntryID,
 		TokensBefore:     tokensBefore,
-		Details:          details,
+		Details:          ai.CloneJSONValue(details),
 	}
 	return sm.appendEntryLocked(entry)
 }
@@ -1557,7 +1519,7 @@ func (sm *SessionManager) AppendBranchSummary(fromID, summary string, details an
 		Timestamp: nowISO(),
 		FromID:    fromID,
 		Summary:   summary,
-		Details:   details,
+		Details:   ai.CloneJSONValue(details),
 	}
 	return sm.appendEntryLocked(entry)
 }
@@ -1664,37 +1626,10 @@ func (sm *SessionManager) ResetLeaf() {
 func (sm *SessionManager) GetBranch(fromID ...string) []SessionEntry {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
-	start := sm.leafID
-	if len(fromID) > 0 && fromID[0] != "" {
-		start = fromID[0]
+	if len(fromID) > 0 {
+		return sm.getBranchLocked(fromID[0])
 	}
-	if start == "" {
-		return nil
-	}
-	var rev []SessionEntry
-	visited := make(map[string]struct{})
-	curID := start
-	for {
-		idx, ok := sm.byID[curID]
-		if !ok {
-			break
-		}
-		if _, seen := visited[curID]; seen {
-			break
-		}
-		visited[curID] = struct{}{}
-		entry := cloneEntry(sm.entries[idx])
-		rev = append(rev, entry)
-		pid := entry.ParentIDValue()
-		if pid == "" {
-			break
-		}
-		curID = pid
-	}
-	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-		rev[i], rev[j] = rev[j], rev[i]
-	}
-	return rev
+	return sm.getBranchLocked(sm.leafID)
 }
 
 // GetTree builds the full forest of SessionTreeNodes with children sorted chronologically by timestamp.
@@ -1776,15 +1711,14 @@ func (sm *SessionManager) CreateBranchedSession(leafID, targetDir string) (strin
 		}
 		pendingLabelIDs = pendingLabelIDs[:0]
 
-		cloned := cloneEntry(entry)
-		cloned.ParentID = strPtr(parentID)
-		if cloned.Type == EntryTypeCompaction && cloned.FirstKeptEntryID != cloned.ID {
-			if rep, ok := replacementByLabelID[cloned.FirstKeptEntryID]; ok {
-				cloned.FirstKeptEntryID = rep
+		entry.ParentID = strPtr(parentID)
+		if entry.Type == EntryTypeCompaction && entry.FirstKeptEntryID != entry.ID {
+			if rep, ok := replacementByLabelID[entry.FirstKeptEntryID]; ok {
+				entry.FirstKeptEntryID = rep
 			}
 		}
-		parentID = cloned.ID
-		pathWithoutLabels = append(pathWithoutLabels, cloned)
+		parentID = entry.ID
+		pathWithoutLabels = append(pathWithoutLabels, entry)
 	}
 
 	usedIDs := make(map[string]struct{}, len(pathWithoutLabels))
@@ -1867,51 +1801,27 @@ func (sm *SessionManager) CreateBranchedSession(leafID, targetDir string) (strin
 }
 
 func (sm *SessionManager) getBranchLocked(fromID string) []SessionEntry {
-	start := sm.leafID
-	if fromID != "" {
-		start = fromID
+	if fromID == "" {
+		fromID = sm.leafID
 	}
-	if start == "" {
+	if fromID == "" {
 		return nil
 	}
-	var rev []SessionEntry
-	visited := make(map[string]struct{})
-	curID := start
-	for {
-		idx, ok := sm.byID[curID]
-		if !ok {
-			break
-		}
-		if _, seen := visited[curID]; seen {
-			break
-		}
-		visited[curID] = struct{}{}
-		entry := cloneEntry(sm.entries[idx])
-		rev = append(rev, entry)
-		pid := entry.ParentIDValue()
-		if pid == "" {
-			break
-		}
-		curID = pid
-	}
-	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-		rev[i], rev[j] = rev[j], rev[i]
-	}
-	return rev
+	return snapshotEntries(branchPath(sm.entries, fromID, sm.byID))
 }
 
 // BuildContextEntries returns the compaction-aware active entries for the current leaf.
 func (sm *SessionManager) BuildContextEntries() []SessionEntry {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
-	return BuildContextEntries(sm.entries, sm.leafID)
+	return snapshotEntries(activePath(branchPath(sm.entries, sm.leafID, sm.byID)))
 }
 
 // BuildSessionContext resolves messages, thinking level, and model for the current leaf.
 func (sm *SessionManager) BuildSessionContext() SessionContext {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
-	return BuildSessionContext(sm.entries, sm.leafID)
+	return snapshotContext(branchPath(sm.entries, sm.leafID, sm.byID))
 }
 
 // BuildContext returns the compaction-aware LLM-ready message slice for the current leaf.

@@ -144,7 +144,9 @@ func TestWebSearchMultiQueryRoundRobinDedupAndQPS(t *testing.T) {
 	}
 
 	details := res.Details.(map[string]any)
-	sources := details["sources"].([]WebSearchSource)
+	sources := details["sources"].(WebSearchSources)
+	cp := copiedDetails(t, res.Details).(map[string]any)
+	cp["sources"].(WebSearchSources)[0].Title = "changed"
 	if len(sources) != 3 {
 		t.Fatalf("expected 3 merged sources, got %d: %+v", len(sources), sources)
 	}

@@ -34,7 +34,7 @@ export function resolveSvgVars(svgMarkup, palette = OPENBLOCKS_PALETTE) {
   return String(svgMarkup ?? '').replace(/var\(\s*--([a-zA-Z0-9_-]+)\s*(?:,\s*([^)]+))?\)/g, (_, name, fb) => {
     if (Object.prototype.hasOwnProperty.call(p, name) && p[name]) return p[name]
     if (fb && fb.trim()) return fb.trim()
-    return name === 'ink' ? '#151517' : '#64676b'
+    return name === 'ink' ? OPENBLOCKS_PALETTE.ink : OPENBLOCKS_PALETTE.muted
   })
 }
 

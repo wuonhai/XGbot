@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"maps"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -105,7 +106,7 @@ func New(cfg AgentConfig) *Agent {
 		thinking = ai.ThinkingOff
 	}
 
-	msgs := cloneMessages(cfg.Messages)
+	msgs := ai.CloneMessages(cfg.Messages)
 	if msgs == nil {
 		msgs = []ai.Message{}
 	}
@@ -135,7 +136,7 @@ func New(cfg AgentConfig) *Agent {
 		temperature:           temp,
 		cacheRetention:        cfg.CacheRetention,
 		toolChoice:            cfg.ToolChoice,
-		headers:               cloneStringMap(cfg.Headers),
+		headers:               maps.Clone(cfg.Headers),
 		sseIdleTimeout:        cfg.SSEIdleTimeout,
 		maxRetries:            cfg.MaxRetries,
 		onRetryWait:           cfg.OnRetryWait,
@@ -163,7 +164,7 @@ func (a *Agent) State() AgentState {
 
 	var streamMsg *ai.Message
 	if a.streamingMessage != nil {
-		cp := cloneMessage(*a.streamingMessage)
+		cp := a.streamingMessage.Clone()
 		streamMsg = &cp
 	}
 
@@ -178,7 +179,7 @@ func (a *Agent) State() AgentState {
 		Model:            a.model,
 		ThinkingLevel:    a.thinkingLevel,
 		Tools:            tools,
-		Messages:         cloneMessages(a.messages),
+		Messages:         ai.CloneMessages(a.messages),
 		IsStreaming:      a.isStreaming,
 		StreamingMessage: streamMsg,
 		PendingToolCalls: pending,
@@ -190,7 +191,7 @@ func (a *Agent) State() AgentState {
 func (a *Agent) Messages() []ai.Message {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return cloneMessages(a.messages)
+	return ai.CloneMessages(a.messages)
 }
 
 // Model returns the currently configured model.
@@ -311,7 +312,7 @@ func (a *Agent) SetToolExecutionOverride(mode ToolExecutionMode) {
 
 // ReplaceMessages replaces the conversation history with a cloned copy of messages.
 func (a *Agent) ReplaceMessages(messages []ai.Message) {
-	cp := cloneMessages(messages)
+	cp := ai.CloneMessages(messages)
 	if cp == nil {
 		cp = []ai.Message{}
 	}
@@ -323,7 +324,7 @@ func (a *Agent) ReplaceMessages(messages []ai.Message) {
 // AppendMessage appends a single message to the conversation history.
 func (a *Agent) AppendMessage(msg ai.Message) {
 	a.mu.Lock()
-	a.messages = append(a.messages, cloneMessage(msg))
+	a.messages = append(a.messages, msg.Clone())
 	a.mu.Unlock()
 }
 
@@ -478,9 +479,11 @@ func (a *Agent) buildLoopConfigLocked() LoopConfig {
 	}
 
 	return LoopConfig{
-		Model:                 a.model,
-		SystemPrompt:          a.systemPrompt,
-		Messages:              cloneMessages(a.messages),
+		Model:        a.model,
+		SystemPrompt: a.systemPrompt,
+		// Entries are immutable after insertion. RunLoop and ContinueLoop
+		// take the working copy before giving history to any callbacks.
+		Messages:              a.messages[:len(a.messages):len(a.messages)],
 		Tools:                 tools,
 		ThinkingLevel:         a.thinkingLevel,
 		APIKey:                a.apiKey,
@@ -489,7 +492,7 @@ func (a *Agent) buildLoopConfigLocked() LoopConfig {
 		Temperature:           temp,
 		CacheRetention:        a.cacheRetention,
 		ToolChoice:            a.toolChoice,
-		Headers:               cloneStringMap(a.headers),
+		Headers:               maps.Clone(a.headers),
 		SSEIdleTimeout:        a.sseIdleTimeout,
 		MaxRetries:            a.maxRetries,
 		OnRetryWait:           a.onRetryWait,
@@ -546,13 +549,13 @@ func (a *Agent) handleRunFailure(errMsg string, aborted bool) {
 		StopReason:    stopReason,
 		ErrorMessage:  errMsg,
 	}
-	startCopy := cloneMessage(failMsg)
-	endCopy := cloneMessage(failMsg)
-	turnCopy := cloneMessage(failMsg)
+	startCopy := failMsg.Clone()
+	endCopy := failMsg.Clone()
+	turnCopy := failMsg.Clone()
 	a.processEvent(Event{Type: EventMessageStart, Message: &startCopy})
 	a.processEvent(Event{Type: EventMessageEnd, Message: &endCopy})
 	a.processEvent(Event{Type: EventTurnEnd, Message: &turnCopy})
-	a.processEvent(Event{Type: EventAgentEnd, Messages: []ai.Message{cloneMessage(failMsg)}})
+	a.processEvent(Event{Type: EventAgentEnd, Messages: []ai.Message{failMsg.Clone()}})
 }
 
 func (a *Agent) finishRun(doneCh chan struct{}) {
@@ -576,13 +579,13 @@ func (a *Agent) processEvent(ev Event) {
 	switch ev.Type {
 	case EventMessageStart, EventMessageUpdate:
 		if ev.Message != nil {
-			cp := cloneMessage(*ev.Message)
+			cp := ev.Message.Clone()
 			a.streamingMessage = &cp
 		}
 	case EventMessageEnd:
 		a.streamingMessage = nil
 		if ev.Message != nil {
-			a.messages = append(a.messages, cloneMessage(*ev.Message))
+			a.messages = append(a.messages, ev.Message.Clone())
 		}
 	case EventToolExecutionStart:
 		if ev.ToolCallID != "" {

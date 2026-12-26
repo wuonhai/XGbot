@@ -102,7 +102,7 @@ func (t *searchTranscriptsTool) Execute(ctx context.Context, _ string, args map[
 		if st, err := t.lazyStore.Get(); err == nil && st != nil {
 			ftsHits, fErr := st.SearchFTS(query, "session", limit*2)
 			if fErr == nil {
-				var hits []transcriptHit
+				var hits transcriptHits
 				cutoffMs := int64(0)
 				if !cutoff.IsZero() {
 					cutoffMs = cutoff.UnixMilli()
@@ -127,7 +127,7 @@ func (t *searchTranscriptsTool) Execute(ctx context.Context, _ string, args map[
 				if len(hits) == 0 {
 					return agent.ToolResult{
 						Content: []ai.ContentBlock{ai.TextBlock(fmt.Sprintf("未在历史会话索引中找到与「%s」相关的记录。", query))},
-						Details: map[string]any{"query": query, "backend": "sqlite_fts5", "hits": []transcriptHit{}},
+						Details: map[string]any{"query": query, "backend": "sqlite_fts5", "hits": transcriptHits{}},
 					}, nil
 				}
 				var b strings.Builder
@@ -150,7 +150,7 @@ func (t *searchTranscriptsTool) Execute(ctx context.Context, _ string, args map[
 	if len(hits) == 0 {
 		return agent.ToolResult{
 			Content: []ai.ContentBlock{ai.TextBlock(fmt.Sprintf("未在最近 %d 个历史会话中找到与「%s」相关的记录。", filesScanned, query))},
-			Details: map[string]any{"query": query, "files_scanned": filesScanned, "hits": []transcriptHit{}},
+			Details: map[string]any{"query": query, "files_scanned": filesScanned, "hits": transcriptHits{}},
 		}, nil
 	}
 
@@ -165,7 +165,7 @@ func (t *searchTranscriptsTool) Execute(ctx context.Context, _ string, args map[
 	}
 	return agent.ToolResult{
 		Content: []ai.ContentBlock{ai.TextBlock(strings.TrimSpace(b.String()))},
-		Details: map[string]any{"query": query, "files_scanned": filesScanned, "hits": hits},
+		Details: map[string]any{"query": query, "files_scanned": filesScanned, "hits": transcriptHits(hits)},
 	}, nil
 }
 

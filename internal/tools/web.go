@@ -759,7 +759,7 @@ func (t *WebSearchTool) Execute(ctx context.Context, _ string, args map[string]a
 	text := formatSearchOutput(sources, truncated)
 	details := map[string]any{
 		"queries":   queries,
-		"sources":   sources,
+		"sources":   WebSearchSources(sources),
 		"truncated": truncated,
 	}
 	return agent.ToolResult{

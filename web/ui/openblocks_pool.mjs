@@ -32,13 +32,24 @@ export function createOpenBlocksPool({
       : false,
   },
   replenishDelayMs = 120,
+  standbyIdleMs = 30_000,
 } = {}) {
   let standby = null
+  let expiry = null
   let replenishTimer = null
   let disposed = false
 
+  function releaseStandby() {
+    clearTimeout(expiry)
+    if (!standby) return
+    standby.terminate()
+    standby = null
+  }
+
   function spawnStandby() {
     if (disposed || standby || !WorkerCtor) return
+    clearTimeout(replenishTimer)
+    replenishTimer = null
     let worker
     try {
       worker = new WorkerCtor(workerURL, { name: 'OpenBlocks' })
@@ -46,13 +57,13 @@ export function createOpenBlocksPool({
       return
     }
     const dropBroken = () => {
-      if (standby === worker) standby = null
-      try { worker.terminate() } catch { /* ignore */ }
+      if (standby === worker) releaseStandby()
     }
     worker.onerror = dropBroken
     worker.onmessageerror = dropBroken
     worker.onmessage = () => {}
     standby = worker
+    expiry = setTimeout(releaseStandby, standbyIdleMs)
     try {
       worker.postMessage({ type: 'warmup', options: warmupOptions })
     } catch {
@@ -68,21 +79,12 @@ export function createOpenBlocksPool({
     }, replenishDelayMs)
   }
 
-  function warmup() {
-    if (disposed) return
-    spawnStandby()
-  }
-
   function acquireTransport() {
     if (!WorkerCtor) throw Error('Web Worker is unavailable')
-    let worker = standby
-    if (worker) {
-      standby = null
-      scheduleReplenish()
-    } else {
-      worker = new WorkerCtor(workerURL, { name: 'OpenBlocks' })
-      scheduleReplenish()
-    }
+    const worker = standby || new WorkerCtor(workerURL, { name: 'OpenBlocks' })
+    clearTimeout(expiry)
+    standby = null
+    scheduleReplenish()
 
     let onReceive = null
     let lastRenderSig = null
@@ -133,13 +135,10 @@ export function createOpenBlocksPool({
       clearTimeout(replenishTimer)
       replenishTimer = null
     }
-    if (standby) {
-      try { standby.terminate() } catch { /* ignore */ }
-      standby = null
-    }
+    releaseStandby()
   }
 
-  return { warmup, acquireTransport, dispose }
+  return { warmup: spawnStandby, acquireTransport, dispose }
 }
 
 let sharedPool = null
