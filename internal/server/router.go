@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wuonhai/XGbot/internal/agent"
 	"github.com/wuonhai/XGbot/internal/ai"
 	"github.com/wuonhai/XGbot/internal/session"
 )
@@ -74,6 +76,7 @@ func NewHandler(state *AppState) http.Handler {
 	registerBotRoutes(mux, state)
 	registerConnectorRoutes(mux, state)
 	registerRuleRoutes(mux, state)
+	registerUIStateRoutes(mux, state)
 	state.startScheduler()
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -566,24 +569,24 @@ func handleGetSession(state *AppState, w http.ResponseWriter, id string) {
 		confirmTools = []string{}
 	}
 	result := map[string]any{
-		"id":                 managed.Session.SessionID(),
-		"name":               nullableString(managed.Name()),
-		"leaf_id":            nullableString(managed.Session.LeafID()),
-		"is_streaming":       st.IsStreaming,
-		"thinkingLevel":      st.ThinkingLevel,
-		"enableUi":           managed.EnableUI,
-		"enableWebTools":     managed.EnableWebTools,
-		"permissionMode":     managed.GetPermissionMode(),
+		"id":                managed.Session.SessionID(),
+		"name":              nullableString(managed.Name()),
+		"leaf_id":           nullableString(managed.Session.LeafID()),
+		"is_streaming":      st.IsStreaming,
+		"thinkingLevel":     st.ThinkingLevel,
+		"enableUi":          managed.EnableUI,
+		"enableWebTools":    managed.EnableWebTools,
+		"permissionMode":    managed.GetPermissionMode(),
 		"messages":          msgs,
 		"answerScopes":      managed.Journal.AnswerScopes(),
 		"pending_approvals": managed.ApprovalGate.ListPending(),
-		"run":                managed.Journal.Cursor(),
-		"inbox":              managed.Journal.PendingInbox(),
-		"outputs":            managed.Journal.Outputs(msgs),
-		"confirm_tools":      confirmTools,
-		"compactionStats":    managed.Session.CompactionStats(),
-		"subagentRuns":       managed.SubagentRuns(),
-		"subagentTotals":     managed.SubagentTotals(),
+		"run":               managed.Journal.Cursor(),
+		"inbox":             managed.Journal.PendingInbox(),
+		"outputs":           managed.Journal.Outputs(msgs),
+		"confirm_tools":     confirmTools,
+		"compactionStats":   managed.Session.CompactionStats(),
+		"subagentRuns":      managed.SubagentRuns(),
+		"subagentTotals":    managed.SubagentTotals(),
 		"model": map[string]any{
 			"id":            st.Model.ID,
 			"provider":      st.Model.Provider,
@@ -592,6 +595,14 @@ func handleGetSession(state *AppState, w http.ResponseWriter, id string) {
 			"contextWindow": st.Model.ContextWindow,
 			"maxTokens":     st.Model.MaxTokens,
 		},
+	}
+	if managed.EnableUI {
+		ui, err := state.loadUIState(id)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		result["uiState"] = ui
 	}
 	if h := managed.Session.SessionManager().Header(); h.TimelineID != "" {
 		result["timelineId"] = h.TimelineID
@@ -848,13 +859,22 @@ func executeRun(ctx context.Context, managed *ManagedSession, action StartAction
 				if err := managed.Session.Branch(last); err != nil {
 					return mapSessionError(err)
 				}
-			} else if replay {
+			} else if replay || (rec.Leaf != "" && managed.Session.LeafID() == rec.Leaf) {
+				// A crash between RecordAnswer and MessageEnd leaves the transcript
+				// at the prepared leaf. Replay the saved answer before polling again.
 				managed.replay.Store(rec)
 				defer managed.replay.Store(nil)
 			}
 			managed.Journal.Emit(managed.Broker, "step_start")
 			if err := managed.Session.Continue(ctx); err != nil {
-				return mapSessionError(err)
+				if replay || !errors.Is(err, agent.ErrCannotContinueFromAssistant) {
+					return mapSessionError(err)
+				}
+				// The last answer was already persisted and the final poll was
+				// empty. Finish will still detect any input arriving after it.
+				managed.endMu.Lock()
+				managed.lastEnd = &agent.Event{Type: agent.EventAgentEnd}
+				managed.endMu.Unlock()
 			}
 		}
 	}
@@ -1020,19 +1040,6 @@ func handleInboxEnqueue(state *AppState, w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		writeError(w, err)
 		return
-	}
-	// Also enqueue on Agent for immediate live delivery if streaming!
-	if managed.Session.IsStreaming() {
-		userMsg := ai.Message{
-			Role:      "user",
-			Content:   []ai.ContentBlock{ai.TextBlock(req.Message)},
-			Timestamp: nowMillis(),
-		}
-		if kind == InboxFollowUp {
-			managed.Session.FollowUp(userMsg)
-		} else {
-			managed.Session.Steer(userMsg)
-		}
 	}
 	writeJSON(w, http.StatusOK, receipt)
 }

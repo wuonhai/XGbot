@@ -166,6 +166,7 @@ type AgentSessionConfig struct {
 	Compaction     *CompactionSettings // nil defaults to DefaultCompactionSettings()
 	Skills         []Skill
 	StreamFn       ai.StreamFunc
+	PullInput      func(allowFollowUp bool) *agent.StepInput
 	// A host replay already has the post-compaction request for this dispatch.
 	HasPreparedInput   func() bool
 	CompactionStreamFn ai.StreamFunc // optional host accounting for internal summaries
@@ -469,6 +470,16 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 			return systemPrompt, messages, nil
 		}
 
+		// syncAfterRun merges this prefix with live history. Only the latter
+		// knows if the staged input was committed, and retains its raw text.
+		prunedPrefix := func(working []ai.Message) []ai.Message {
+			if agent.InputFromContext(ctx) != nil {
+				n := len(working) - 1
+				return working[:n:n]
+			}
+			return working
+		}
+
 		// Stage 0: Cache-stable bulk tool output clearing (>=8k saved tokens before moving boundary).
 		working := messages
 		clearedMsgs, nextCleared, clearedCnt, _ := ClearOldToolOutputsCacheStable(working, prevCleared, ctxWindow)
@@ -481,7 +492,7 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 				s.mu.Lock()
 				s.stats.L2Prunes++
 				s.stats.L3SkippedAfterL2++
-				s.midLoop.l2PrunedMessages = working
+				s.midLoop.l2PrunedMessages = prunedPrefix(working)
 				s.mu.Unlock()
 				return systemPrompt, working, nil
 			}
@@ -498,7 +509,7 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 			if !ShouldCompactForBudget(remeasured, ctxWindow, maxOut, s.compaction) {
 				s.mu.Lock()
 				s.stats.L3SkippedAfterL2++
-				s.midLoop.l2PrunedMessages = working
+				s.midLoop.l2PrunedMessages = prunedPrefix(working)
 				s.mu.Unlock()
 				return systemPrompt, working, nil
 			}
@@ -510,7 +521,7 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 		if prep == nil {
 			if pruned.Stats.PrunedCount > 0 || clearedCnt > 0 {
 				s.mu.Lock()
-				s.midLoop.l2PrunedMessages = working
+				s.midLoop.l2PrunedMessages = prunedPrefix(working)
 				s.mu.Unlock()
 				return systemPrompt, working, nil
 			}
@@ -533,7 +544,7 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 		if err != nil {
 			if pruned.Stats.PrunedCount > 0 || clearedCnt > 0 {
 				s.mu.Lock()
-				s.midLoop.l2PrunedMessages = working
+				s.midLoop.l2PrunedMessages = prunedPrefix(working)
 				s.mu.Unlock()
 				return systemPrompt, working, nil
 			}
@@ -544,6 +555,11 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 			return systemPrompt, messages, nil
 		}
 		newMsgs := s.sessionManager.BuildContext()
+		// The branch only contains committed entries. Keep this step's input
+		// in the request even when L3 replaces the entire history.
+		if in := agent.InputFromContext(ctx); in != nil {
+			newMsgs = append(newMsgs, in.Message)
+		}
 		s.mu.Lock()
 		s.stats.L3Compactions++
 		s.midLoop.l2PrunedMessages = nil
@@ -572,6 +588,7 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 		StreamFn:         resolvedStreamFn,
 		GetAPIKey:        cfg.GetAPIKey,
 		TransformContext: transformHook,
+		PullInput:        cfg.PullInput,
 		BeforeToolCall:   cfg.BeforeToolCall,
 		AfterToolCall:    afterHook,
 		MaxTurns:         cfg.MaxTurns,
@@ -594,7 +611,8 @@ func buildAgentSession(cfg AgentSessionConfig, localReminders bool) (*AgentSessi
 	// Persist finalized non-system messages into SessionManager.
 	// Overflow assistant error messages are held aside so reactive overflow recovery can compact & retry cleanly.
 	s.unsubAgent = s.agent.Subscribe(func(ev agent.Event) {
-		if ev.Type != agent.EventMessageEnd || ev.Message == nil {
+		// Inbox events already committed the original message with Prepared.
+		if ev.Type != agent.EventMessageEnd || ev.Message == nil || ev.InboxID != 0 {
 			return
 		}
 		if ev.Message.Role == "system" {
@@ -752,12 +770,6 @@ func (s *AgentSession) SetThinkingLevel(level ai.ThinkingLevel) (string, error) 
 	s.agent.SetThinkingLevel(level)
 	return s.sessionManager.AppendThinkingLevelChange(level)
 }
-
-// Steer enqueues a steering message delivered ahead of follow-up messages.
-func (s *AgentSession) Steer(msg ai.Message) { s.agent.Steer(msg) }
-
-// FollowUp enqueues a follow-up message delivered after the current turn settles.
-func (s *AgentSession) FollowUp(msg ai.Message) { s.agent.FollowUp(msg) }
 
 // Abort cancels the currently active run.
 func (s *AgentSession) Abort() { s.agent.Abort() }

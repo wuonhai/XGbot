@@ -290,6 +290,40 @@ func TestAgentSession_CompactNowBranchAndRepeatToolReminder(t *testing.T) {
 	}
 }
 
+func TestAgentSession_L2PruneExcludesUncommittedInput(t *testing.T) {
+	model := ai.DefaultDeepSeekAnthropicModel()
+	model.ContextWindow, model.MaxTokens = 4000, 1000
+	cfg := DefaultCompactionSettings()
+	cfg.ReserveTokens = 1000
+	input := &agent.StepInput{ID: 7, Message: userMsg("pending")}
+	sess, err := NewAgentSession(AgentSessionConfig{
+		Model:      model,
+		Compaction: &cfg,
+		PullInput:  func(bool) *agent.StepInput { return input },
+		StreamFn: func(ctx context.Context, _ ai.Model, req ai.Context, _ *ai.StreamOptions) *ai.EventStream {
+			if agent.InputFromContext(ctx) != input || len(req.Messages) != 4 || req.Messages[3].PlainText() != "pending" {
+				t.Fatal("expected staged input at the end of the model request")
+			}
+			return nil // Preparation failed before input.Commit().
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := ai.Message{Role: "assistant", Content: []ai.ContentBlock{ai.ToolCallBlock("c1", "dump", nil)}}
+	result := ai.Message{Role: "toolResult", ToolCallID: "c1", ToolName: "dump", Content: []ai.ContentBlock{ai.TextBlock(strings.Repeat("A", 14_000))}}
+	if err := sess.PromptMessages(context.Background(), userMsg("dump"), call, result); err != nil {
+		t.Fatal(err)
+	}
+	live := sess.Messages()
+	if len(live) != 4 || !strings.Contains(live[2].PlainText(), ToolResultPruneMarker) {
+		t.Fatalf("expected four live messages including the L2-pruned result, got %d messages, stats %+v", len(live), sess.CompactionStats())
+	}
+	if live[3].Role != "assistant" || live[3].StopReason != ai.StopReasonError {
+		t.Fatalf("expected assistant error after the tool result, got %+v", live[3])
+	}
+}
+
 func TestAgentSession_MidLoopL2PruneSkipsL3AndComposesSpillHook(t *testing.T) {
 	// Small test window (4000 tokens, reserve 1000 -> threshold 3000) so a single 16K-char tool result
 	// triggers mid-loop pressure, and L2 pruning (4096+1024 = ~1300 tokens) brings it back below 3000!

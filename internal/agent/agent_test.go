@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -67,16 +68,11 @@ func TestAgent_StateAccessorsAndMutators(t *testing.T) {
 		t.Fatalf("ReplaceMessages not reflected: %+v", st.Messages)
 	}
 
-	a.Steer(userMsg("s1"))
-	a.FollowUp(userMsg("f1"))
-	if !a.HasQueuedMessages() {
-		t.Fatal("expected queued messages")
-	}
 	if err := a.Reset(); err != nil {
 		t.Fatalf("Reset failed: %v", err)
 	}
-	if len(a.Messages()) != 0 || a.HasQueuedMessages() {
-		t.Fatal("Reset did not clear messages and queues")
+	if len(a.Messages()) != 0 {
+		t.Fatal("Reset did not clear messages")
 	}
 }
 
@@ -138,161 +134,202 @@ func TestAgent_RejectsPromptContinueResetWhileStreaming(t *testing.T) {
 	}
 }
 
-func TestAgent_QueuesPriorityAndModes(t *testing.T) {
-	t.Run("OneAtATime_SteeringAheadOfFollowUp", func(t *testing.T) {
-		var turn int
-		var turnPrompts [][]string
-
-		a := New(AgentConfig{
-			Model:        testModel(),
-			SteeringMode: QueueOneAtATime,
-			FollowUpMode: QueueOneAtATime,
-		})
-		a.SetStreamFunc(func(ctx context.Context, model ai.Model, llmCtx ai.Context, opts *ai.StreamOptions) *ai.EventStream {
-			turn++
-			var texts []string
-			for _, m := range llmCtx.Messages {
-				texts = append(texts, m.Role+":"+m.PlainText())
+func TestAgent_PullInputAtStepBoundaries(t *testing.T) {
+	steer := &StepInput{ID: 7, Message: userMsg("steer")}
+	follow := &StepInput{ID: 8, Message: userMsg("follow")}
+	// One poll per step plus the final empty poll. No follow-up during a tool chain.
+	inputs := []*StepInput{steer, nil, follow, nil}
+	var a *Agent
+	var polls []bool
+	var events []string
+	var result []ai.Message
+	turn := 0
+	a = New(AgentConfig{
+		Model: testModel(),
+		Tools: []Tool{&mockTool{name: "clock"}},
+		PullInput: func(allow bool) *StepInput {
+			if !a.IsStreaming() { // A host callback must be able to take the agent lock.
+				t.Fatal("agent not reserved during input poll")
 			}
-			turnPrompts = append(turnPrompts, texts)
-			if turn == 1 {
-				// Enqueue follow-up FIRST and steering SECOND during turn 1 to verify steering STILL wins!
-				a.FollowUp(userMsg("follow-1"))
-				a.FollowUp(userMsg("follow-2"))
-				a.Steer(userMsg("steer-1"))
-				a.Steer(userMsg("steer-2"))
+			polls = append(polls, allow)
+			if len(polls) > len(inputs) {
+				t.Fatal("extra input poll")
 			}
-			return staticStream(assistantTextMsg(fmt.Sprintf("reply-%d", turn), ai.StopReasonStop))
-		})
-
-		if err := a.Prompt(context.Background(), userMsg("start")); err != nil {
-			t.Fatalf("Prompt failed: %v", err)
-		}
-		// Expected 5 turns: start -> steer-1 -> steer-2 -> follow-1 -> follow-2
-		if turn != 5 {
-			t.Fatalf("expected 5 turns in QueueOneAtATime mode, got %d (prompts=%v)", turn, turnPrompts)
-		}
-		msgs := a.Messages()
-		wantOrder := []string{
-			"user:start",
-			"assistant:reply-1",
-			"user:steer-1",
-			"assistant:reply-2",
-			"user:steer-2",
-			"assistant:reply-3",
-			"user:follow-1",
-			"assistant:reply-4",
-			"user:follow-2",
-			"assistant:reply-5",
-		}
-		if len(msgs) != len(wantOrder) {
-			t.Fatalf("message count mismatch: got %d, want %d", len(msgs), len(wantOrder))
-		}
-		for i, want := range wantOrder {
-			got := msgs[i].Role + ":" + msgs[i].PlainText()
-			if got != want {
-				t.Fatalf("msg[%d]: got %q, want %q", i, got, want)
+			return inputs[len(polls)-1]
+		},
+		TransformContext: func(ctx context.Context, sys string, msgs []ai.Message) (string, []ai.Message, error) {
+			input := InputFromContext(ctx)
+			if input != inputs[turn] {
+				t.Fatalf("step %d: wrong transform input", turn+1)
 			}
-		}
-	})
-
-	t.Run("QueueAll_BatchesSteeringThenFollowUp", func(t *testing.T) {
-		var turn int
-		a := New(AgentConfig{
-			Model:        testModel(),
-			SteeringMode: QueueAll,
-			FollowUpMode: QueueAll,
-		})
-		a.SetStreamFunc(func(ctx context.Context, model ai.Model, llmCtx ai.Context, opts *ai.StreamOptions) *ai.EventStream {
+			if input != nil {
+				last := msgs[len(msgs)-1]
+				if last.PlainText() != input.Message.PlainText() {
+					t.Fatalf("transform did not receive the new input last: %v", msgs)
+				}
+				last.Content[0].Text = "for model: " + last.PlainText()
+			}
+			return sys, msgs, nil
+		},
+		StreamFn: func(ctx context.Context, _ ai.Model, req ai.Context, _ *ai.StreamOptions) *ai.EventStream {
+			input := InputFromContext(ctx)
+			if input != inputs[turn] {
+				t.Fatalf("step %d: wrong stream input", turn+1)
+			}
+			if input != nil {
+				before := a.Messages()
+				if len(before)+1 != len(req.Messages) || req.Messages[len(before)].PlainText() != "for model: "+input.Message.PlainText() {
+					t.Fatalf("step %d: premature history update or missing transformed input", turn+1)
+				}
+				input.Commit()
+				input.Commit()
+				if got := a.Messages(); len(got) != len(req.Messages) || got[len(before)].PlainText() != input.Message.PlainText() {
+					t.Fatalf("step %d: expected exactly one raw committed message, got %+v", turn+1, got)
+				}
+			}
 			turn++
 			if turn == 1 {
-				a.FollowUp(userMsg("follow-1"))
-				a.FollowUp(userMsg("follow-2"))
-				a.Steer(userMsg("steer-1"))
-				a.Steer(userMsg("steer-2"))
+				return staticStream(assistantToolMsg(ai.StopReasonToolUse, ai.ToolCallBlock("c1", "clock", nil)))
 			}
-			return staticStream(assistantTextMsg(fmt.Sprintf("reply-%d", turn), ai.StopReasonStop))
-		})
-
-		if err := a.Prompt(context.Background(), userMsg("start")); err != nil {
-			t.Fatalf("Prompt failed: %v", err)
+			return staticStream(assistantTextMsg("done", ai.StopReasonStop))
+		},
+	})
+	a.Subscribe(func(ev Event) {
+		if ev.InboxID != 0 {
+			events = append(events, fmt.Sprintf("%s:%d:%s", ev.Type, ev.InboxID, ev.Message.PlainText()))
 		}
-		// Expected 3 turns: start -> [steer-1, steer-2] -> [follow-1, follow-2]
-		if turn != 3 {
-			t.Fatalf("expected 3 turns in QueueAll mode, got %d", turn)
-		}
-		msgs := a.Messages()
-		wantOrder := []string{
-			"user:start",
-			"assistant:reply-1",
-			"user:steer-1",
-			"user:steer-2",
-			"assistant:reply-2",
-			"user:follow-1",
-			"user:follow-2",
-			"assistant:reply-3",
-		}
-		if len(msgs) != len(wantOrder) {
-			t.Fatalf("message count mismatch: got %d, want %d", len(msgs), len(wantOrder))
-		}
-		for i, want := range wantOrder {
-			got := msgs[i].Role + ":" + msgs[i].PlainText()
-			if got != want {
-				t.Fatalf("msg[%d]: got %q, want %q", i, got, want)
-			}
+		if ev.Type == EventAgentEnd {
+			result = ev.Messages
 		}
 	})
+	if err := a.Prompt(context.Background(), userMsg("start")); err != nil {
+		t.Fatal(err)
+	}
+	if turn != 3 || !slices.Equal(polls, []bool{false, false, true, true}) {
+		t.Fatalf("turns = %d, follow-up eligibility = %v", turn, polls)
+	}
+	wantEvents := []string{"message_start:7:steer", "message_end:7:steer", "message_start:8:follow", "message_end:8:follow"}
+	if !slices.Equal(events, wantEvents) {
+		t.Fatalf("inbox events = %v", events)
+	}
+	if len(result) != 7 || result[1].PlainText() != "steer" || result[5].PlainText() != "follow" {
+		t.Fatalf("agent end lost committed inputs: %+v", result)
+	}
+}
 
-	t.Run("ClearQueues", func(t *testing.T) {
-		var turn int
-		a := New(AgentConfig{Model: testModel()})
-		a.SetStreamFunc(func(ctx context.Context, model ai.Model, llmCtx ai.Context, opts *ai.StreamOptions) *ai.EventStream {
-			turn++
-			a.Steer(userMsg("s"))
-			a.FollowUp(userMsg("f"))
-			a.ClearQueues()
-			return staticStream(assistantTextMsg("only-one", ai.StopReasonStop))
-		})
-		if err := a.Prompt(context.Background(), userMsg("start")); err != nil {
-			t.Fatalf("Prompt failed: %v", err)
-		}
-		if turn != 1 {
-			t.Fatalf("expected 1 turn after ClearQueues, got %d", turn)
+func TestAgent_NoCommitNoInboxHistory(t *testing.T) {
+	input := &StepInput{ID: 9, Message: userMsg("pending")}
+	a := New(AgentConfig{
+		Model:     testModel(),
+		PullInput: func(bool) *StepInput { return input },
+		StreamFn: func(ctx context.Context, _ ai.Model, _ ai.Context, _ *ai.StreamOptions) *ai.EventStream {
+			if InputFromContext(ctx) != input {
+				t.Fatal("missing input in stream")
+			}
+			return staticStream(assistantTextMsg("", ai.StopReasonAborted))
+		},
+	})
+	a.Subscribe(func(ev Event) {
+		if ev.InboxID != 0 {
+			t.Errorf("uncommitted input emitted %s", ev.Type)
 		}
 	})
+	if err := a.Prompt(context.Background(), userMsg("start")); err != nil {
+		t.Fatal(err)
+	}
+	input.Commit() // The abandoned step can no longer publish this input.
+	if got := a.Messages(); len(got) != 2 || got[0].PlainText() != "start" || got[1].Role != "assistant" {
+		t.Fatalf("uncommitted input leaked into history: %+v", got)
+	}
+}
+
+func TestAgent_InputScopedToSingleStep(t *testing.T) {
+	polls := 0
+	inner := New(AgentConfig{
+		Model: testModel(),
+		StreamFn: func(ctx context.Context, _ ai.Model, req ai.Context, _ *ai.StreamOptions) *ai.EventStream {
+			if InputFromContext(ctx) != nil || len(req.Messages) != 1 || req.Messages[0].PlainText() != "inner" {
+				t.Error("nested model call inherited the outer input")
+			}
+			return staticStream(assistantTextMsg("ok", ai.StopReasonStop))
+		},
+	})
+	outer := New(AgentConfig{
+		Model:    testModel(),
+		MaxTurns: 1,
+		PullInput: func(bool) *StepInput {
+			polls++
+			return &StepInput{ID: 10, Message: userMsg("outer input")}
+		},
+		StreamFn: func(ctx context.Context, _ ai.Model, _ ai.Context, _ *ai.StreamOptions) *ai.EventStream {
+			if err := inner.Prompt(ctx, userMsg("inner")); err != nil {
+				t.Fatal(err)
+			}
+			InputFromContext(ctx).Commit()
+			return staticStream(assistantTextMsg("ok", ai.StopReasonStop))
+		},
+	})
+	if err := outer.Prompt(context.Background(), userMsg("outer")); err != nil {
+		t.Fatal(err)
+	}
+	if polls != 1 {
+		t.Fatalf("polled %d times with MaxTurns=1", polls)
+	}
 }
 
 func TestAgent_ContinueBehavior(t *testing.T) {
 	var turns int
+	var pulls []bool
+	var pending []*StepInput
 	a := New(AgentConfig{
 		Model: testModel(),
-		StreamFn: func(ctx context.Context, model ai.Model, llmCtx ai.Context, opts *ai.StreamOptions) *ai.EventStream {
+		PullInput: func(allow bool) *StepInput {
+			pulls = append(pulls, allow)
+			if len(pending) == 0 {
+				return nil
+			}
+			input := pending[0]
+			pending = pending[1:]
+			return input
+		},
+		StreamFn: func(ctx context.Context, _ ai.Model, _ ai.Context, _ *ai.StreamOptions) *ai.EventStream {
+			if turns > 0 && len(pulls) != turns {
+				t.Fatalf("more than one pull per continuation step: %v", pulls)
+			}
+			if input := InputFromContext(ctx); input != nil {
+				input.Commit()
+			}
 			turns++
-			return staticStream(assistantTextMsg(fmt.Sprintf("resp-%d", turns), ai.StopReasonStop))
+			return staticStream(assistantTextMsg("response", ai.StopReasonStop))
 		},
 	})
-
 	if err := a.Continue(context.Background()); !errors.Is(err, ErrEmptyContext) {
 		t.Fatalf("expected ErrEmptyContext, got %v", err)
 	}
-
 	if err := a.Prompt(context.Background(), userMsg("hello")); err != nil {
-		t.Fatalf("Prompt failed: %v", err)
+		t.Fatal(err)
 	}
-
-	// Last message is assistant and queues are empty -> ErrCannotContinueFromAssistant.
+	pulls = nil
 	if err := a.Continue(context.Background()); !errors.Is(err, ErrCannotContinueFromAssistant) {
 		t.Fatalf("expected ErrCannotContinueFromAssistant, got %v", err)
 	}
-
-	// Queue 2 steering messages in QueueOneAtATime mode -> Continue drains 1 for first turn, then loop drains 2nd!
-	a.Steer(userMsg("steer-a"))
-	a.Steer(userMsg("steer-b"))
-	if err := a.Continue(context.Background()); err != nil {
-		t.Fatalf("Continue with queued steering failed: %v", err)
+	if !slices.Equal(pulls, []bool{true}) {
+		t.Fatalf("expected one poll when no input is available, got %v", pulls)
 	}
-	if turns != 3 {
-		t.Fatalf("expected 3 total turns (1 prompt + 2 steering), got %d", turns)
+	pulls = nil
+	pending = []*StepInput{
+		{ID: 3, Message: userMsg("steer")},
+		{ID: 4, Message: userMsg("follow")},
+	}
+	if err := a.Continue(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// One pull per continuation step and one final empty poll.
+	if turns != 3 || !slices.Equal(pulls, []bool{true, true, true}) {
+		t.Fatalf("turns = %d, follow-up eligibility = %v", turns, pulls)
+	}
+	if got := a.Messages(); len(got) != 6 || got[2].PlainText() != "steer" || got[4].PlainText() != "follow" {
+		t.Fatalf("unexpected messages after Continue: %+v", got)
 	}
 }
 

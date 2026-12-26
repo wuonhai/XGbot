@@ -33,8 +33,7 @@ type AgentConfig struct {
 	TransformContext      TransformContextHook
 	BeforeToolCall        BeforeToolCallHook
 	AfterToolCall         AfterToolCallHook
-	SteeringMode          QueueMode
-	FollowUpMode          QueueMode
+	PullInput             func(allowFollowUp bool) *StepInput
 	ToolExecutionOverride ToolExecutionMode
 	MaxTurns              int
 }
@@ -55,40 +54,6 @@ type AgentState struct {
 type subscriberEntry struct {
 	id uint64
 	fn func(Event)
-}
-
-type messageQueue struct {
-	items []ai.Message
-	mode  QueueMode
-}
-
-func (q *messageQueue) enqueue(msg ai.Message) {
-	q.items = append(q.items, cloneMessage(msg))
-}
-
-func (q *messageQueue) drain() []ai.Message {
-	if len(q.items) == 0 {
-		return nil
-	}
-	if q.mode == QueueAll {
-		out := q.items
-		q.items = nil
-		return out
-	}
-	first := q.items[0]
-	q.items = q.items[1:]
-	if len(q.items) == 0 {
-		q.items = nil
-	}
-	return []ai.Message{first}
-}
-
-func (q *messageQueue) clear() {
-	q.items = nil
-}
-
-func (q *messageQueue) hasItems() bool {
-	return len(q.items) > 0
 }
 
 // Agent is a thread-safe stateful wrapper around RunLoop and ContinueLoop.
@@ -117,6 +82,7 @@ type Agent struct {
 	transformContext      TransformContextHook
 	beforeToolCall        BeforeToolCallHook
 	afterToolCall         AfterToolCallHook
+	pullInput             func(allowFollowUp bool) *StepInput
 	toolExecutionOverride ToolExecutionMode
 	maxTurns              int
 
@@ -124,9 +90,6 @@ type Agent struct {
 	streamingMessage *ai.Message
 	pendingToolCalls map[string]struct{}
 	errorMessage     string
-
-	steeringQueue messageQueue
-	followUpQueue messageQueue
 
 	cancel context.CancelFunc
 	doneCh chan struct{}
@@ -137,14 +100,6 @@ type Agent struct {
 
 // New constructs a new thread-safe Agent with the given configuration.
 func New(cfg AgentConfig) *Agent {
-	steeringMode := cfg.SteeringMode
-	if steeringMode == "" {
-		steeringMode = QueueOneAtATime
-	}
-	followUpMode := cfg.FollowUpMode
-	if followUpMode == "" {
-		followUpMode = QueueOneAtATime
-	}
 	thinking := cfg.ThinkingLevel
 	if thinking == "" {
 		thinking = ai.ThinkingOff
@@ -191,11 +146,10 @@ func New(cfg AgentConfig) *Agent {
 		transformContext:      cfg.TransformContext,
 		beforeToolCall:        cfg.BeforeToolCall,
 		afterToolCall:         cfg.AfterToolCall,
+		pullInput:             cfg.PullInput,
 		toolExecutionOverride: cfg.ToolExecutionOverride,
 		maxTurns:              cfg.MaxTurns,
 		pendingToolCalls:      make(map[string]struct{}),
-		steeringQueue:         messageQueue{mode: steeringMode},
-		followUpQueue:         messageQueue{mode: followUpMode},
 	}
 }
 
@@ -276,13 +230,6 @@ func (a *Agent) IsStreaming() bool {
 	return a.isStreaming
 }
 
-// HasQueuedMessages reports whether either steering or follow-up queue has pending messages.
-func (a *Agent) HasQueuedMessages() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.steeringQueue.hasItems() || a.followUpQueue.hasItems()
-}
-
 // SetModel updates the agent's model.
 func (a *Agent) SetModel(model ai.Model) {
 	a.mu.Lock()
@@ -348,26 +295,6 @@ func (a *Agent) SetTransformContext(hook TransformContextHook) {
 	a.mu.Unlock()
 }
 
-// SetSteeringMode updates the steering queue drain mode (QueueOneAtATime vs QueueAll).
-func (a *Agent) SetSteeringMode(mode QueueMode) {
-	if mode == "" {
-		mode = QueueOneAtATime
-	}
-	a.mu.Lock()
-	a.steeringQueue.mode = mode
-	a.mu.Unlock()
-}
-
-// SetFollowUpMode updates the follow-up queue drain mode (QueueOneAtATime vs QueueAll).
-func (a *Agent) SetFollowUpMode(mode QueueMode) {
-	if mode == "" {
-		mode = QueueOneAtATime
-	}
-	a.mu.Lock()
-	a.followUpQueue.mode = mode
-	a.mu.Unlock()
-}
-
 // SetSessionID updates the session ID forwarded in StreamOptions.
 func (a *Agent) SetSessionID(id string) {
 	a.mu.Lock()
@@ -400,7 +327,7 @@ func (a *Agent) AppendMessage(msg ai.Message) {
 	a.mu.Unlock()
 }
 
-// Reset clears conversation messages, queues, and error state.
+// Reset clears conversation messages and error state.
 // Returns ErrAlreadyStreaming if a run is currently active.
 func (a *Agent) Reset() error {
 	a.mu.Lock()
@@ -412,31 +339,7 @@ func (a *Agent) Reset() error {
 	a.streamingMessage = nil
 	a.pendingToolCalls = make(map[string]struct{})
 	a.errorMessage = ""
-	a.steeringQueue.clear()
-	a.followUpQueue.clear()
 	return nil
-}
-
-// Steer enqueues a steering message delivered ahead of follow-up messages.
-func (a *Agent) Steer(msg ai.Message) {
-	a.mu.Lock()
-	a.steeringQueue.enqueue(msg)
-	a.mu.Unlock()
-}
-
-// FollowUp enqueues a follow-up message delivered after an assistant turn with no pending tool calls.
-func (a *Agent) FollowUp(msg ai.Message) {
-	a.mu.Lock()
-	a.followUpQueue.enqueue(msg)
-	a.mu.Unlock()
-}
-
-// ClearQueues clears both the steering and follow-up queues.
-func (a *Agent) ClearQueues() {
-	a.mu.Lock()
-	a.steeringQueue.clear()
-	a.followUpQueue.clear()
-	a.mu.Unlock()
 }
 
 // Subscribe registers an event listener and returns an idempotent unsubscribe function.
@@ -472,7 +375,7 @@ func (a *Agent) Prompt(ctx context.Context, msgs ...ai.Message) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	runCtx, doneCh, cfg, err := a.beginPromptRun(ctx, false)
+	runCtx, doneCh, cfg, err := a.beginRun(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -482,73 +385,14 @@ func (a *Agent) Prompt(ctx context.Context, msgs ...ai.Message) error {
 	})
 }
 
-// Continue resumes the agent loop from the current message history (or drains queued
-// steering/follow-up messages when the last message is an assistant message).
-// Returns ErrAlreadyStreaming if a run is already in progress.
+// Continue resumes from history. An assistant tail requires fresh input.
 func (a *Agent) Continue(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
-	a.mu.Lock()
-	if a.isStreaming {
-		a.mu.Unlock()
-		return ErrAlreadyStreaming
-	}
-	if len(a.messages) == 0 || allSystemMessages(a.messages) {
-		a.mu.Unlock()
-		return ErrEmptyContext
-	}
-
-	var (
-		promptMsgs     []ai.Message
-		usePromptLoop  bool
-		skipFirstSteer bool
-	)
-
-	if a.messages[len(a.messages)-1].Role == "assistant" {
-		if steered := a.steeringQueue.drain(); len(steered) > 0 {
-			promptMsgs = steered
-			usePromptLoop = true
-			skipFirstSteer = true
-		} else if followUps := a.followUpQueue.drain(); len(followUps) > 0 {
-			promptMsgs = followUps
-			usePromptLoop = true
-		} else {
-			a.mu.Unlock()
-			return ErrCannotContinueFromAssistant
-		}
-	}
-
-	if _, err := resolveStreamFunc(a.streamFn); err != nil {
-		// Re-queue if we drained a message before discovering no StreamFn.
-		if usePromptLoop {
-			if skipFirstSteer {
-				a.steeringQueue.items = append(promptMsgs, a.steeringQueue.items...)
-			} else {
-				a.followUpQueue.items = append(promptMsgs, a.followUpQueue.items...)
-			}
-		}
-		a.mu.Unlock()
+	runCtx, doneCh, cfg, err := a.beginRun(ctx, true)
+	if err != nil {
 		return err
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	doneCh := make(chan struct{})
-	a.isStreaming = true
-	a.streamingMessage = nil
-	a.pendingToolCalls = make(map[string]struct{})
-	a.errorMessage = ""
-	a.cancel = cancel
-	a.doneCh = doneCh
-	cfg := a.buildLoopConfigLocked(skipFirstSteer)
-	a.mu.Unlock()
-
-	if usePromptLoop {
-		return a.executeRun(runCtx, doneCh, func(emit func(Event)) error {
-			_, runErr := RunLoop(runCtx, cfg, promptMsgs, emit)
-			return runErr
-		})
 	}
 	return a.executeRun(runCtx, doneCh, func(emit func(Event)) error {
 		_, runErr := ContinueLoop(runCtx, cfg, emit)
@@ -586,12 +430,20 @@ func (a *Agent) WaitForIdle(ctx context.Context) error {
 	}
 }
 
-func (a *Agent) beginPromptRun(ctx context.Context, skipFirstSteer bool) (context.Context, chan struct{}, LoopConfig, error) {
+func (a *Agent) beginRun(ctx context.Context, continuing bool) (context.Context, chan struct{}, LoopConfig, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	if a.isStreaming {
 		return nil, nil, LoopConfig{}, ErrAlreadyStreaming
+	}
+	if continuing {
+		if len(a.messages) == 0 || allSystemMessages(a.messages) {
+			return nil, nil, LoopConfig{}, ErrEmptyContext
+		}
+		if a.messages[len(a.messages)-1].Role == "assistant" && a.pullInput == nil {
+			return nil, nil, LoopConfig{}, ErrCannotContinueFromAssistant
+		}
 	}
 	if _, err := resolveStreamFunc(a.streamFn); err != nil {
 		return nil, nil, LoopConfig{}, err
@@ -606,31 +458,13 @@ func (a *Agent) beginPromptRun(ctx context.Context, skipFirstSteer bool) (contex
 	a.cancel = cancel
 	a.doneCh = doneCh
 
-	cfg := a.buildLoopConfigLocked(skipFirstSteer)
+	cfg := a.buildLoopConfigLocked()
 	return runCtx, doneCh, cfg, nil
 }
 
-func (a *Agent) buildLoopConfigLocked(skipFirstSteer bool) LoopConfig {
+func (a *Agent) buildLoopConfigLocked() LoopConfig {
 	tools := make([]Tool, len(a.tools))
 	copy(tools, a.tools)
-
-	var skipFlag atomic.Bool
-	skipFlag.Store(skipFirstSteer)
-
-	getSteering := func() []ai.Message {
-		if skipFlag.Swap(false) {
-			return nil
-		}
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		return a.steeringQueue.drain()
-	}
-
-	getFollowUp := func() []ai.Message {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		return a.followUpQueue.drain()
-	}
 
 	var maxTok *uint64
 	if a.maxTokens != nil {
@@ -666,8 +500,7 @@ func (a *Agent) buildLoopConfigLocked(skipFirstSteer bool) LoopConfig {
 		TransformContext:      a.transformContext,
 		BeforeToolCall:        a.beforeToolCall,
 		AfterToolCall:         a.afterToolCall,
-		GetSteeringMessages:   getSteering,
-		GetFollowUpMessages:   getFollowUp,
+		PullInput:             a.pullInput,
 		ToolExecutionOverride: a.toolExecutionOverride,
 		MaxTurns:              a.maxTurns,
 	}

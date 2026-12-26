@@ -1,55 +1,56 @@
 # XGbot
 
 <p align="center">
-  <strong>A pure-Go, single-binary personal AI Agent workbench and durable HTTP/SSE runtime.</strong>
+  <strong>A self-hosted personal AI agent for work and everyday life.</strong>
 </p>
 
 <p align="center">
-  <img alt="Go" src="https://img.shields.io/badge/Go-1.27+-00ADD8?logo=go&logoColor=white" />
+  <img alt="XGbot v2.1.0" src="https://img.shields.io/badge/XGbot-v2.1.0-2563EB" />
+  <img alt="Go 1.26+" src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white" />
   <img alt="Frontend" src="https://img.shields.io/badge/Web%20UI-Zero--Build%20ESM%20%2B%20OpenBlocks-111827" />
   <img alt="Protocol" src="https://img.shields.io/badge/Protocols-REST%20%2B%20SSE%20%2B%20MCP-2563EB" />
-  <img alt="Tests" src="https://img.shields.io/badge/Tests-174%20Go%20%2B%2058%20JS%20%2B%2025%20E2E-16A34A" />
+  <a href="#verification--testing"><img alt="Test suites" src="https://img.shields.io/badge/Tests-Go%20%2B%20Node.js%20%2B%20Playwright-16A34A" /></a>
 </p>
 
-**XGbot** is a self-hosted personal Agent workbench and long-horizon execution runtime built with **pure Go on the backend** and **zero-build native ES modules on the frontend**. It unifies multi-provider streaming inference, crash-recoverable turn/step execution, prefix-stable KV-cache context management, two-stage long-term memory, human-in-the-loop governance, scheduled automation, MCP extensibility, and interactive generative UI inside one lightweight local binary.
+**XGbot** runs a web chat, an HTTP/SSE API and a scheduler in one Go binary. Use a shared timeline to pick up earlier conversations, run tasks in parallel and review tool calls. SQLite keeps the conversation and execution history on your machine. The embedded web UI uses native ES modules and requires no frontend build.
 
-> The current `main` branch hosts the pure-Go architecture.
+[Quick start](#quick-start) · [Recovery guide](docs/turn-step-recovery.md) · [API](#http--sse-api-surface) · [Tests](#verification--testing)
+
+## What's new in v2.1.0
+
+- **One inbox for mid-run messages.** The agent now pulls directly from the session Journal. At each new model step it takes at most one eligible message, in priority order `/interrupt`, `/steer`, then `/follow-up`. Messages of the same kind keep their arrival order. Follow-ups wait for the current tool loop to finish.
+- **Recoverable delivery.** SQLite commits the original user message, the session branch position, the inbox ID and the frozen model input in one transaction. A crash before commit leaves the message pending. After commit, retries reuse the saved input without consuming another message.
+- **Interactive cards remember their settings.** OpenBlocks saves numeric and boolean controls per session, turn, step and attempt. Reloading restores saved values. Regenerating a step starts a fresh attempt. A stale edit to the same field returns HTTP 409 so another tab's change is preserved.
+
+> **Upgrading from v2.0**
+>
+> Some interrupted sessions may have delivered a follow-up without recording its `inboxId`. It can be delivered again on resume. Check `GET /sessions/{id}/inbox`, earlier answers and tool receipts before resuming work with external effects. See the [recovery guide](docs/turn-step-recovery.md#运行中追加指令).
 
 ---
 
 ## Key Capabilities
 
-### 1. Single-Binary Production Delivery & Zero-Rebuild Dev Mode
-- **Embedded Production Assets**: By default, `//go:embed` bundles the entire Web UI into a single executable with pre-compressed Brotli (`.br`) sidecars, lazy stdlib Gzip negotiation, `Vary: Accept-Encoding`, and RFC 9110 strong `ETag` / `304 Not Modified` caching—no Node.js runtime or reverse proxy required.
-- **Instant Live-Reload Frontend Mode**: Pass `--web-dir ./web` (or set `XGBOT_WEB_DIR=./web`) to serve frontend files directly from disk via `os.DirFS` with `Cache-Control: no-store`. Edits to HTML, CSS, or ES modules—including newly added modules—take effect on a standard browser refresh (`F5`) with zero Go rebuilds or server restarts.
+### Conversations and scheduled work
 
-### 2. Interactive Generative UI & Safe Visualization Runtime
-- **Streaming Interactive Components**: Renders live interactive panels (sliders, multi-column data tables, tabs, charts, KPI cards, and forms) through an isolated OpenBlocks worker pool with pre-warmed standby workers, mid-stream interactivity, cross-block reactive state, and durable per-attempt state restoration (`(turn, step, attempt)`).
-- **Per-Card Multi-Format Export**: Each interactive card exposes a top-right export menu for **CSV**, **SVG**, **2× PNG**, and **offline standalone HTML** (with theme token resolution and script stripping). Markdown tables automatically distinguish narrative comparison tables from structured numeric datasets, offering cleaned CSV downloads only for real data tables.
-- **Optional Networkless HTML Sandbox**: Supports opt-in `html-widget` rendering inside a strict `sandbox="allow-scripts"` iframe with dedicated `connect-src 'none'` CSP isolation, validated draft-only prompt handoff, and a one-click downgrade switch.
+The timeline brings together chat history, topic recall, background task cards and scheduled runs. Open a task to see its progress, review tool requests or add instructions. One-time and recurring schedules run while the server is online, even with the browser closed.
 
-### 3. Modern IM-Style Agent Workbench
-- **Adaptive Wide-Canvas Reading Experience**: Centered responsive canvas across ultrawide, laptop, tablet, and mobile viewports with zero horizontal overflow, transparent inline thinking & step-progress indicators, smooth visual-center turn staging with bidirectional `↑/↓` anchor jumping, a right-edge turn-indexed Wave minimap rail, and a clean out-of-bubble footer combining token telemetry and quick actions on one aligned row.
-- **Unified Multi-Task Workspace**: Single continuous timeline paired with topic extraction and cross-day recall, concurrent background task cards, mid-run steering (`/steer`, `/interrupt`, `/follow-up`), cron/one-shot schedules, and configurable workspace bot profiles.
+### Interactive answers
 
-### 4. Durable Turn/Step Execution & Prefix-Stable Context Engine
-- **Crash-Recoverable Execution Ledger**: Every prompt opens a durable `Turn` and records each model call, frozen input, tool intent, and outcome in a sibling `.run.jsonl` journal alongside append-only tree-structured JSONL sessions and O(1) self-healing `.jsonl.idx.json` sidecar indexes. Supports cooperative `/pause`, explicit `/resume`, `RunBudget` caps, and `LoopGuard` cycle detection.
-- **Multi-Layer Context & KV-Cache Governance**: Designed end-to-end for high prompt-prefix cache hit rates across long-running tool loops:
-  1. **Frozen Static Prefix**: Byte-stable system prompt, lexicographically sorted tool schemas, daily date context paired with an on-demand `current_time` tool, and diff-gated working-directory reminders.
-  2. **L1 Disk Spill**: Automatically spills oversized tool outputs to session-scoped OS temp storage without polluting the workspace.
-  3. **L2 Pressure-Gated Batch Pruning**: Trims aged large tool outputs in batches only when context utilization crosses pressure thresholds.
-  4. **L3 Warm-Cache Compaction Deferral & Shrink Gate**: Defers unnecessary rewrites while caches are warm, preserves prefix alignment during compaction, and rejects non-shrinking summaries.
-  5. **In-Process Subagent Delegation**: Isolated child sessions (`subagent` tool) inherit parent reasoning depth and return compact summaries so heavy document/data work never bloats the main thread.
+OpenBlocks renders tables, charts, tabs and sliders while answers stream. Export charts as CSV, SVG, 2× PNG or standalone HTML. Optional HTML widgets run in sandboxed iframes with network access blocked. A widget can suggest a draft for you to review.
 
-### 5. Two-Stage Long-Term Memory Engine
-- **Single-Writer File Architecture (`<sessions_dir>/memory/`)**:
-  - **Stage 1 (Turn-End Capture)**: Tool-less post-turn observation capture appends durable user preferences, facts, and corrections to `inbox/`, automatically skipping trivial turns.
-  - **Stage 2 (Threshold-Gated Consolidation)**: Periodically reconciles accumulated observations into curated Markdown `topics/`, a bounded `MEMORY.md` index (≤ 120 lines / 8 KB), cold-topic archives (`archive/`), and a **14-day tombstone ledger** that prevents forgotten facts from being re-created.
-- **Cache-Safe Recall & Minimalist UI**: Freezes `<workspace_memory>` into the first-turn system prefix for full KV-cache reuse, pairs it with on-demand `memory_read`, `memory_remember`, and `search_transcripts` tools, and exposes a clean natural-language memory panel in Settings (add, search, read, one-click forget).
+### Execution and recovery
 
-### 6. Defense-in-Depth Security & Human-in-the-Loop Controls
-- **Granular Permission Modes & Floating HITL Cards**: Switch per session between `default`, `strict`, and `yolo` policies, approve/reject/edit gated tool calls via floating confirmation cards (`/confirm`), and answer model clarifications through ephemeral `ask_user` prompt bubbles with recommended option badges, `1–8`/`Esc` shortcuts, and per-session draft persistence.
-- **Hardened Runtime Boundaries**: Credential path fencing blocks agent reads/writes to `.xgbot/config.toml` and secret stores while redacting sensitive tokens from tool output; shell tools run two-stage pre-spawn screening against destructive commands; `web_fetch` enforces SSRF filtering and marks remote content untrusted; and all governance events are recorded in a tamper-evident SHA-256 hash-chained audit ledger (`/audit`, `/audit/verify`).
+Each prompt starts a turn. The Journal records each step's input, model answer, tool intents and results. You can pause and resume a turn, limit its [run budget](docs/run-budget.md) or intervene when [LoopGuard](docs/loop-guard.md) detects repeated work. Review uncertain external operations before retrying them.
+
+### Context and memory
+
+XGbot keeps the prompt prefix stable across tool calls, moves oversized outputs to temporary files and compacts older context as space runs low. Isolated subagents can return summaries to the main conversation.
+
+Long-term memory lives in Markdown. After a turn, XGbot can capture preferences and corrections, then consolidate observations into topics and a bounded `MEMORY.md` index. Search, add or forget notes in Settings. A 14-day record of deletions helps keep forgotten facts from reappearing.
+
+### Approvals and access
+
+Choose `default` or `strict` for each session. Review gated tool calls in the chat, reply to `ask_user` prompts and manage built-in and MCP connectors in the assistant panel. XGbot protects credential paths, screens shell commands and marks remote content as untrusted. Use `/audit` and `/audit/verify` to inspect and verify the hash-chained audit ledger.
 
 ---
 
@@ -57,14 +58,20 @@
 
 ```mermaid
 flowchart LR
-    UI["Web UI (Zero-Build ESM + OpenBlocks)"] <-- "HTTP / SSE" --> HTTP["HTTP Router & Embed/DirFS Server (internal/server)"]
-    HTTP --> SESS["ManagedSession & Turn/Step Journal"]
-    SESS --> AGENT["Stateful Agent Loop & HITL Gate (internal/agent)"]
-    AGENT --> AI["Streaming AI SDK: Anthropic / OpenAI / DeepSeek (internal/ai)"]
-    AGENT --> TOOLS["Built-in Tools / Subagent / MCP (internal/tools)"]
-    SESS --> MEM["Two-Stage Memory Engine & Cron Scheduler"]
-    SESS --> STORE["Tree JSONL Sessions, .run.jsonl & SHA-256 Audit Ledger (internal/session)"]
+    UI["Web UI"] <-->|HTTP / SSE| HTTP["Go server"]
+    HTTP -->|prompt or resume| SESS["Managed session"]
+    HTTP -->|interrupt, steer, follow-up| J["Turn/step Journal and inbox"]
+    SESS --> AGENT["Agent loop"]
+    AGENT -->|pull at step boundary| J
+    AGENT --> AI["Model providers"]
+    AGENT --> TOOLS["Tools, approvals and MCP"]
+    J -->|checkpoints and delivery| DB[("SQLite WAL")]
+    SESS -->|session tree| DB
+    HTTP -->|OpenBlocks settings| DB
+    SESS --> MEM["Markdown memory"]
 ```
+
+By default, `.xgbot/xgbot.db` holds the session tree, Journal, search index and card settings. The database sits next to the sessions directory unless you set `--db`. Memory notes and the audit ledger live under `.xgbot/sessions/`. Keep this data private and stop the server before copying the workspace for a backup.
 
 ---
 
@@ -72,9 +79,9 @@ flowchart LR
 
 ### Prerequisites
 
-- **Go** `1.27+` (see [`go.mod`](go.mod))
+- **Go** `1.26+` (see [`go.mod`](go.mod))
 - **Node.js** `20+` *(optional — only needed to run frontend unit tests or regenerate `.br` sidecars)*
-- **Python 3 + `uv` + Chrome/Edge** *(optional — only needed to run the Playwright browser E2E suite)*
+- **Python 3 + Playwright + Chromium, Chrome or Edge** *(optional for browser tests, examples use `uv`)*
 
 ### 1. Configure Providers & API Keys
 
@@ -89,20 +96,35 @@ New-Item -ItemType Directory -Force .xgbot | Out-Null
 Copy-Item config.example.toml .xgbot/config.toml
 ```
 
-To connect external MCP servers, copy [`mcp.example.toml`](mcp.example.toml) to `.xgbot/mcp.toml` and pass `--mcp-config .xgbot/mcp.toml`.
+To connect external MCP servers, copy [`mcp.example.toml`](mcp.example.toml) to `.xgbot/mcp.toml`, edit the trusted server definitions, pass `--mcp-config .xgbot/mcp.toml` and enable each connector in the assistant panel.
 
-> Providers can also be switched, edited, or hot-reloaded at runtime from the Web UI model selector or via `/providers` endpoints across Anthropic Messages, OpenAI Responses, and OpenAI Completions streaming APIs. Plaintext keys are never exposed to the Web UI.
+> Providers can also be switched, edited, or hot-reloaded at runtime from Settings → 模型配置 or via `/providers` endpoints across Anthropic Messages, OpenAI Responses, and OpenAI Completions streaming APIs. Plaintext keys are never exposed to the Web UI.
 
 ### 2. Build & Run
 
-#### Single-Binary Production Mode (Embedded UI)
+#### Embedded UI
+
+The binary includes the UI and precompressed OpenBlocks assets. The server negotiates Brotli or gzip and supports conditional requests with `ETag`.
+
+On macOS or Linux, set `DEEPSEEK_API_KEY` in your shell or use a configured provider profile.
+
+```sh
+go build -o xgbot ./cmd/xgbot
+./xgbot --port 3000
+```
+
+On Windows, use PowerShell.
 
 ```powershell
 go build -o xgbot.exe ./cmd/xgbot
-.\xgbot.exe --port 3000 --enable-web-tools
+.\xgbot.exe --port 3000
 ```
 
-#### Live Frontend Development Mode (Disk Serving, Zero Go Rebuilds)
+Open the [workbench](http://127.0.0.1:3000/). Add `--enable-web-tools` to use DeepSeek web search and fetch with a configured key. To exercise approvals and interactive cards offline, run the [browser suite](#verification--testing) with its local model fixture.
+
+#### Frontend development
+
+Use `--web-dir` to serve files from disk with `Cache-Control: no-store`. Refresh the browser after editing HTML, CSS or JavaScript.
 
 ```powershell
 # Build once (or whenever backend Go code changes)
@@ -111,10 +133,6 @@ go build -o xgbot.exe ./cmd/xgbot
 # Serve web/ live from disk — edit web/* and press F5 in the browser
 .\xgbot.exe --web-dir .\web --port 3000 --enable-web-tools
 ```
-
-Open in your browser:
-- Workbench: `http://127.0.0.1:3000/`
-- Offline Interactive Replay (zero model tokens): `http://127.0.0.1:3000/#demo`
 
 ---
 
@@ -127,7 +145,8 @@ Open in your browser:
 | `--cwd` | `PI_CWD` | Current directory | Workspace root directory |
 | `--web-dir` | `XGBOT_WEB_DIR` | *(embedded)* | Serve Web UI live from a local directory (`no-store` dev mode) |
 | `--config` | `XGBOT_CONFIG` | Auto-discovered `.xgbot/config.toml` | Path to provider configuration TOML |
-| `--sessions-dir` | `PI_SESSIONS_DIR` | `<cwd>/.xgbot/sessions` | Directory for JSONL sessions, memory, tasks, and audit ledger |
+| `--sessions-dir` | `PI_SESSIONS_DIR` | `<cwd>/.xgbot/sessions` | Directory for workspace data, memory and the audit ledger |
+| `--db` | — | `<parent of sessions-dir>/xgbot.db` | SQLite database for sessions, Journal records, card settings and search |
 | `--provider` / `--model` / `--api` / `--base-url` | `PI_PROVIDER`, etc. | `deepseek` / `deepseek-flash` / `anthropic-messages` | Default model and protocol overrides |
 | `--thinking` | `PI_THINKING_LEVEL` | `high` | Reasoning effort: `off\|minimal\|low\|medium\|high\|xhigh\|max` |
 | `--tools` | — | `all` | Built-in toolset mode: `read_only\|coding\|all\|none` |
@@ -150,15 +169,16 @@ XGbot/
 ├── mcp.example.toml           # Trusted MCP server TOML template (stdio & HTTP transports)
 ├── internal/
 │   ├── ai/                    # Multi-protocol streaming SDK (Anthropic / OpenAI Responses & Completions), SSE & retries
-│   ├── agent/                 # Stateful agent loop, parallel/serial tool execution, steering queues & lifecycle hooks
+│   ├── agent/                 # Model loop, step input pull, parallel/serial tool execution & lifecycle hooks
 │   ├── tools/                 # Pure-Go tools (read, write, edit, grep, find, ls, shell, ask_user, search_transcripts, web, current_time, tool_hub)
-│   ├── session/               # Tree JSONL persistence, O(1) index sidecars, multi-layer compaction, skill loader & subagent runtime
+│   ├── session/               # Conversation tree, context compaction, skill loader & subagent runtime
+│   ├── store/                 # SQLite WAL, atomic inbox delivery, OpenBlocks state & FTS5 search
 │   └── server/                # HTTP/SSE router, turn/step checkpoints, HITL gates, two-stage memory, timeline/topics/schedules/bot, MCP, secret guard & audit ledger
 ├── web/                       # Zero-build ES module Web UI & //go:embed manifest
 │   ├── ui/                    # OpenBlocks adapter, pre-warmed worker pool, multi-format exporter, sandboxed widget host & state store
 │   └── vendor/openblocks/     # Bundled OpenBlocks runtime and pre-compressed Brotli (.br) assets
 ├── skills/                    # Built-in domain skills (document-office, finance-bookkeeping)
-├── tests/browser/             # 25-check Playwright E2E functional & performance regression suite
+├── tests/browser/             # Playwright functional and performance checks plus timeline, schedule and bot suites
 ├── evals/                     # Promptfoo regression suite & official benchmark adapters (BFCL, τ-bench, FLE, MemoryAgentBench)
 └── docs/                      # Architecture and protocol design specifications
 ```
@@ -167,12 +187,16 @@ XGbot/
 
 ## Built-in Tools & Extensibility
 
-With `--tools all --enable-web-tools` and memory enabled, the primary agent mounts **15** canonically sorted tools:
+Available tools depend on the selected tool mode, provider credentials, memory settings and enabled connectors. Use `GET /tools` to inspect the server's tool catalog.
 
-- **Files & Execution**: `read`, `write`, `edit`, `ls`, `find`, `grep`, `bash` *(Git Bash / PowerShell compatible on Windows, native shell on Unix, guarded by pre-spawn destructive command screening)*
-- **Web & Time**: `web_search` *(5 QPS rate-limited)*, `web_fetch` *(SSRF-protected with untrusted-content boundary)*, `current_time` *(cache-friendly on-demand clock)*
-- **Orchestration & Memory**: `subagent` *(isolated delegation with built-in `document` preset)*, `ask_user` *(interactive user clarification card)*, `memory_read`, `memory_remember`, `search_transcripts`
-- **Extensibility**: On-demand catalog scaling via `tool_hub`, external MCP servers via `--mcp-config`, and declarative `SKILL.md` domain skills auto-loaded from `skills/`.
+| Category | Tools |
+| --- | --- |
+| Files and shell | `read`, `write`, `edit`, `ls`, `find`, `grep`, `bash` |
+| Web and time | `web_search`, `web_fetch`, `current_time` |
+| Delegation and clarification | `subagent`, `advisor`, `ask_user` |
+| Memory and recall | `memory_read`, `memory_remember`, `search_transcripts` |
+
+Extend the catalog with `tool_hub`, trusted MCP servers and `SKILL.md` files under `skills/`.
 
 ---
 
@@ -181,31 +205,53 @@ With `--tools all --enable-web-tools` and memory enabled, the primary agent moun
 | Domain | Endpoints | Purpose |
 | --- | --- | --- |
 | **System & Discovery** | `GET /health`, `GET /tools`, `GET /skills`, `GET /extensions` | Runtime health (including `web_mode`), tool schemas, loaded skills & extensions |
-| **Provider Profiles** | `GET /providers`, `PUT /providers/active`, `PUT/DELETE /providers/{id}`, `POST /providers/reload` | Multi-provider switching & config hot-reload (redacted summaries only) |
+| **Provider Profiles** | `GET /providers`, `PUT /providers/active`, `PUT /providers/roles`, `PUT/DELETE /providers/{id}`, `POST /providers/reload` | Active provider, optional fast and advisor models, configuration reload |
 | **Sessions & Streaming** | `GET/POST /sessions`, `GET/DELETE /sessions/{id}`, `POST /sessions/{id}/prompt`, `POST /complete` | Session lifecycle, SSE agent streaming & stateless completion |
 | **Control & Recovery** | `POST /sessions/{id}/{pause,resume,steer,interrupt,follow-up,abort,confirm,compact,branch}`, `GET /sessions/{id}/{tree,turns,context,inbox}` | Safe pause/resume, HITL approvals, mid-run steering, compaction & tree branching |
 | **UI State & Files** | `GET/PUT/DELETE /sessions/{id}/ui-state`, `PUT /sessions/{id}/permission-mode`, `GET /files/download` | Durable interactive component state, per-session permissions & safe file downloads |
 | **Long-Term Memory** | `GET /memories/overview`, `POST /memories/inbox`, `DELETE /memories/inbox/{id}`, `DELETE /memories/topics/{slug}`, `POST /memories/consolidate` | Memory overview, quick capture, tombstone-backed forgetting & consolidation |
-| **Workspace & Audit** | `GET/PUT /timeline`, `GET/POST /tasks`, `GET /topics`, `GET/POST/PATCH/DELETE /schedules`, `GET/PUT /bot`, `GET /audit`, `GET /audit/verify` | Timeline, concurrent tasks, topics, cron schedules, bot profile & SHA-256 chain verification |
+| **Workspace** | `GET/PUT /timeline`, `POST /tasks`, `GET /tasks/{id}`, `GET /tasks/{id}/brief`, `GET /topics`, `GET/PUT /bot` | Timeline, task briefs, topics and assistant profile |
+| **Schedules** | `GET/POST /schedules`, `PUT/PATCH/DELETE /schedules/{id}` | Create, edit, pause, resume or remove a schedule |
+| **Connectors, rules and audit** | `GET /connectors`, `PUT /connectors/{id}`, `GET/POST /rules`, `DELETE /rules/{id}`, `GET /audit`, `GET /audit/verify` | Manage capabilities, approval rules and audit history |
+
+### Steering a running session
+
+Send the active `turn` to avoid delivering a late request to a different turn. Replace the session ID and turn below with the values from your running session.
+
+```powershell
+$session = "http://127.0.0.1:3000/sessions/<session-id>"
+$key = [guid]::NewGuid().ToString()
+$body = @{ turn = 1; message = "Check the dates before writing the report." } | ConvertTo-Json
+Invoke-RestMethod "$session/steer" -Method Post -Headers @{ "Idempotency-Key" = $key } -ContentType "application/json" -Body $body
+Invoke-RestMethod "$session/inbox"
+```
+
+If the response is lost, repeat the POST with the same key and body to retrieve the original receipt. Use a new key for a new instruction, even if the text is identical. In the inbox, `consumed: null` means pending. After delivery, `consumed` identifies the turn and step that first used the message. A model provider may receive the same frozen request again during recovery.
 
 ---
 
 ## Verification & Testing
 
-All core suites run deterministically offline with zero external API keys required:
+The v2.1.0 test run passed 201 top-level Go tests (271 including subtests), 55 JavaScript tests, 25 browser checks and the three additional browser suites below. The browser tests use a local model fixture and require no provider API keys. Install dependencies first. Go's race detector requires a supported platform and a C compiler.
 
 ```powershell
-# 1. Go static analysis & race-checked unit/integration tests (5 packages, 174 top-level tests)
+# 1. Go static analysis & race-checked unit/integration tests
 go vet ./...
+go test -count=1 ./...
 go test -race -count=1 ./...
 
-# 2. Native ES module frontend unit tests (58 tests)
+# 2. Native ES module frontend unit tests
 node --test web/*.test.mjs web/ui/*.test.mjs
 
 # 3. Full browser E2E & performance benchmark suite (25 checks: OpenBlocks, CSP, layout, memory, HITL, export)
 go build -o xgbot.exe ./cmd/xgbot
 $env:CHROME_PATH = "C:\Program Files\Google\Chrome\Application\chrome.exe"
 uv run --with playwright python tests/browser/intelligent_ui_e2e_perf.py --bin .\xgbot.exe
+
+# 4. Browser checks for the timeline, schedules and assistant settings
+uv run --with playwright python tests/browser/intelligent_ui_e2e_perf.py --bin .\xgbot.exe --timeline-only
+uv run --with playwright python tests/browser/intelligent_ui_e2e_perf.py --bin .\xgbot.exe --schedule-only
+uv run --with playwright python tests/browser/intelligent_ui_e2e_perf.py --bin .\xgbot.exe --bot-only
 ```
 
 ---

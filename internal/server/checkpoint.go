@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/wuonhai/XGbot/internal/agent"
 	"github.com/wuonhai/XGbot/internal/ai"
+	"github.com/wuonhai/XGbot/internal/session"
 	"github.com/wuonhai/XGbot/internal/store"
 )
 
@@ -310,25 +312,24 @@ func (in *journalInbox) hasClaim() bool {
 	return in.claimed != nil
 }
 
-func (in *journalInbox) claim(kind InboxKind) (*InboxItem, bool) {
-	if in.claimed != nil {
-		return nil, false
+// Choose once, under the same lock as enqueue and finish. Equal priorities
+// retain arrival order. The item stays pending until Prepared is durable.
+func (in *journalInbox) claim(allowFollowUp bool) *InboxItem {
+	if in.hasClaim() {
+		return nil
 	}
-	if kind == InboxSteer {
-		if id, ok := in.interruptID(); ok {
-			c := id
-			in.claimed = &c
-			return in.items[id], true
+	for _, kind := range [...]InboxKind{InboxInterrupt, InboxSteer, InboxFollowUp} {
+		if kind == InboxFollowUp && !allowFollowUp {
+			break
+		}
+		for _, id := range in.pending {
+			if item := in.items[id]; item.Kind == kind {
+				in.claimed = &id
+				return item
+			}
 		}
 	}
-	for _, id := range in.pending {
-		if it := in.items[id]; it != nil && it.Kind == kind {
-			c := id
-			in.claimed = &c
-			return it, true
-		}
-	}
-	return nil, false
+	return nil
 }
 
 func (in *journalInbox) consume(id uint64, turn, step int) error {
@@ -1236,6 +1237,12 @@ func (j *Journal) Close() error {
 }
 
 func (j *Journal) appendLocked(rec journalRecord, forceSync bool) error {
+	return j.appendRecordLocked(rec, forceSync, nil)
+}
+
+// A step consuming an inbox item commits its original transcript entry and
+// frozen input together. The journal lock is acquired before the session lock.
+func (j *Journal) appendRecordLocked(rec journalRecord, forceSync bool, inbox *inboxPreparation) error {
 	if j.fault != "" {
 		return errors.New(j.fault)
 	}
@@ -1244,7 +1251,16 @@ func (j *Journal) appendLocked(rec journalRecord, forceSync bool) error {
 	}
 	rec.Seq = j.h.seq + 1
 	rec.At = nowMillis()
-	if j.st != nil {
+	if inbox != nil {
+		_, err := inbox.sm.AppendMessageWithJournal(inbox.input.Message, rec.Seq, func(leaf string) any {
+			rec.Leaf = leaf
+			return rec
+		})
+		if err != nil {
+			j.fault = err.Error()
+			return err
+		}
+	} else if j.st != nil {
 		if err := j.st.AppendJournalRecord(j.sessionID, rec.Seq, rec); err != nil {
 			j.fault = err.Error()
 			return err
@@ -1766,22 +1782,56 @@ func (j *Journal) resume(req ResumeRequest, tools []agent.Tool, disabledSkills [
 	}, nil
 }
 
-// RecordPrepared persists a step preparation boundary before dispatching to the model.
+// The input's position is fixed before inserting ephemeral context notes.
+type inboxPreparation struct {
+	sm    *session.SessionManager
+	input *agent.StepInput
+	index int
+}
+
+var errStepStopped = errors.New("step stopped before preparation")
+
+// RecordPrepared freezes the request for dispatch. For an inbox delivery it
+// decorates the caller's private model input in place and commits the raw
+// message in the same transaction as the frozen step.
 func (j *Journal) RecordPrepared(
 	leaf string,
 	input ai.Context,
 	thinking ai.ThinkingLevel,
 	parallelTools []string,
-	inboxID *uint64,
+	inbox *inboxPreparation,
 	contextReport map[string]any,
 	skills ...string,
 ) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.h.aborted() {
-		return nil
+	if t := j.h.currentTurn(); t == nil || t.status != StatusRunning || t.control.Aborted || t.control.Pause != nil {
+		return errStepStopped
 	}
+	var inboxID *uint64
 	allMessages := input.Messages
+	if inbox == nil && j.h.inbox.hasClaim() {
+		return errors.New("missing reserved inbox input")
+	}
+	if inbox != nil {
+		id := inbox.input.ID
+		claim := j.h.inbox.claimed
+		item := j.h.inbox.items[id]
+		if claim == nil || *claim != id || item == nil || item.Consumed != nil || inbox.sm.SessionID() != j.sessionID {
+			return errors.New("stale inbox claim")
+		}
+		// Never search for user text in history. The exact queued entry must
+		// survive context transformation at this step's reserved position.
+		expected := item.toUserMessage()
+		if inbox.index < 0 || inbox.index >= len(allMessages) ||
+			!messagesEqual(allMessages[inbox.index], expected) || !messagesEqual(inbox.input.Message, expected) {
+			return errors.New("inbox input missing from prepared step")
+		}
+		inboxID = &id
+		if item.Kind != InboxFollowUp {
+			allMessages[inbox.index].Content = []ai.ContentBlock{ai.TextBlock("<system-reminder>\nThe user sent a new message while you were working:\n" + item.Message + "\n\nAddress the message above as you continue this turn.\n</system-reminder>")}
+		}
+	}
 	env := &preparedEnvironment{SystemPrompt: input.SystemPrompt, Tools: input.Tools, Skills: skills}
 	if prev := j.h.environment; prev != nil && prev.SystemPrompt == env.SystemPrompt && canonicalJSONEqual(prev.Tools, true, env.Tools, true) {
 		env = nil
@@ -1792,7 +1842,7 @@ func (j *Journal) RecordPrepared(
 	}
 	tail := make([]ai.Message, len(allMessages)-keep)
 	copy(tail, allMessages[keep:])
-	return j.appendLocked(journalRecord{
+	return j.appendRecordLocked(journalRecord{
 		Event:         "prepared",
 		Environment:   env,
 		Leaf:          leaf,
@@ -1802,7 +1852,7 @@ func (j *Journal) RecordPrepared(
 		ContextReport: contextReport,
 		InboxID:       inboxID,
 		ParallelTools: parallelTools,
-	}, true)
+	}, true, inbox)
 }
 
 func messagesEqual(a, b ai.Message) bool {
@@ -1938,7 +1988,7 @@ func (j *Journal) RecordOutput(msg ai.Message) error {
 }
 
 // RecordAnswer commits a terminal assistant message for the current step.
-func (j *Journal) RecordAnswer(msg ai.Message) error {
+func (j *Journal) RecordAnswer(ctx context.Context, msg ai.Message) error {
 	seen := make(map[string]struct{})
 	for _, blk := range msg.Content {
 		if blk.Type == "toolCall" {
@@ -1953,7 +2003,9 @@ func (j *Journal) RecordAnswer(msg ai.Message) error {
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if st := j.h.currentStep(); st == nil {
+	// The stream is cancelled before the loop can move on. Check under
+	// the same lock as Abort so late responses cannot settle a later attempt.
+	if ctx.Err() != nil || j.h.aborted() || j.h.currentStep() == nil {
 		return nil
 	}
 	cp := msg
@@ -2132,9 +2184,7 @@ func (j *Journal) CurrentUserPrompt() (userPrompt string, latestInstruction stri
 		userPrompt = t.prompt
 	}
 	var id uint64
-	if j.h.inbox.claimed != nil {
-		id = *j.h.inbox.claimed
-	} else if t.lastInbox != nil {
+	if t.lastInbox != nil {
 		id = *t.lastInbox
 	}
 	if id != 0 {
@@ -2325,20 +2375,29 @@ func (j *Journal) PendingInbox() []InboxItem {
 	return out
 }
 
-// ClaimInbox claims the next pending inbox item of the requested kind for the active running turn.
-func (j *Journal) ClaimInbox(kind InboxKind) (*InboxItem, bool) {
+// ClaimInbox reserves a single input in memory. Reopening the journal drops
+// reservations, while committed inputs belong to their frozen step.
+func (j *Journal) ClaimInbox(allowFollowUp bool) *agent.StepInput {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	t := j.h.currentTurn()
-	if j.fault != "" || j.h.aborted() || t == nil || t.status != StatusRunning {
-		return nil, false
+	if j.fault != "" || j.closed || t == nil || t.status != StatusRunning || t.control.Aborted || t.control.Pause != nil {
+		return nil
 	}
-	it, ok := j.h.inbox.claim(kind)
-	if !ok {
-		return nil, false
+	item := j.h.inbox.claim(allowFollowUp)
+	if item == nil {
+		return nil
 	}
-	cp := *it
-	return &cp, true
+	// After a final answer the inbox is the only reason to start another
+	// step. Stop here if its budget is exhausted, before emitting an empty
+	// aborted answer. The dispatch gate still runs after context preparation.
+	if allowFollowUp {
+		if ok, err := j.modelAllowedLocked(true); !ok || err != nil {
+			j.h.inbox.release()
+			return nil
+		}
+	}
+	return &agent.StepInput{ID: item.ID, Message: item.toUserMessage()}
 }
 
 // Finish commits the terminal End record for the active turn.

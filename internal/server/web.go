@@ -48,6 +48,7 @@ var staticAssets = []staticAsset{
 	{route: "/ui/events.mjs", file: "events.mjs", mime: "text/javascript"},
 	{route: "/ui/mark.svg", file: "mark.svg", mime: "image/svg+xml"},
 	{route: "/ui/widget-sandbox.html", file: "widget-sandbox.html", mime: "text/html", csp: widgetSandboxCSP},
+	{route: "/ui/ui/state.mjs", file: "ui/state.mjs", mime: "text/javascript"},
 	{route: "/ui/ui/openblocks_adapter.mjs", file: "ui/openblocks_adapter.mjs", mime: "text/javascript"},
 	{route: "/ui/ui/openblocks_export.mjs", file: "ui/openblocks_export.mjs", mime: "text/javascript"},
 	{route: "/ui/ui/openblocks_pool.mjs", file: "ui/openblocks_pool.mjs", mime: "text/javascript"},

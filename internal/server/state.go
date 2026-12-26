@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -841,7 +840,14 @@ func (a *AppState) buildManagedSession(
 		Compaction:       &comp,
 		StreamFn:         streamFn,
 		HasPreparedInput: func() bool { return managed.replay.Load() != nil },
-		CompactHistory:   compactHistory,
+		PullInput: func(allowFollowUp bool) *agent.StepInput {
+			// Replay consumes only its frozen request or its original tool batch.
+			if managed.replay.Load() != nil {
+				return nil
+			}
+			return journal.ClaimInbox(allowFollowUp)
+		},
+		CompactHistory: compactHistory,
 		CompactionStreamFn: func(ctx context.Context, curModel ai.Model, input ai.Context, opts *ai.StreamOptions) *ai.EventStream {
 			if _, err := managed.applyBot(&input); err != nil {
 				return stoppedStream(err)
@@ -957,12 +963,19 @@ func (m *ManagedSession) wrapStreamFunc(base ai.StreamFunc, sm *session.SessionM
 			} else if cfg := m.Journal.Settings(); cfg != nil {
 				note = cfg.Brief
 			}
+			var inbox *inboxPreparation
+			if in := agent.InputFromContext(ctx); in != nil {
+				inbox = &inboxPreparation{sm: sm, input: in, index: len(llmCtx.Messages) - 1}
+			}
 			var presNote *ContextNote
 			if m.EnableUI {
 				userPrompt, latest := m.Journal.CurrentUserPrompt()
 				q := userPrompt
 				if latest != "" {
 					q = latest
+				}
+				if inbox != nil {
+					q = inbox.input.Message.PlainText()
 				}
 				if plan := ClassifyPresentation(q, true); plan.Renderer != "text" {
 					report["presentation"] = map[string]any{
@@ -982,53 +995,27 @@ func (m *ManagedSession) wrapStreamFunc(base ai.StreamFunc, sm *session.SessionM
 				report = nil
 			}
 			leaf := sm.LeafID()
-			var inboxID *uint64
-			if claimed, ok := m.Journal.ClaimInbox(InboxSteer); ok {
-				id := claimed.ID
-				inboxID = &id
-				wrapMidTurnSteer(&llmCtx, claimed)
-			}
 			thinking := ai.ThinkingOff
 			if opts != nil && opts.Reasoning != "" {
 				thinking = opts.Reasoning
 			}
 			err := sm.Checkpoint()
 			if err == nil {
-				err = m.Journal.RecordPrepared(leaf, llmCtx, thinking, nil, inboxID, report, skillNames...)
+				err = m.Journal.RecordPrepared(leaf, llmCtx, thinking, nil, inbox, report, skillNames...)
+			}
+			if errors.Is(err, errStepStopped) {
+				return stoppedStream(nil)
 			}
 			if err != nil {
 				return stoppedStream(err)
+			}
+			if inbox != nil {
+				inbox.input.Commit()
 			}
 			m.Journal.Emit(m.Broker, "step_start")
 		}
 
 		return m.dispatch(ctx, model, llmCtx, opts, base)
-	}
-}
-
-// wrapMidTurnSteer wraps an in-flight steer/interrupt user message in a transient
-// <system-reminder> for the model only, keeping the persisted user transcript clean.
-func wrapMidTurnSteer(llmCtx *ai.Context, claimed *InboxItem) {
-	if claimed == nil || strings.TrimSpace(claimed.Message) == "" {
-		return
-	}
-	const openTag = "<system-reminder>\nThe user sent a new message while you were working:\n"
-	const closeTag = "\n\nAddress the message above as you continue this turn.\n</system-reminder>"
-	for i := len(llmCtx.Messages) - 1; i >= 0; i-- {
-		msg := llmCtx.Messages[i]
-		if msg.Role != "user" {
-			continue
-		}
-		text := msg.PlainText()
-		if text != claimed.Message || strings.HasPrefix(text, openTag) {
-			continue
-		}
-		msgs := slices.Clone(llmCtx.Messages)
-		cp := msg.Clone()
-		cp.Content = []ai.ContentBlock{ai.TextBlock(openTag + text + closeTag)}
-		msgs[i] = cp
-		llmCtx.Messages = msgs
-		return
 	}
 }
 
@@ -1110,7 +1097,7 @@ func (m *ManagedSession) dispatch(ctx context.Context, model ai.Model, llmCtx ai
 				if cp.Timestamp == 0 {
 					cp.Timestamp = nowMillis()
 				}
-				_ = m.Journal.RecordAnswer(cp)
+				_ = m.Journal.RecordAnswer(ctx, cp)
 				finalMsg = &cp
 				ev.Message = &cp
 			}
@@ -1121,7 +1108,7 @@ func (m *ManagedSession) dispatch(ctx context.Context, model ai.Model, llmCtx ai
 			if res.Timestamp == 0 {
 				res.Timestamp = nowMillis()
 			}
-			_ = m.Journal.RecordAnswer(res)
+			_ = m.Journal.RecordAnswer(ctx, res)
 			finalMsg = &res
 		}
 		out.End(finalMsg)
@@ -1134,27 +1121,23 @@ func (m *ManagedSession) buildBeforeToolCallHook(
 	confirmSet map[string]struct{},
 	cwd string,
 ) agent.BeforeToolCallHook {
+	replay := func(result *agent.ToolResult) agent.BeforeToolCallResult {
+		return agent.BeforeToolCallResult{SkipExecution: true, ReplayResult: result}
+	}
 	return func(ctx context.Context, toolCallID, toolName string, args map[string]any) (agent.BeforeToolCallResult, error) {
 		// 1. Replay recorded or reconciled receipt without re-executing side effects.
 		if saved, ok := m.Journal.SavedResult(toolCallID); ok {
-			res := agent.ToolResult{
+			return replay(&agent.ToolResult{
 				Content:           saved.Content,
 				Details:           saved.Details,
 				StructuredContent: saved.StructuredContent,
 				IsError:           saved.IsError,
-			}
-			return agent.BeforeToolCallResult{
-				SkipExecution: true,
-				ReplayResult:  &res,
-			}, nil
+			}), nil
 		}
 
 		// 2. Skip if aborted or interrupted.
 		if skipRes, ok := m.Journal.SkipToolResult(); ok {
-			return agent.BeforeToolCallResult{
-				SkipExecution: true,
-				ReplayResult:  skipRes,
-			}, nil
+			return replay(skipRes), nil
 		}
 
 		// 3. Apply previously saved args if resuming.
@@ -1196,6 +1179,12 @@ func (m *ManagedSession) buildBeforeToolCallHook(
 				dec.Reason,
 				dec.ConnectorName,
 			)
+			// An interrupt settles the unstarted call. A pause leaves it for resume.
+			if deferred == "interrupted" {
+				if skipped, ok := m.Journal.SkipToolResult(); ok {
+					return replay(skipped), nil
+				}
+			}
 			if deferred != "" {
 				m.Journal.Defer(toolCallID)
 				return agent.BeforeToolCallResult{
@@ -1233,9 +1222,15 @@ func (m *ManagedSession) buildBeforeToolCallHook(
 			}, nil
 		}
 		if !admitted {
+			// An interrupt can win the journal lock after the preflight or approval.
+			// Let ObserveEvent record the skipped receipt for this call.
+			if skipped, ok := m.Journal.SkipToolResult(); ok {
+				m.Journal.ConsumeDeferred(toolCallID)
+				return replay(skipped), nil
+			}
 			return agent.BeforeToolCallResult{
 				Block:     true,
-				Reason:    "Tool call deferred by pause, interrupt, or budget ceiling",
+				Reason:    "Tool call deferred by pause or budget ceiling",
 				Terminate: true,
 			}, nil
 		}

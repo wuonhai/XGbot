@@ -158,6 +158,11 @@ func (s *Store) initSchema() error {
 		`CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_ms DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_timeline ON sessions(timeline_id, task_id);`,
 
+		`CREATE TABLE IF NOT EXISTS session_ui_state (
+			session_id   TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+			payload_json TEXT NOT NULL
+		);`,
+
 		`CREATE TABLE IF NOT EXISTS session_entries (
 			seq          INTEGER PRIMARY KEY AUTOINCREMENT,
 			session_id   TEXT NOT NULL,
@@ -302,8 +307,17 @@ func (s *Store) ListSessions() ([]SessionMeta, error) {
 // AppendSessionEntry atomically appends an entry to session_entries, updates session leaf/timestamp,
 // and optionally indexes text into the FTS5 table inside the same ACID transaction.
 func (s *Store) AppendSessionEntry(meta SessionMeta, row SessionEntryRow, ftsTitle, ftsText string) error {
+	return s.AppendSessionEntryWithJournal(meta, row, ftsTitle, ftsText, nil)
+}
+
+// AppendSessionEntryWithJournal includes an optional journal record in the
+// entry transaction. A sequence conflict rolls back the leaf and index too.
+func (s *Store) AppendSessionEntryWithJournal(meta SessionMeta, row SessionEntryRow, ftsTitle, ftsText string, journal *JournalRecordRow) error {
 	if s == nil {
 		return nil
+	}
+	if journal != nil && (journal.SessionID != row.SessionID || meta.ID != row.SessionID) {
+		return fmt.Errorf("store: journal and entry must belong to the same session")
 	}
 	now := time.Now().UnixMilli()
 	if row.TimestampMs == 0 {
@@ -349,6 +363,11 @@ func (s *Store) AppendSessionEntry(meta SessionMeta, row SessionEntryRow, ftsTit
 	if strings.TrimSpace(ftsText) != "" {
 		docID := "msg:" + row.SessionID + ":" + row.EntryID
 		if err := upsertFTSTx(tx, docID, "session", row.SessionID, ftsTitle, ftsText, now); err != nil {
+			return err
+		}
+	}
+	if journal != nil {
+		if _, err := tx.Exec(insertJournalRecord, journal.SessionID, journal.RecordSeq, journal.PayloadJSON); err != nil {
 			return err
 		}
 	}
@@ -404,6 +423,9 @@ func (s *Store) DeleteSession(sessionID string) error {
 	if _, err := tx.Exec(`DELETE FROM fts_docs WHERE session_id = ?`, sessionID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM session_ui_state WHERE session_id = ?`, sessionID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM session_entries WHERE session_id = ?`, sessionID); err != nil {
 		return err
 	}
@@ -415,7 +437,9 @@ func (s *Store) DeleteSession(sessionID string) error {
 
 // ---- Turn/Step/ToolCall Journal Persistence (SQLite WAL replacement for .run.jsonl) ----
 
-// AppendJournalRecord atomically appends one ordered journal record for sessionID.
+const insertJournalRecord = `INSERT INTO journal_records (session_id, record_seq, payload_json) VALUES (?, ?, ?)`
+
+// AppendJournalRecord appends one immutable record. Duplicate sequences fail.
 func (s *Store) AppendJournalRecord(sessionID string, recordSeq uint64, payload any) error {
 	if s == nil {
 		return nil
@@ -426,11 +450,7 @@ func (s *Store) AppendJournalRecord(sessionID string, recordSeq uint64, payload 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err = s.db.Exec(`
-		INSERT INTO journal_records (session_id, record_seq, payload_json)
-		VALUES (?, ?, ?)
-		ON CONFLICT(session_id, record_seq) DO UPDATE SET payload_json = excluded.payload_json
-	`, sessionID, recordSeq, string(raw))
+	_, err = s.db.Exec(insertJournalRecord, sessionID, recordSeq, string(raw))
 	return err
 }
 

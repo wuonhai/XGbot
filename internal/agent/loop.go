@@ -57,9 +57,9 @@ type LoopConfig struct {
 	BeforeToolCall   BeforeToolCallHook
 	AfterToolCall    AfterToolCallHook
 
-	// Optional queue polling hooks. Steering is polled ahead of follow-up.
-	GetSteeringMessages func() []ai.Message
-	GetFollowUpMessages func() []ai.Message
+	// PullInput selects at most one item per step. Follow-ups are eligible
+	// only after the assistant finishes a turn without requesting tools.
+	PullInput func(allowFollowUp bool) *StepInput
 
 	// Optional execution mode override (e.g., ToolExecSequential forces sequential tool batches).
 	ToolExecutionOverride ToolExecutionMode
@@ -68,9 +68,16 @@ type LoopConfig struct {
 	MaxTurns int
 }
 
+func (cfg LoopConfig) pullInput(ctx context.Context, allowFollowUp bool) *StepInput {
+	if cfg.PullInput == nil || ctx.Err() != nil {
+		return nil
+	}
+	return cfg.PullInput(allowFollowUp)
+}
+
 // RunLoop runs the core agent turn loop starting with the provided prompt messages.
 // It returns all messages newly produced during this run (including prompts, assistant
-// messages, toolResult messages, and injected steering/follow-up messages).
+// messages, toolResult messages, and committed inbox inputs).
 func RunLoop(ctx context.Context, cfg LoopConfig, prompts []ai.Message, emit func(Event)) ([]ai.Message, error) {
 	streamFn, err := resolveStreamFunc(cfg.StreamFn)
 	if err != nil {
@@ -94,7 +101,8 @@ func RunLoop(ctx context.Context, cfg LoopConfig, prompts []ai.Message, emit fun
 		safeEmit(Event{Type: EventMessageEnd, Message: &endCopy})
 	}
 
-	if err := runLoop(ctx, &history, &newMessages, cfg, streamFn, safeEmit); err != nil {
+	input := cfg.pullInput(ctx, false)
+	if err := runLoop(ctx, &history, &newMessages, cfg, streamFn, safeEmit, input); err != nil {
 		return newMessages, err
 	}
 	return newMessages, nil
@@ -106,13 +114,18 @@ func ContinueLoop(ctx context.Context, cfg LoopConfig, emit func(Event)) ([]ai.M
 	if len(cfg.Messages) == 0 || allSystemMessages(cfg.Messages) {
 		return nil, ErrEmptyContext
 	}
-	if cfg.Messages[len(cfg.Messages)-1].Role == "assistant" {
+	fromAssistant := cfg.Messages[len(cfg.Messages)-1].Role == "assistant"
+	if fromAssistant && cfg.PullInput == nil {
 		return nil, ErrCannotContinueFromAssistant
 	}
 
 	streamFn, err := resolveStreamFunc(cfg.StreamFn)
 	if err != nil {
 		return nil, err
+	}
+	input := cfg.pullInput(ctx, fromAssistant)
+	if fromAssistant && input == nil {
+		return nil, ErrCannotContinueFromAssistant
 	}
 	safeEmit := makeSafeEmit(emit)
 
@@ -122,7 +135,7 @@ func ContinueLoop(ctx context.Context, cfg LoopConfig, emit func(Event)) ([]ai.M
 	safeEmit(Event{Type: EventAgentStart})
 	safeEmit(Event{Type: EventTurnStart})
 
-	if err := runLoop(ctx, &history, &newMessages, cfg, streamFn, safeEmit); err != nil {
+	if err := runLoop(ctx, &history, &newMessages, cfg, streamFn, safeEmit, input); err != nil {
 		return newMessages, err
 	}
 	return newMessages, nil
@@ -166,122 +179,70 @@ func runLoop(
 	cfg LoopConfig,
 	streamFn ai.StreamFunc,
 	emit func(Event),
+	input *StepInput,
 ) error {
-	firstTurn := true
-	turnsCompleted := 0
+	for step := 1; ; step++ {
+		if step > 1 {
+			emit(Event{Type: EventTurnStart})
+		}
 
-	var pendingMessages []ai.Message
-	if cfg.GetSteeringMessages != nil {
-		pendingMessages = cloneMessages(cfg.GetSteeringMessages())
-	}
-
-	for {
-		hasMoreToolCalls := true
-
-		for hasMoreToolCalls || len(pendingMessages) > 0 {
-			if cfg.MaxTurns > 0 && turnsCompleted >= cfg.MaxTurns {
-				emit(Event{Type: EventAgentEnd, Messages: cloneMessages(*newMessages)})
-				return nil
-			}
-
-			if !firstTurn {
-				emit(Event{Type: EventTurnStart})
-			}
-			firstTurn = false
-
-			if len(pendingMessages) > 0 {
-				for _, msg := range pendingMessages {
-					cp := cloneMessage(msg)
-					*history = append(*history, cp)
-					*newMessages = append(*newMessages, cp)
-					startCopy := cloneMessage(cp)
-					endCopy := cloneMessage(cp)
-					emit(Event{Type: EventMessageStart, Message: &startCopy})
-					emit(Event{Type: EventMessageEnd, Message: &endCopy})
-				}
-				pendingMessages = nil
-			}
-
-			assistantMsg, err := streamAssistantResponse(ctx, *history, cfg, streamFn, emit)
-			if err != nil {
-				return err
-			}
-			turnsCompleted++
-
-			*history = append(*history, cloneMessage(assistantMsg))
-			*newMessages = append(*newMessages, cloneMessage(assistantMsg))
-
-			// Never execute tool calls on StopReasonLength, StopReasonError, or StopReasonAborted.
-			if assistantMsg.StopReason == ai.StopReasonError ||
-				assistantMsg.StopReason == ai.StopReasonAborted ||
-				assistantMsg.StopReason == ai.StopReasonLength {
-				endMsg := cloneMessage(assistantMsg)
-				emit(Event{
-					Type:        EventTurnEnd,
-					Message:     &endMsg,
-					ToolResults: nil,
-				})
-				emit(Event{
-					Type:     EventAgentEnd,
-					Messages: cloneMessages(*newMessages),
-				})
-				return nil
-			}
-
-			toolCalls := assistantMsg.ToolCalls()
-			var turnToolResults []ai.Message
-			hasMoreToolCalls = false
-			terminate := false
-
-			if len(toolCalls) > 0 {
-				var results []ai.Message
-				results, terminate = executeToolBatch(ctx, toolCalls, cfg, emit)
-				for _, tr := range results {
-					cp := cloneMessage(tr)
-					*history = append(*history, cp)
-					*newMessages = append(*newMessages, cp)
-					turnToolResults = append(turnToolResults, cp)
-				}
-				hasMoreToolCalls = !terminate && ctx.Err() == nil
-			}
-
-			endMsg := cloneMessage(assistantMsg)
-			emit(Event{
-				Type:        EventTurnEnd,
-				Message:     &endMsg,
-				ToolResults: cloneMessages(turnToolResults),
+		if input != nil {
+			id, original := input.ID, cloneMessage(input.Message)
+			input.commit = sync.OnceFunc(func() {
+				*history = append(*history, original)
+				*newMessages = append(*newMessages, original)
+				start, end := cloneMessage(original), cloneMessage(original)
+				emit(Event{Type: EventMessageStart, Message: &start, InboxID: id})
+				emit(Event{Type: EventMessageEnd, Message: &end, InboxID: id})
 			})
+		}
+		// A nested loop with no input must also shadow the caller's item.
+		stepCtx := context.WithValue(ctx, stepInputKey{}, input)
+		assistantMsg, err := streamAssistantResponse(stepCtx, *history, cfg, streamFn, emit)
+		if input != nil {
+			input.commit = nil
+		}
+		if err != nil {
+			return err
+		}
+		*history = append(*history, cloneMessage(assistantMsg))
+		*newMessages = append(*newMessages, cloneMessage(assistantMsg))
 
-			if terminate || ctx.Err() != nil {
-				emit(Event{
-					Type:     EventAgentEnd,
-					Messages: cloneMessages(*newMessages),
-				})
-				return nil
-			}
-
-			// Poll steering queue ahead of follow-up.
-			if cfg.GetSteeringMessages != nil {
-				pendingMessages = cloneMessages(cfg.GetSteeringMessages())
+		// Never execute tool calls or claim more input after a failed or truncated response.
+		stop := assistantMsg.StopReason == ai.StopReasonError ||
+			assistantMsg.StopReason == ai.StopReasonAborted ||
+			assistantMsg.StopReason == ai.StopReasonLength
+		toolCalls := assistantMsg.ToolCalls()
+		var turnToolResults []ai.Message
+		terminate := false
+		if !stop && len(toolCalls) > 0 {
+			var results []ai.Message
+			results, terminate = executeToolBatch(ctx, toolCalls, cfg, emit)
+			for _, tr := range results {
+				cp := cloneMessage(tr)
+				*history = append(*history, cp)
+				*newMessages = append(*newMessages, cp)
+				turnToolResults = append(turnToolResults, cp)
 			}
 		}
 
-		// No pending tool calls or steering messages: poll follow-up queue.
-		if cfg.GetFollowUpMessages != nil {
-			followUps := cloneMessages(cfg.GetFollowUpMessages())
-			if len(followUps) > 0 {
-				pendingMessages = followUps
-				continue
-			}
+		endMsg := cloneMessage(assistantMsg)
+		emit(Event{
+			Type:        EventTurnEnd,
+			Message:     &endMsg,
+			ToolResults: cloneMessages(turnToolResults),
+		})
+		if stop || terminate || ctx.Err() != nil || (cfg.MaxTurns > 0 && step >= cfg.MaxTurns) {
+			break
 		}
 
-		break
+		input = cfg.pullInput(ctx, len(toolCalls) == 0)
+		if len(toolCalls) == 0 && input == nil {
+			break
+		}
 	}
 
-	emit(Event{
-		Type:     EventAgentEnd,
-		Messages: cloneMessages(*newMessages),
-	})
+	emit(Event{Type: EventAgentEnd, Messages: cloneMessages(*newMessages)})
 	return nil
 }
 
@@ -303,6 +264,9 @@ func streamAssistantResponse(
 
 	sysPrompt := cfg.SystemPrompt
 	reqMsgs := cloneMessages(history)
+	if input := InputFromContext(ctx); input != nil {
+		reqMsgs = append(reqMsgs, cloneMessage(input.Message))
+	}
 	if cfg.TransformContext != nil {
 		txSys, txMsgs, err := cfg.TransformContext(ctx, sysPrompt, reqMsgs)
 		if err != nil {

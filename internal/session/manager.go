@@ -1370,21 +1370,20 @@ func (sm *SessionManager) Checkpoint() error {
 }
 
 func (sm *SessionManager) appendEntryLocked(entry SessionEntry) (string, error) {
+	id, err := sm.tryAppendEntryLocked(entry, nil)
+	if err != nil && sm.persistenceError == "" {
+		sm.persistenceError = err.Error()
+	}
+	return id, err
+}
+
+func (sm *SessionManager) tryAppendEntryLocked(entry SessionEntry, journal *store.JournalRecordRow) (string, error) {
 	if sm.persistenceError != "" {
 		return "", fmt.Errorf("%w: %s", ErrInvalidSessionFile, sm.persistenceError)
 	}
-	id, err := sm.tryAppendEntryLocked(entry)
-	if err != nil {
-		sm.persistenceError = err.Error()
-		return "", err
-	}
-	return id, nil
-}
-
-func (sm *SessionManager) tryAppendEntryLocked(entry SessionEntry) (string, error) {
 	var entryOffset int64
 	if sm.db != nil {
-		if err := sm.appendEntryToStoreLocked(entry); err != nil {
+		if err := sm.appendEntryToStoreLocked(entry, journal); err != nil {
 			return "", err
 		}
 	} else if sm.sessionFile != "" {
@@ -1510,6 +1509,10 @@ func (sm *SessionManager) GetLabel(targetID string) (string, bool) {
 func (sm *SessionManager) AppendMessage(message ai.Message) (string, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+	return sm.appendEntryLocked(sm.messageEntryLocked(message))
+}
+
+func (sm *SessionManager) messageEntryLocked(message ai.Message) SessionEntry {
 	msgCopy := cloneMessage(&message)
 	if msgCopy.Timestamp == 0 {
 		msgCopy.Timestamp = nowMillis()
@@ -1517,14 +1520,13 @@ func (sm *SessionManager) AppendMessage(message ai.Message) (string, error) {
 	if msgCopy.Content == nil {
 		msgCopy.Content = []ai.ContentBlock{}
 	}
-	entry := SessionEntry{
+	return SessionEntry{
 		Type:      EntryTypeMessage,
 		ID:        generateShortID(sm.byID),
 		ParentID:  strPtr(sm.leafID),
 		Timestamp: nowISO(),
 		Message:   msgCopy,
 	}
-	return sm.appendEntryLocked(entry)
 }
 
 // AppendCompaction appends a compaction entry summarizing entries prior to firstKeptEntryID.

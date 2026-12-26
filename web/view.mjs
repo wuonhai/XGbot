@@ -1147,7 +1147,7 @@ export function transcript(root, scroll, decide, uiContext = null) {
     const host = uiContext && session?.enableUi
       ? {
           openblocks: uiContext.openblocks,
-          store: null,
+          store: session.uiStore,
           onDraft: uiContext.onDraft,
           onAsk: uiContext.onAsk,
         }

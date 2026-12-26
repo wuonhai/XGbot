@@ -88,7 +88,7 @@ func TestJournalStreamingRecoveryAndAnswerScopes(t *testing.T) {
 	if err != nil || action.Kind != StartResume {
 		t.Fatalf("Resume: (%+v, %v)", action, err)
 	}
-	if err := j2.RecordAnswer(ai.Message{
+	if err := j2.RecordAnswer(t.Context(), ai.Message{
 		Role:       "assistant",
 		Content:    []ai.ContentBlock{ai.TextBlock("partial answer")},
 		StopReason: ai.StopReasonLength,
@@ -115,7 +115,7 @@ func TestJournalStreamingRecoveryAndAnswerScopes(t *testing.T) {
 	if err != nil || !actRegen.Recovery.Regenerate {
 		t.Fatalf("Resume regenerate failed: %+v %v", actRegen, err)
 	}
-	if err := j2.RecordAnswer(ai.Message{
+	if err := j2.RecordAnswer(t.Context(), ai.Message{
 		Role:       "assistant",
 		Content:    []ai.ContentBlock{ai.TextBlock("fresh complete answer")},
 		StopReason: ai.StopReasonStop,
@@ -154,7 +154,7 @@ func TestJournalNeedsReviewReconciliationAndInboxIdempotency(t *testing.T) {
 		t.Fatalf("Begin: %v", err)
 	}
 	_ = j.RecordPrepared("l1", ai.Context{}, ai.ThinkingOff, nil, nil, nil)
-	_ = j.RecordAnswer(ai.Message{
+	_ = j.RecordAnswer(t.Context(), ai.Message{
 		Role:       "assistant",
 		Content:    []ai.ContentBlock{ai.ToolCallBlock("tc-1", "write", map[string]any{"path": "a.txt"})},
 		StopReason: ai.StopReasonToolUse,

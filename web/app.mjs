@@ -5,6 +5,7 @@ import { TaskFeed, taskLabels } from './timeline.mjs'
 import { toast, dismissToast, formatError, transcript, showRecovery, usageLabel, guardLabel } from './view.mjs'
 import { createHitlDock, openReconcileModal } from './hitl.mjs'
 import { createSettingsModal, normalizePermMode, permissionModeMeta } from './settings.mjs'
+import { createUIStateStore } from './ui/state.mjs'
 import { warmupOpenBlocksPool } from './ui/openblocks_pool.mjs'
 import * as openblocks from './vendor/openblocks/web.mjs'
 
@@ -45,9 +46,10 @@ const nameOf = s => s.name || userText(s.firstMessage || '').slice(0, 38) || '�
 const blocked = ({ run, inbox }) => ['failed', 'interrupted', 'incomplete', 'paused'].includes(run?.status)
   || !!run?.needsReview?.length || (run?.status === 'aborted' && inbox.length > 0)
 
-async function request(url, body, key, method) {
+async function request(url, body, key, method, keepalive = false) {
   const init = method || body !== undefined ? {
     method: method || 'POST',
+    keepalive,
     ...(body !== undefined && { body: JSON.stringify(body) }),
     headers: {
       ...(body !== undefined && { 'Content-Type': 'application/json' }),
@@ -155,6 +157,22 @@ document.addEventListener('pointerdown', e => {
   if (panel.contains(e.target) || trigger?.contains(e.target)) return
   closePopovers()
 })
+
+function uiStoreFor(session) {
+  if (!session.enableUi) return null
+  const id = session.id
+  const url = path(session) + '/ui-state'
+  return createUIStateStore(session.uiState,
+    patch => request(url, patch, undefined, 'PUT', true),
+    err => {
+      if (current?.id === id) toast(err.status === 409
+        ? '其他页面已更改此项，请刷新后重新调整'
+        : '交互状态保存失败，' + err.message)
+    }, id)
+}
+
+window.addEventListener('pagehide', () => current?.uiStore?.flush())
+window.addEventListener('online', () => current?.uiStore?.flush())
 
 function fillDraftFromUi(text, mode) {
   const original = input.value, session = current
@@ -895,6 +913,7 @@ function select(s) {
   closePopovers()
   if (dialog.open) dialog.close()
   if (smallScreen.matches) sidebar(false)
+  if (current !== s) current?.uiStore?.flush()
   current = s
   hitl.reset()
   $('h1').textContent = s.title
@@ -917,6 +936,7 @@ async function sync(s) {
     if (s !== current && pending.get(s.id) !== s) return
     s.chat = Conversation.restore(data, s.chat)
     s.enableUi = Boolean(data.enableUi)
+    s.uiStore ??= uiStoreFor(data)
     s.enableWebTools = Boolean(data.enableWebTools)
     s.permissionMode = data.permissionMode || ''
     s.busy = !s.chat.ended
@@ -1153,6 +1173,7 @@ $('#composer').onsubmit = async e => {
         permissionMode: data.permissionMode || permissionMode,
         confirm: data.confirm_tools || [],
         enableUi: Boolean(data.enableUi),
+        uiStore: uiStoreFor(data),
         enableWebTools: Boolean(data.enableWebTools),
       }
       select(s)

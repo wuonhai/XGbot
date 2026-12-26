@@ -10,14 +10,16 @@ Measures and asserts:
   4. Render RPC deduplication during 40 trailing prose chunks (<= 2 RPCs)
   5. Sub-frame (<12ms avg) in-page 2-iframe cross-block slider DOM E2E latency
   6. Mid-fence early interaction & dual-block streaming with focus preservation
-  7. .ui.json CAS persistence, reload restore (non-empty initialState), resume vs regenerate isolation
+  7. Per-answer CAS persistence, reload restore, resume vs regenerate isolation
   8. Feature switch (enableUi: false) & ordinary ```jsx isolation
   9. Security sandbox attack probes (window/document/localStorage/fetch/script blocked)
- 10. Fault isolation & live #demo playback verification
+ 10. Live read-only tool batch, approval, step disclosure and cross-block interaction
  11. Approval action contrast
- 12. Responsive composer and popover bounds
- 13. Suggestion card undo and draft preservation when returning from the demo
- 14–18. Workspace drawers, server schedules, message actions, appearance, document preview and draft retention
+ 12. Responsive composer, account menu, model settings and connector panel
+ 13. Suggestion card undo and draft preservation when switching sessions
+ 14–18. Workspace drawers, schedules, message actions, appearance and document preview
+ 19–22. Exports, sandbox, responsive layout, token footer and long-answer navigation
+ 23–25. ask_user interaction, memory workbench and table exports
 """
 import argparse
 import datetime
@@ -162,7 +164,7 @@ class MockLLMController:
         self.calls = 0
         self.trap_hits = 0
         self.last_system_prompt = ""
-        self.tool_once = False
+        self.tools_once = []
         self.ask_user_once = None
         self.last_tool_result = ""
 
@@ -234,7 +236,7 @@ def start_mock_server(ctrl: MockLLMController):
                 finish_reason = ctrl.finish_reason
                 pause_idx = ctrl.pause_after_index
                 cdelay = ctrl.chunk_delay
-                tool_once, ctrl.tool_once = ctrl.tool_once, False
+                tools_once, ctrl.tools_once = ctrl.tools_once, []
                 ask_user_once, ctrl.ask_user_once = ctrl.ask_user_once, None
                 ctrl.calls += 1
 
@@ -264,11 +266,12 @@ def start_mock_server(ctrl: MockLLMController):
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
                 return
-            if tool_once:
-                emit({"role": "assistant", "tool_calls": [{
-                    "index": 0, "id": "live-clock", "type": "function",
-                    "function": {"name": "current_time", "arguments": "{}"},
-                }]})
+            if tools_once:
+                emit({"role": "assistant", "tool_calls": [
+                    {"index": i, "id": f"live-{i}", "type": "function",
+                     "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+                    for i, (name, args) in enumerate(tools_once)
+                ]})
                 emit({}, "tool_calls")
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
@@ -317,9 +320,12 @@ def timeline_checks(page, base, ctrl, out):
         prompt.fill(text)
         with page.expect_request(lambda r: r.url.endswith("/prompt")) as req:
             page.locator("#send").click()
-        page.locator("#messages .text").filter(has_text=answer).last.wait_for()
-        if not wait:
-            page.locator("#send[hidden]").wait_for(state="attached")
+        expected = answer if wait else answer + " · 完成"
+        page.locator("#messages .text").filter(has_text=expected).last.wait_for()
+        if wait:
+            page.locator('#send[aria-label="停止生成"]:enabled').wait_for()
+        else:
+            page.locator('#send[aria-label="发送消息"]:disabled').wait_for()
         return req.value
 
     def panel(tab):
@@ -354,7 +360,7 @@ def timeline_checks(page, base, ctrl, out):
     print("[PASS] Topic recall, session routing and frozen task brief")
     index_reads = []
     page.on("request", lambda r: index_reads.append(r.url) if r.url.endswith("/topics") else None)
-    ctrl.tool_once = True
+    ctrl.tools_once = [("current_time", {})]
     a = send("核算北店", "甲流式结果", True)
     panel("tasks")
     page.locator("#addTask").click()
@@ -398,8 +404,10 @@ def timeline_checks(page, base, ctrl, out):
     assert "核算北店" in cards.filter(has_text="北店核算").inner_text()
     assert "核算南店" in cards.filter(has_text="南店核算").inner_text()
     page.set_viewport_size({"width": 375, "height": 760})
-    page.locator("#profile").evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
-    assert page.locator("#profile").evaluate("el => el.getBoundingClientRect().x >= innerWidth")
+    page.wait_for_function("""() => {
+        const panel = document.querySelector('#profile')
+        return panel.inert && panel.getBoundingClientRect().x >= innerWidth
+    }""")
     cards.first.locator(".taskFold").click()
     assert not cards.first.evaluate("el => el.classList.contains('folded')")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -409,20 +417,30 @@ def timeline_checks(page, base, ctrl, out):
     page.locator("#addTask").wait_for()
     page.locator("#closeAgent").click()
     page.locator("#account").click()
-    page.locator("#documents").click()
-    page.locator("dialog .documents").wait_for()
-    print("[PASS] Historical disclosure, task re-entry and mobile layout")
+    with page.expect_download() as exported:
+        page.get_by_role("menuitem", name="导出聊天").click()
+    assert exported.value.suggested_filename.endswith(".md")
+    transcript = exported.value.path().read_text(encoding="utf-8")
+    assert question in transcript and "已更新 · 完成" in transcript
+    for task_text in ("北店核算", "南店核算", "核算北店", "核算南店", "甲流式结果", "乙流式结果", "current_time"):
+        assert task_text not in transcript, f"Task content leaked into main chat export: {task_text}"
+    print("[PASS] Historical disclosure, task re-entry, mobile layout and chat export isolation")
 
 
 def schedule_checks(page, base, ctrl, out, errors):
     page.set_default_timeout(6500)
     page.goto(base)
     page.locator("body.timelineReady").wait_for()
-    page.evaluate("""() => localStorage.setItem('xgbot.reminders',
-        JSON.stringify([{title:'旧本机提醒',time:Date.now()-5000,daily:true},
-                        {title:'已读提醒',time:Date.now()-6000,done:true}]))""")
+    legacy = page.evaluate("""() => {
+        const reminders = JSON.stringify([{title:'旧本机提醒',time:Date.now()-5000,daily:true},
+                                          {title:'已读提醒',time:Date.now()-6000,done:true}])
+        localStorage.setItem('xgbot.reminders', reminders)
+        return reminders
+    }""")
     page.reload()
+    page.locator("body.timelineReady").wait_for()
     page.locator("#portrait").click()
+    assert not http_json(base+"/schedules")["schedules"] and not ctrl.calls
     page.locator("#reminders").click()
     page.locator("#scheduleKind").select_option("cron")
     page.locator("#reminderTitle").fill("每日核对")
@@ -436,7 +454,7 @@ def schedule_checks(page, base, ctrl, out, errors):
     page.locator("dialog").wait_for(state="hidden")
     jobs = http_json(base+"/schedules")["schedules"]
     assert len(jobs)==1 and jobs[0]["misfire"]=="skip" and jobs[0]["cron"]=="15 8 * * MON-FRI"
-    assert jobs[0]["prompt"]=="检查库存并汇总" and not ctrl.calls
+    assert jobs[0]["timezone"]=="Asia/Shanghai" and jobs[0]["prompt"]=="检查库存并汇总" and not ctrl.calls
     row = page.locator(".reminder").filter(has_text="每日核对")
     row.click()
     page.locator("#toggleSchedule").click()
@@ -446,14 +464,21 @@ def schedule_checks(page, base, ctrl, out, errors):
     page.locator("#toggleSchedule").click()
     page.locator("dialog").wait_for(state="hidden")
     assert http_json(base+"/schedules")["schedules"][0]["enabled"]
-    page.locator("#profileContent").get_by_text("旧本机提醒", exact=True).click()
-    page.locator("#dailyTime").fill((datetime.datetime.now()+datetime.timedelta(hours=1)).strftime("%H:%M"))
+    # Browser reminders carry no authorization to execute a server task.
+    # Create a daily schedule explicitly and verify the old data stays untouched.
+    page.locator("#reminders").click()
+    page.locator("#reminderTitle").fill("每日汇报")
+    page.locator("#scheduleKind").select_option("daily")
+    daily = datetime.datetime.now() + datetime.timedelta(hours=1)
+    page.locator("#dailyTime").fill(daily.strftime("%H:%M"))
     page.locator("#saveReminder").click()
     page.locator("dialog").wait_for(state="hidden")
-    stored = page.evaluate("JSON.parse(localStorage.getItem('xgbot.reminders'))")
-    assert [r["title"] for r in stored] == ["已读提醒"], stored
-    assert len(http_json(base+"/schedules")["schedules"])==2 and not ctrl.calls
-    print("[PASS] Cron expression, timezone, missed-run policy, pause/resume, no implicit local migration")
+    assert page.evaluate("localStorage.getItem('xgbot.reminders')") == legacy
+    jobs = http_json(base+"/schedules")["schedules"]
+    assert len(jobs) == 2 and not ctrl.calls
+    job = next(j for j in jobs if j["title"] == "每日汇报")
+    assert job["cron"] == f"{daily.minute} {daily.hour} * * *" and job["prompt"] == "每日汇报"
+    print("[PASS] Daily and Cron schedules, timezone, missed-run policy, pause/resume, no implicit local migration")
 
     page.locator("#reminders").click()
     page.locator("#reminderTitle").fill("单次结算")
@@ -523,44 +548,65 @@ def bot_checks(page, base, out):
     page.locator("#profileContent").get_by_text("项目助理", exact=True).wait_for()
     if out:
         page.screenshot(path=str(Path(out).with_name("identity.png")))
-    assert http_json(base+"/bot")["profile"]["tone"] == "先说结论，再列依据。"
+    profile = http_json(base+"/bot")["profile"]
+    assert profile["tone"] == "先说结论，再列依据。"
     page.reload()
     page.locator("#profileName").get_by_text("小星", exact=True).wait_for()
     print("[PASS] Workspace identity, requirements and tone across reload")
-    page.locator("#profileTabs button[data-tab=permissions]").click()
-    def change(selector, value=None):
-        with page.expect_response(lambda r:r.url==base+"/bot" and r.request.method=="PUT") as result:
-            if value:
-                page.locator(selector).select_option(value)
-            else:
-                page.locator(selector).click()
-        assert result.value.status==200
-    change('[data-tool="current_time"]', "ask")
-    change('[data-skill="sales"]')
-    change('[data-mcp="finance"]')
-    bot=http_json(base+"/bot")["profile"]
-    assert bot["tools"]["current_time"]=="ask" and "sales" in bot["disabledSkills"] and len(bot["enabledMcp"])==1
+    # Capability settings now belong to connectors and rules, separately from /bot.
+    connections = page.locator("#profileTabs button[data-tab=permissions]")
+    connections.click()
+    web = page.get_by_role("switch", name="联网搜索与网页读取")
+    finance = page.get_by_role("switch", name="finance", exact=True)
+    assert web.is_checked() and not finance.is_checked()
+    assert web.evaluate("e => e.getBoundingClientRect().bottom <= innerHeight"), "No connector controls in desktop view"
+    page.locator(".connectorCard").filter(has=finance).get_by_text("财务数据防泄露保护").wait_for()
+
+    def toggle(control):
+        url = base + "/connectors/" + control.get_attribute("data-connector")
+        with page.expect_response(lambda r: r.url == url and r.request.method == "PUT") as result:
+            control.click()
+        assert result.value.ok
+
+    toggle(web)
+    toggle(finance)
+    connectors = http_json(base+"/connectors")["connectors"]
+    workspace = next(c for c in connectors if c["id"] == "builtin_workspace")
+    assert workspace["enabled"] and workspace["implicit_skills_count"] >= 1
+    rule_text = "修改重要文件前先问我"
+    page.locator("#customRuleAction").select_option("ask_first")
+    page.locator("#customRuleInput").fill(rule_text)
+    page.locator("#addCustomRule").click()
+    rule = page.locator(".ruleItem").filter(has_text=rule_text)
+    rule.get_by_text("先问我", exact=True).wait_for()
+    saved = http_json(base+"/rules")["rules"]
+    assert len(saved) == 1 and saved[0]["action"] == "ask_first" and saved[0]["text"] == rule_text
+    assert http_json(base+"/bot")["profile"] == profile
     page.reload()
-    page.locator("#profileTabs button[data-tab=permissions]").click()
-    page.locator('[data-mcp="finance"]:checked').wait_for()
-    assert page.locator('[data-mcp="finance"]').evaluate(
-        "e=>e.getBoundingClientRect().bottom<=innerHeight"), "MCP controls below initial desktop view"
-    assert not page.locator('[data-skill="sales"]').is_checked()
-    assert page.locator('[data-tool="current_time"]').input_value()=="ask"
+    connections.click()
+    rule.wait_for()
+    assert finance.is_checked() and not web.is_checked()
+    finance.scroll_into_view_if_needed()
+    assert finance.evaluate("e => e.getBoundingClientRect().bottom <= innerHeight"), "MCP switch unreachable"
     if out:
         page.screenshot(path=str(Path(out).with_name("permissions.png")), animations="disabled")
-    print("[PASS] Per-tool permissions and independent skill and MCP switches")
+    rule.get_by_role("button", name="删除").click()
+    rule.wait_for(state="detached")
+    assert not http_json(base+"/rules")["rules"]
+    print("[PASS] Independent built-in and MCP connector switches, financial warning and custom rules")
     page.set_viewport_size({"width":375,"height":740})
     page.wait_for_function("() => document.querySelector('#profile')?.inert === true")
     page.locator("#portrait").click()
-    page.locator("#profileTabs button[data-tab=permissions]").click()
+    connections.click()
     assert page.locator("#profileContent").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
     page.locator("#editAgent").click()
     assert page.locator("#botRequirements").input_value().startswith("每周核对")
     old=http_json(base+"/bot")["profile"]
     old["tone"]="另一设备的修改"
     assert page.request.put(base+"/bot",data=old).ok
-    page.locator("#saveAgent").click()
+    with page.expect_response(lambda r: r.url == base+"/bot" and r.request.method == "PUT") as stale:
+        page.locator("#saveAgent").click()
+    assert stale.value.status == 409
     page.locator("dialog [role=alert]").get_by_text("已在别处修改",exact=False).wait_for()
     assert http_json(base+"/bot")["profile"]["tone"]=="另一设备的修改"
     print("[PASS] Mobile panel and stale edit conflict")
@@ -638,7 +684,7 @@ def main():
             page.set_default_timeout(12000)
             page_errors = []
             console_errors = []
-            page.on("pageerror", lambda e: page_errors.append(str(e)))
+            page.on("pageerror", lambda e: page_errors.append(e.stack or str(e)))
             if args.bot_only:
                 page.set_default_timeout(4500)
                 bot_checks(page,base,args.out_json)
@@ -714,7 +760,7 @@ def main():
                 if pause_after_index is None:
                     with page.expect_response(lambda r: r.url.endswith("/prompt") and r.ok) as r_info:
                         page.locator("#send").click()
-                    r_info.value.finished()
+                    r_info.value.body()
                 else:
                     page.locator("#send").click()
                 return sess, t_send
@@ -810,19 +856,32 @@ def main():
             )
             record("3. 性能基准达标（预热渲染 <80ms、40段尾文 <=2 RPC、20次联动 E2E <12ms）", perf_ok, report["perf"])
 
+            def adjust_and_save(sid, key, value):
+                url = f"{base}/sessions/{sid}/ui-state"
+                slider = page.frame_locator(".xg-ob-root iframe").first.locator('input[type="range"]').first
+                slider.wait_for()
+                scope = page.locator(".xg-ob-root").first.get_attribute("data-ui-scope")
+                # Earlier benchmark slider writes may still be in flight.
+                with page.expect_response(lambda r: r.url == url and r.request.method == "PUT"
+                                          and r.request.post_data_json["scopeKey"] == scope
+                                          and r.request.post_data_json["state"].get(key) == value) as saved:
+                    slider.evaluate("""(el, value) => {
+                        el.value = String(value);
+                        el.dispatchEvent(new Event('input', {bubbles:true}));
+                    }""", value)
+                assert saved.value.ok and saved.value.json()[scope][key] == value, saved.value.text()
+                return scope
+
             # 4. Persistence + reload restore (non-empty initialState must override pre-warmed empty context!)
-            f0.locator('input[type="range"]').first.evaluate(
-                "(el) => { el.value = '260'; el.dispatchEvent(new Event('input', {bubbles:true})); }"
-            )
+            price_scope = adjust_and_save(sess_perf["id"], "price", 260)
             f0.get_by_text("¥2070").first.wait_for(timeout=5000)
-            time.sleep(0.7)
-            saved_state = http_json(f"{base}/sessions/{sess_perf['id']}").get("uiState", {}).get("1:1:1:openblocks", {})
+            saved_state = http_json(f"{base}/sessions/{sess_perf['id']}")["uiState"][price_scope]
             visit(sess_perf["id"], wait_warm=True)
             rf0 = page.frame_locator(".xg-ob-root iframe").first
             rf0.locator('input[type="range"]').first.wait_for(timeout=8000)
             restored_val = rf0.locator('input[type="range"]').first.input_value()
             record("4. 预热池下非空 initialState 持久化与刷新精确还原",
-                   saved_state.get("price") == 260 and restored_val == "260", {
+                   price_scope == "1:1:1:openblocks" and saved_state == {"price": 260} and restored_val == "260", {
                        "saved_state": saved_state, "restored_val": restored_val,
                    })
 
@@ -856,47 +915,30 @@ def main():
                    })
 
             # 7. Resume preserves scope/state; Regenerate isolates into fresh attempt
-            sess_res, _ = start_prompt([PAYLOAD_COUNTER_P1 + "未完"], finish_reason="length", name="resume")
-            page.locator("#resume").wait_for(timeout=6000)
-            page.frame_locator(".xg-ob-root iframe").first.locator('input[type="range"]').first.wait_for(timeout=8000)
-            page.frame_locator(".xg-ob-root iframe").first.locator('input[type="range"]').first.evaluate(
-                "(el) => { el.value = '9'; el.dispatchEvent(new Event('input', {bubbles:true})); }"
-            )
-            time.sleep(0.7)
-            s_before = page.locator(".xg-ob-root").first.get_attribute("data-ui-scope")
-            ctrl.configure([PAYLOAD_COUNTER_P2], finish_reason="stop")
-            with page.expect_response(lambda r: r.url.endswith("/resume") and r.ok) as rr:
-                page.locator("#resume").click()
-            rr.value.finished()
-            time.sleep(0.5)
-            visit(sess_res["id"])
-            page.frame_locator(".xg-ob-root iframe").first.locator('input[type="range"]').first.wait_for(timeout=8000)
-            s_after_res = page.locator(".xg-ob-root").first.get_attribute("data-ui-scope")
-            v_after_res = page.frame_locator(".xg-ob-root iframe").first.locator('input[type="range"]').first.input_value()
+            def resume_counter(action, value, continuation):
+                sess, _ = start_prompt([PAYLOAD_COUNTER_P1 + "未完"], finish_reason="length", name=action)
+                button = page.locator("#" + action)
+                button.wait_for(timeout=6000)
+                before = adjust_and_save(sess["id"], "people", value)
+                ctrl.configure([continuation], finish_reason="stop")
+                with page.expect_response(lambda r: r.url.endswith("/resume") and r.ok) as done:
+                    button.click()
+                done.value.body()
+                visit(sess["id"])
+                slider = page.frame_locator(".xg-ob-root iframe").first.locator('input[type="range"]').first
+                slider.wait_for(timeout=8000)
+                page.frame_locator(".xg-ob-root iframe").nth(1).get_by_text("披萨块数").first.wait_for()
+                after = page.locator(".xg-ob-root").evaluate_all("roots => roots.map(el => el.dataset.uiScope)")
+                stored = http_json(f"{base}/sessions/{sess['id']}/ui-state")
+                assert stored == {before: {"people": value}}, stored
+                return {"before": before, "after": after, "val": slider.input_value()}
 
-            sess_reg, _ = start_prompt([PAYLOAD_COUNTER_P1 + "未完"], finish_reason="length", name="regen")
-            page.locator("#regenerate").wait_for(timeout=6000)
-            page.frame_locator(".xg-ob-root iframe").first.locator('input[type="range"]').first.wait_for(timeout=8000)
-            page.frame_locator(".xg-ob-root iframe").first.locator('input[type="range"]').first.evaluate(
-                "(el) => { el.value = '10'; el.dispatchEvent(new Event('input', {bubbles:true})); }"
-            )
-            time.sleep(0.7)
-            g_before = page.locator(".xg-ob-root").first.get_attribute("data-ui-scope")
-            ctrl.configure([PAYLOAD_COUNTER_P1 + PAYLOAD_COUNTER_P2], finish_reason="stop")
-            with page.expect_response(lambda r: r.url.endswith("/resume") and r.ok) as rg:
-                page.locator("#regenerate").click()
-            rg.value.finished()
-            time.sleep(0.5)
-            visit(sess_reg["id"])
-            page.frame_locator(".xg-ob-root iframe").first.locator('input[type="range"]').first.wait_for(timeout=8000)
-            g_after = page.locator(".xg-ob-root").first.get_attribute("data-ui-scope")
-            v_after_reg = page.frame_locator(".xg-ob-root iframe").first.locator('input[type="range"]').first.input_value()
-
+            resumed = resume_counter("resume", 9, PAYLOAD_COUNTER_P2)
+            regenerated = resume_counter("regenerate", 10, PAYLOAD_COUNTER_P1 + PAYLOAD_COUNTER_P2)
             record("7. 断点继续保留 / 重新生成隔离状态",
-                   s_before == s_after_res and v_after_res == "9" and g_before != g_after and v_after_reg == "4", {
-                       "resume": {"before": s_before, "after": s_after_res, "val": v_after_res},
-                       "regenerate": {"before": g_before, "after": g_after, "val": v_after_reg},
-                   })
+                   resumed == {"before": "1:1:1:openblocks", "after": ["1:1:1:openblocks", "1:2:1:openblocks"], "val": "9"}
+                   and regenerated == {"before": "1:1:1:openblocks", "after": ["1:1:2:openblocks"], "val": "4"},
+                   {"resume": resumed, "regenerate": regenerated})
 
             # 8. Feature switch off + plain JSX isolation
             sess_off, _ = start_prompt([PAYLOAD_B1], enable_ui=False, name="off")
@@ -935,10 +977,25 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
                        "console_errors": console_errors,
                    })
 
-            # 10. Live #demo playback + compact single-slot live tree peek verification
-            page.goto("about:blank")
-            page.goto(f"{base}/#demo")
-            page.locator(".hitlBtn.approve").wait_for(timeout=10000)
+            # 10. Exercise the real approval and tool pipeline in an isolated session.
+            fixture = tmp_dir / "workshop"
+            fixture.mkdir()
+            (fixture / "cost.txt").write_text("1800", encoding="utf-8")
+            (fixture / "price.txt").write_text("160", encoding="utf-8")
+            batch = [("ls", {"path": "workshop"}),
+                     ("read", {"path": "workshop/cost.txt"}),
+                     ("read", {"path": "workshop/price.txt"}),
+                     ("current_time", {})]
+            approval = http_json(f"{base}/sessions", "POST", {
+                "name": "workshop-approval", "enableUi": True, "confirm_tools": ["current_time"],
+            })
+            visit(approval["id"])
+            ctrl.configure([PAYLOAD_B1, PAYLOAD_B2])
+            ctrl.tools_once = batch
+            page.locator("#prompt").fill("读取工作坊预算，核对时间并给我一份交互试算")
+            page.locator("#send").click()
+            page.locator("#hitlDock .hitlBtn.approve").wait_for()
+            page.locator('.activity-group[data-state="approval"][data-view="peek"]').wait_for()
             peek_state = page.evaluate("""() => {
                 const grp = document.querySelector('.activity-group');
                 return {
@@ -983,21 +1040,32 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
                     grpBorder,
                 };
             }""")
+            # Consecutive reads share one disclosure. Both files must remain inspectable.
+            read_group = page.locator(".activity-node").filter(has_text="已读取 2 个文件")
+            read_group.locator(":scope > .line").click()
+            members = read_group.locator(".tool.member")
+            members.first.wait_for()
+            full_state["reads"] = members.all_inner_texts()
             page.locator(".activity-group .activity-head").first.click()
-            df0.locator('input[type="range"]').first.evaluate(
+            df0.locator('input[type="range"]').nth(1).evaluate(
                 "(el) => { el.value = '12'; el.dispatchEvent(new Event('input', {bubbles:true})); }"
             )
-            df0.get_by_text(re.compile(r"4\s*批")).first.wait_for(timeout=5000)
-            demo_tree_ok = (
-                peek_state["view"] == "peek" and 1 <= peek_state["nodes"] <= 3 and peek_state["openNodes"] == 0
-                and full_state["view"] == "full" and full_state["nodes"] >= 4 and full_state["openNodes"] == 0
+            page.frame_locator(".xg-ob-root iframe").nth(1).get_by_text("总收入 ¥1920").wait_for()
+            step = http_json(f"{base}/sessions/{approval['id']}/turns/1/steps/1")
+            receipts = step["calls"]
+            tree_ok = (
+                len(receipts) == len(batch)
+                and all(call["result"] and not call["result"].get("isError") for call in receipts.values())
+                and peek_state["view"] == "peek" and 1 <= peek_state["nodes"] <= 3 and peek_state["openNodes"] == 0
+                and full_state["view"] == "full" and full_state["nodes"] == 3 and full_state["openNodes"] == 0
+                and len(full_state["reads"]) == 2 and "cost.txt" in full_state["reads"][0] and "price.txt" in full_state["reads"][1]
                 and "思考了" in full_state["title"] and "秒" in full_state["title"] and full_state["meta"] == ""
-                and "次工具调用" in full_state["treeMeta"]
+                and f"{len(batch)} 次工具调用" in full_state["treeMeta"]
                 and full_state["aboveAnswer"]
                 and full_state["transparentBg"] in ("rgba(0, 0, 0, 0)", "transparent")
                 and full_state["grpBorder"] == "0px"
             )
-            record("10. 本地 #demo 端到端验证（透明置顶思考耗时栏、视频级动态步骤流与点击全树展开）", demo_tree_ok, {
+            record("10. 只读工具审批、步骤折叠与展开、回答卡片联动", tree_ok, {
                 "iframes": page.locator(".xg-ob-root iframe").count(),
                 "peek": peek_state, "full": full_state,
             })
@@ -1005,27 +1073,39 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
             record("11. 审批按钮文字对比度", approval_contrast >= 4.5, {"contrast": round(approval_contrast, 2)})
 
             page.emulate_media(reduced_motion="reduce")
-            page.locator("#create").click()
+            page.locator("#new").click()
+            page.locator("#welcome .suggestItem").first.wait_for()
             clipped = []
+
+            def check_bounds(selector):
+                loc = page.locator(selector)
+                loc.wait_for()
+                if not loc.evaluate("""el => {
+                    const r = el.getBoundingClientRect()
+                    return r.left >= -1 && r.right <= innerWidth + 1 && r.top >= -1 &&
+                           r.bottom <= innerHeight + 1 && el.scrollWidth <= el.clientWidth + 1
+                }"""):
+                    clipped.append([width, height, selector])
+
             for width, height in [(1400, 900), (800, 800), (390, 844), (320, 640), (844, 390)]:
                 page.set_viewport_size({"width": width, "height": height})
-                if not page.locator("#composer").evaluate(
-                    "el => el.scrollWidth <= el.clientWidth + 1"
-                ):
-                    clipped.append([width, "composer"])
-                if not page.locator("#model").is_visible():
-                    page.locator("#moreTools").click()
-                for trigger, menu in [("#permMode", "#permPopover"), ("#model", "#modelPopover")]:
-                    page.locator(trigger).click()
-                    page.locator(menu + '[data-state="open"]').wait_for()
-                    if not page.locator(menu).evaluate("""el => {
-                        const rect = el.getBoundingClientRect()
-                        return rect.left >= 0 && rect.right <= innerWidth &&
-                               rect.top >= 0 && rect.bottom <= innerHeight
-                    }"""):
-                        clipped.append([width, menu])
-                    page.keyboard.press("Escape")
-            record("12. 输入框与权限、模型菜单适配五种窗口", not clipped, {"clipped": clipped})
+                check_bounds("#composer")
+                page.locator("#account").click()
+                check_bounds('#accountMenu[data-state="open"]')
+                page.keyboard.press("Escape")
+                page.locator("#accountMenu").wait_for(state="hidden")
+                page.locator("#account").click()
+                page.locator("#settings").click()
+                page.locator('.settingsNav [data-tab="models"]').click()
+                page.locator(".settingsContent").get_by_text("当前生效：mock-local").wait_for()
+                check_bounds("dialog.settingsModal")
+                check_bounds(".settingsContent")
+                page.keyboard.press("Escape")
+                page.locator("#portrait").click()
+                page.locator('#profileTabs [data-tab="permissions"]').click()
+                check_bounds('#profileContent[data-tab="permissions"]')
+                page.locator("#closeAgent").click()
+            record("12. 输入框、菜单、模型设置与连接面板适配五种窗口", not clipped, {"clipped": clipped})
 
             page.set_viewport_size({"width": 375, "height": 760})
             prompt = page.locator("#prompt")
@@ -1035,11 +1115,16 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
             appended = prompt.input_value().startswith(original + "\n")
             page.locator("#toast button").click()
             undone = prompt.input_value() == original
-            page.locator("#demo").click()
-            page.locator("#sample").wait_for()
-            page.locator("#create").click()
-            record("13. 推荐卡保留原稿，撤销与演示返回正常", appended and undone and prompt.input_value() == original,
-                   {"appended": appended, "undone": undone})
+            page.keyboard.press("Control+k")
+            page.locator(".searchBox input").fill("workshop-approval")
+            page.locator(".searchResultsList .session").click()
+            page.locator("#messages .user").first.wait_for()
+            isolated = page.url.endswith(approval["id"]) and prompt.input_value() == ""
+            page.locator("#new").click()
+            page.locator("#welcome .suggestItem").first.wait_for()
+            record("13. 推荐卡追加与撤销，切换会话保留独立草稿",
+                   appended and undone and isolated and prompt.input_value() == original,
+                   {"appended": appended, "undone": undone, "isolated": isolated, "restored": prompt.input_value()})
             page.set_viewport_size({"width": 1440, "height": 900})
             page.locator("#chatToggle").click()
             page.locator("#historySearch").fill("no-such-session-7081")
@@ -1071,14 +1156,16 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
             page.locator("#profileContent .reminder").first.click()
             page.locator("#removeReminder").click()
             page.locator("dialog").wait_for(state="hidden")
-            page.locator("#guide").click()
-            page.locator("dialog .markdown").wait_for()
-            page.keyboard.press("Escape")
+            page.reload()
+            page.locator("#profileContent #addTask").wait_for()
             remaining = page.locator("#profileContent .reminder").count()
+            start_prompt(["```md\n# 工作区指南\n\n核对日期和时间，再保存提醒。\n```"], name="工作区指南")
+            page.locator("#messages .documentCard").click()
+            page.locator("dialog .docPreview").get_by_text("核对日期和时间").wait_for()
+            page.keyboard.press("Escape")
             record("15. 工作区身份、预定任务持久化与文档预览",
                    persisted and not remaining, {"name_restored": persisted, "remaining_schedules": remaining})
 
-            page.locator("#demo").click()
             bubble = page.locator("#messages .user").first
             bubble.hover()
             bubble.locator(".reactBtn").click()
@@ -1086,7 +1173,7 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
             bubble.locator(".reaction").wait_for()
             bubble.hover()
             bubble.locator(".replyBtn").click()
-            quoted = prompt.input_value().startswith("> ")
+            quoted = prompt.input_value().strip() == "> 测试"
             page.set_viewport_size({"width": 375, "height": 760})
             page.locator("#portrait").click()
             page.locator("#closeAgent").click()
@@ -1204,10 +1291,11 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
                 '<rect x="130" y="30" width="80" height="60" class="c-green"/></svg>\n'
                 '<button id="askBtn" type="button">按此分布追问</button>\n'
                 "<script>\n"
-                "try { window.parent.document.title; } catch(e) {}\n"
-                "try { localStorage.setItem('x','1'); } catch(e) {}\n"
-                f"try {{ fetch('{trap_url}?from=adv'); }} catch(e) {{}}\n"
-                "document.getElementById('askBtn').addEventListener('click', () => {\n"
+                "const ask = document.getElementById('askBtn');\n"
+                "try { window.parent.document.title; } catch(e) { ask.dataset.parent = e.name; }\n"
+                "try { localStorage.setItem('x','1'); } catch(e) { ask.dataset.storage = e.name; }\n"
+                f"fetch('{trap_url}?from=adv').catch(e => {{ ask.dataset.network = e.name; }});\n"
+                "ask.addEventListener('click', () => {\n"
                 "  window.xgbot.sendPrompt('基于渠道营收饼图给出下月投放建议');\n"
                 "});\n"
                 "</script>\n```"
@@ -1215,7 +1303,10 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
             trap_before_adv = ctrl.trap_hits
             start_prompt([p4_adv_payload], name="Phase4-AdvWidget")
             adv_frame = page.frame_locator(".xg-adv-frame").first
-            adv_frame.locator("#askBtn").wait_for(timeout=8000)
+            # Network denial rejects asynchronously. Verify the rejection as well as
+            # the absence of traffic, without leaking an unhandled promise rejection.
+            adv_frame.locator('#askBtn[data-network="TypeError"]').wait_for(timeout=8000)
+            isolation = adv_frame.locator("#askBtn").evaluate("el => ({...el.dataset})")
             # Confirm strict sandbox attribute (allow-scripts ONLY, no allow-same-origin)
             adv_sandbox = page.locator(".xg-adv-frame").first.get_attribute("sandbox")
             # Click inside widget -> fills composer draft without auto-sending (still 1 user message!)
@@ -1242,11 +1333,12 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
             adv_csp = page.evaluate("() => (window.__prof && window.__prof.cspViolations) || []")
             record("20. Phase 4 可选高级沙箱隔离、草稿回传、导出与降级开关",
                    adv_sandbox == "allow-scripts" and adv_no_autosend and
+                   isolation["parent"] == "SecurityError" and isolation["storage"] == "SecurityError" and
                    ctrl.trap_hits == trap_before_adv and len(adv_csp) == 0 and
                    any(f.endswith(".svg") for f in adv_exports) and
                    any(f.endswith(".html") for f in adv_exports) and
                    degraded_frames == 0 and degraded_code == 1,
-                   {"sandbox": adv_sandbox, "traps": ctrl.trap_hits - trap_before_adv,
+                   {"sandbox": adv_sandbox, "isolation": isolation, "traps": ctrl.trap_hits - trap_before_adv,
                     "exports": adv_exports, "degraded_frames": degraded_frames,
                     "degraded_code": degraded_code, "csp_violations": adv_csp})
 
@@ -1296,26 +1388,22 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
                    all(not m["overflow"] for m in layout_metrics.values()),
                    layout_metrics)
 
-            # 22. Default identity (XGbot + ledger mark.svg), unified footer tokens,
-            # right-edge Wave quick-jump rail, and bidirectional ↑/↓ scroll jump button
+            # 22. Long answers keep the latest question in view and support jumping
+            # between the start and end of the answer with the floating button.
             page.set_viewport_size({"width": 1440, "height": 900})
             if not page.locator("#profile").evaluate("el => el.inert"):
                 page.locator("#closeAgent").click()
             with urllib.request.urlopen(base + "/ui/mark.svg") as r_svg:
                 mark_svg = r_svg.read().decode("utf-8")
             long_ans = "\n\n".join([f"### 第 {i} 节财务分析\n\n" + ("本期门店收入与现金流复核明细记录。" * 24) for i in range(1, 16)])
-            sess_nav, _ = start_prompt([long_ans], name="WaveNav")
-            # With only 1 user turn (even with 15 headings!), Wave rail MUST stay hidden (strictly turn-based!).
-            wave_hidden_on_single_turn = page.locator("#chatWave").evaluate("el => el.hidden")
-            # Send a 2nd turn (with a real tool call!) in the same session so #chatWave shows 2 user-turn ticks,
-            # verify visual-center turn staging keeps turn 2 near top + reveals ↓ button without yanking to bottom,
-            # and verify transparent top thinking duration header + discreet bottom token footer
+            start_prompt([long_ans], name="LongAnswer")
+            page.locator("#messages .answerTokensSolo").first.wait_for()
+            first_turn_only = page.locator("#messages article.user").count() == 1
             ctrl.configure([long_ans])
-            ctrl.tool_once = True
+            ctrl.tools_once = [("current_time", {})]
             prompt.fill("请继续补充第二轮现金流复核要点")
             page.locator("#send").click()
             page.wait_for_function("() => document.querySelectorAll('#messages article.user').length === 2 && !document.querySelector('#messages article.text.streaming') && document.querySelectorAll('#messages article.text .answerFooter .answerTokensSolo:not([hidden])').length >= 2", timeout=10000)
-            page.wait_for_function("() => !document.querySelector('#chatWave').hidden", timeout=5000)
             # After long answer finishes streaming in staged mode, #bottom MUST show ↓ (down) while keeping turn 2 visible near top!
             page.wait_for_function("() => !document.querySelector('#bottom').hidden && document.querySelector('#bottom').dataset.dir === 'down'", timeout=4000)
             staged_dir = page.locator("#bottom").get_attribute("data-dir")
@@ -1323,7 +1411,6 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
                 const u = document.querySelectorAll('#messages article.user')[1];
                 return u ? Math.round(u.getBoundingClientRect().top) : -999;
             }""")
-            wave_tick_count = page.locator("#chatWave .waveTick").count()
             # Click ↓ -> smoothly jumps to bottom & flips to ↑ (回到回答开头)
             page.locator("#bottom").click()
             page.wait_for_function("() => !document.querySelector('#bottom').hidden && document.querySelector('#bottom').dataset.dir === 'up'", timeout=4000)
@@ -1332,14 +1419,18 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
             page.locator("#bottom").click()
             page.wait_for_function("() => document.querySelector('#bottom').dataset.dir === 'down'", timeout=4000)
             dir_after_up = page.locator("#bottom").get_attribute("data-dir")
-            # Hover Wave rail first tick -> tooltip shows 第 1 轮 and clicking jumps to turn 1
-            first_tick = page.locator("#chatWave .waveTick").first
-            first_tick.hover()
-            tip_visible = page.locator("#chatWave .waveTip").is_visible()
-            tip_text = page.locator("#chatWave .waveTip").inner_text() if tip_visible else ""
-            first_tick.click()
-            page.wait_for_function("() => document.querySelector('#scroll').scrollTop < 300", timeout=4000)
-            top_after_wave = page.evaluate("() => Math.round(document.querySelector('#scroll').scrollTop)")
+            answer_visible = page.locator("#messages article.text").last.evaluate("""el => {
+                const scroll = document.querySelector('#scroll').getBoundingClientRect()
+                const offset = el.getBoundingClientRect().top - scroll.top
+                return offset >= 0 && offset < scroll.height / 2 &&
+                       Math.abs(offset - parseFloat(getComputedStyle(el).scrollMarginTop)) <= 2
+            }""")
+            page.locator("#scroll").hover()
+            page.mouse.wheel(0, -100000)
+            page.wait_for_function("() => document.querySelector('#scroll').scrollTop < 2")
+            first_visible = page.locator("#messages article.user").first.evaluate(
+                "el => el.getBoundingClientRect().top >= document.querySelector('#scroll').getBoundingClientRect().top"
+            )
             footer_tokens = page.locator("#messages article.text .answerFooter .answerTokensSolo:not([hidden])").count()
             footer_layout = page.evaluate("""() => {
                 const art = document.querySelectorAll('#messages article.text')[1];
@@ -1360,23 +1451,21 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
                 };
             }""")
             top_act_title = page.locator("#messages article.text > .activity-group .activity-title").last.inner_text()
-            record("22. 透明置顶思考耗时栏、泡外同行 Token+操作栏、流式视觉中心抬升与 Wave/↑↓ 导航",
+            record("22. 透明置顶思考耗时栏、泡外同行 Token+操作栏、长回答定位与 ↑↓ 导航",
                    "#26251f" in mark_svg and "#e6b54c" in mark_svg and
                    initial_bot_name == "XGbot" and
-                   wave_hidden_on_single_turn and wave_tick_count == 2 and
+                   first_turn_only and first_visible and answer_visible and
                    footer_tokens >= 2 and
                    bool(footer_layout and all(footer_layout.values())) and
                    ("思考了" in top_act_title or "思考完成" in top_act_title) and
                    staged_dir == "down" and 40 <= staged_user2_top <= 240 and
-                   dir_at_bottom == "up" and dir_after_up == "down" and
-                   tip_visible and "第 1 轮" in tip_text and top_after_wave < 300,
-                   {"bot_name": initial_bot_name, "wave_hidden_1turn": wave_hidden_on_single_turn,
-                    "wave_ticks": wave_tick_count, "footer_tokens": footer_tokens,
+                   dir_at_bottom == "up" and dir_after_up == "down",
+                   {"bot_name": initial_bot_name, "first_turn_only": first_turn_only, "footer_tokens": footer_tokens,
                     "footer_layout": footer_layout,
                     "top_act_title": top_act_title, "staged_dir": staged_dir,
                     "staged_user2_top": staged_user2_top,
                     "dir_at_bottom": dir_at_bottom, "dir_after_up": dir_after_up,
-                    "tip": tip_text, "top_after_wave": top_after_wave})
+                    "first_visible": first_visible, "answer_visible": answer_visible})
 
             # 23. Ephemeral animated ask_user HITL prompt bubble: pops up -> click option -> animates out & disappears -> agent continues with user choice
             ctrl.ask_user_once = {
@@ -1591,6 +1680,8 @@ return <Stack><Text>probe={{leaked.join(',') || 'isolated'}}</Text></Stack>
                    {"tab1": align_tab1, "tab2": align_tab2,
                     "prose_bar": prose_bar_count, "data_bar": data_bar_count, "csv_clean": csv_clean})
             browser.close()
+            if page_errors:
+                raise AssertionError(f"Unexpected page errors: {page_errors}")
     finally:
         proc.terminate()
         try:

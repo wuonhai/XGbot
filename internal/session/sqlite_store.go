@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wuonhai/XGbot/internal/ai"
 	"github.com/wuonhai/XGbot/internal/store"
 )
 
@@ -154,7 +155,28 @@ func DeleteInStore(st *store.Store, sessionID string) error {
 	return st.DeleteSession(sessionID)
 }
 
-func (sm *SessionManager) appendEntryToStoreLocked(entry SessionEntry) error {
+// AppendMessageWithJournal commits the message and its journal record together.
+// build receives the proposed leaf under the session lock and must not reenter sm.
+func (sm *SessionManager) AppendMessageWithJournal(message ai.Message, seq uint64, build func(leaf string) any) (string, error) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.db == nil || build == nil {
+		return "", fmt.Errorf("session: journal append requires a SQLite store and a record builder")
+	}
+	entry := sm.messageEntryLocked(message)
+	raw, err := json.Marshal(build(entry.ID))
+	if err != nil {
+		return "", err
+	}
+	// A failed transaction leaves the transcript untouched and can be retried.
+	return sm.tryAppendEntryLocked(entry, &store.JournalRecordRow{
+		SessionID:   sm.header.ID,
+		RecordSeq:   seq,
+		PayloadJSON: string(raw),
+	})
+}
+
+func (sm *SessionManager) appendEntryToStoreLocked(entry SessionEntry, journal *store.JournalRecordRow) error {
 	raw, err := json.Marshal(entry)
 	if err != nil {
 		return err
@@ -200,5 +222,5 @@ func (sm *SessionManager) appendEntryToStoreLocked(entry SessionEntry) error {
 		TimestampMs: isoToMillis(entry.Timestamp),
 		PayloadJSON: string(raw),
 	}
-	return sm.db.AppendSessionEntry(meta, row, name, ftsText)
+	return sm.db.AppendSessionEntryWithJournal(meta, row, name, ftsText, journal)
 }

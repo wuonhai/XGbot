@@ -96,6 +96,7 @@ const (
 // Event is emitted by Agent and AgentLoop to subscribers and the SSE transport.
 type Event struct {
 	Type          EventType      `json:"type"`
+	InboxID       uint64         `json:"inboxId,omitempty"`
 	Message       *ai.Message    `json:"message,omitempty"`
 	Messages      []ai.Message   `json:"messages,omitempty"`
 	ToolCallID    string         `json:"toolCallId,omitempty"`
@@ -108,13 +109,29 @@ type Event struct {
 	ToolResults   []ai.Message   `json:"toolResults,omitempty"`
 }
 
-// QueueMode controls whether steering/follow-up drains one item or all items at once.
-type QueueMode string
+// StepInput is a single inbox item being prepared for a model call.
+// PullInput must return a fresh instance for each step.
+type StepInput struct {
+	ID      uint64
+	Message ai.Message
+	commit  func()
+}
 
-const (
-	QueueOneAtATime QueueMode = "one-at-a-time"
-	QueueAll        QueueMode = "all"
-)
+// Commit publishes the original input to history and subscribers once.
+// The host calls it synchronously in StreamFn after durable preparation.
+func (in *StepInput) Commit() {
+	if in != nil && in.commit != nil {
+		in.commit()
+	}
+}
+
+type stepInputKey struct{}
+
+// InputFromContext returns the input for the current model call, if any.
+func InputFromContext(ctx context.Context) *StepInput {
+	input, _ := ctx.Value(stepInputKey{}).(*StepInput)
+	return input
+}
 
 // TextToolResult is a convenience constructor for plain-text ToolResults.
 func TextToolResult(text string, isError bool) ToolResult {
